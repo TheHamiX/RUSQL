@@ -32,7 +32,7 @@ library, with `#![forbid(unsafe_code)]` enforced at compile time.
 | 🧩 Built from scratch | A handwritten lexer, parser and execution engine |
 | 🔒 Safe by construction | No unsafe code or external dependencies |
 | 📖 Easy to explore | Separate parsing, evaluation, schema and storage modules |
-| ⚡ Indexed execution | Equality candidates and incremental row/index mutations |
+| ⚡ Indexed execution | Equality and range candidates plus incremental row/index mutations |
 | 💾 Durable file updates | Staged writes, file synchronization and atomic rename |
 | 🤝 Coordinated access | Exclusive connection locks and shared transaction snapshots |
 
@@ -250,9 +250,9 @@ Parser recursion is limited to 64 levels and expression trees to depth 128; larg
 
 Names are ASCII case-insensitive, including quoted names; double quotes and backticks quote identifiers. Strings use single quotes, with doubled quotes for escaping (`'it''s'`). SQL NULL propagates through comparisons; WHERE keeps only true results. Boolean contexts also accept numeric/text truthiness. AND/OR, CASE, COALESCE and IFNULL evaluate only necessary branches. Unknown columns, invalid functions, nested aggregates and ungrouped aggregate projections fail even when input tables are empty.
 
-Indexes accelerate equality predicates, including conjunctions and full composite keys. OR can use index candidates when both branches are indexable; complete predicates are still checked. ORDER BY with LIMIT selects a stable best subset before sorting it, retaining at most OFFSET + LIMIT sort entries. Range scans, join indexes and a cost-based optimizer are not implemented. Results have no guaranteed ordering without ORDER BY. NULL sorts first ascending, last descending. Numeric equality avoids rounding large INTEGER values to REAL; signed zero compares equal, and NaN values form one stable collection key.
+Indexes accelerate equality predicates, including conjunctions and full composite keys. Single-column indexes also restrict `<`, `<=`, `>` and `>=` predicates (either operand order, literals or bound parameters) to their key range. OR can use index candidates when both branches are indexable; complete predicates are still checked. ORDER BY with LIMIT selects a stable best subset before sorting it, retaining at most OFFSET + LIMIT sort entries. Join indexes and a cost-based optimizer are not implemented. Results have no guaranteed ordering without ORDER BY. NULL sorts first ascending, last descending. Numeric equality avoids rounding large INTEGER values to REAL; signed zero compares equal, and NaN values form one stable collection key.
 
-Unsupported syntax returns an error: subqueries, UNION, CTEs, foreign keys, CHECK, table-level/composite PRIMARY KEY, autoincrement, type lengths/precision (such as VARCHAR(20)), window functions, ORDER BY ordinal positions and GROUP BY aliases. This is a deliberately bounded dialect, not a SQLite/PostgreSQL replacement or a claim of Turso parity.
+Unsupported syntax returns an error: subqueries, UNION, CTEs, foreign keys, CHECK, table-level/composite PRIMARY KEY, autoincrement, type lengths/precision (such as VARCHAR(20)), window functions, ORDER BY ordinal positions, GROUP BY aliases and ORDER BY expressions outside a DISTINCT select list. This is a deliberately bounded dialect, not a SQLite/PostgreSQL replacement or a claim of Turso parity.
 
 ## Schema changes
 

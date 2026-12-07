@@ -3,15 +3,18 @@
 use crate::params::Bindings;
 use std::cmp::Ordering;
 use std::collections::HashSet;
+use std::rc::Rc;
 
 use crate::ast::{BinaryOp, Expr, UnaryOp};
 use crate::error::{Error, Result};
 use crate::value::Value;
 
-/// A flat namespace for one joined row: (table, column, value).
+/// A flat namespace for one joined row: (table, column, value). Names are
+/// shared between the scopes of one source, so materialising a scope for every
+/// scanned row copies references instead of reallocating names per cell.
 #[derive(Clone, Debug, Default)]
 pub struct Scope {
-    pub entries: Vec<(String, String, Value)>,
+    pub entries: Vec<(Rc<str>, Rc<str>, Value)>,
 }
 
 impl Scope {

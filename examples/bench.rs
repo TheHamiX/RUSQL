@@ -237,6 +237,13 @@ fn main() {
         .unwrap();
     report("ORDER BY amount (22k rows, LIMIT 10)", start.elapsed(), 1);
 
+    let start = Instant::now();
+    let r = db
+        .execute_sql("SELECT COUNT(*) FROM bench WHERE id > 20000;")
+        .unwrap();
+    report("SELECT COUNT(*) PK range (> 20000)", start.elapsed(), 1);
+    println!("    -> {r:?}");
+
     // --- file-backed autocommit: every statement rewrites the whole file ---
     let path = std::env::temp_dir().join(format!("rusql_bench_{}.db", std::process::id()));
     let _ = std::fs::remove_file(&path);
@@ -261,5 +268,8 @@ fn main() {
             500,
         );
     }
+    let start = Instant::now();
+    drop(Database::open(&path).unwrap());
+    report("Open/reload file DB (1.5k rows)", start.elapsed(), 1);
     let _ = std::fs::remove_file(&path);
 }

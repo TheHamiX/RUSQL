@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Restrict `<`, `<=`, `>` and `>=` predicates to a single-column index key range in SELECT, UPDATE and DELETE candidate lookup; the full predicate still decides every row.
+- Share table/column names between the row scopes of one source and move scopes into output rows instead of copying them (~2.5× faster full scans, grouping and sorting here).
+- Decode storage values in place and reuse one field buffer per loaded record, removing per-field and per-record allocations.
+- Treat `a` and `t.a` as one `ORDER BY` name when repeated projections resolve to the same expression.
+- Reject a symlinked `.lock` sidecar as well as a symlinked database file.
+- Track the regression test suite in git; `.gitignore` no longer excludes `tests/`.
+- Reuse the held connection lock when `save_as` receives another spelling of the current database file (such as a relative path), with a regression test.
+- Treat repeated identical projections as one `ORDER BY` name while genuine duplicate aliases still fail.
+- Reject `DISTINCT` queries whose `ORDER BY` terms are not selected expressions, removing ordering by an arbitrary representative row.
+- Compact deleted rows in one pass and replace per-entry hash lookups with sorted-position searches.
 - Bound SELECT source growth and nested-loop pair attempts with configurable `QueryLimits`, including prepared/direct/atomic execution; retain batch and transaction failure guarantees.
 - Use stable bounded heap selection for ORDER BY with LIMIT, preserving tie order, full expression-error visibility and DISTINCT/grouping semantics; add an equivalent-results median/p95 benchmark.
 - Add typed positional/named parameters, owned reusable `PreparedStatement` handles and bounded exact-SQL LRU caching; validate bindings before execution and resolve schema on each use.

@@ -192,11 +192,13 @@ impl Value {
     }
 
     pub fn decode(s: &str) -> Result<Value> {
-        let mut chars = s.chars();
-        let tag = chars
+        let tag = s
+            .chars()
             .next()
             .ok_or_else(|| Error::new("empty encoded value"))?;
-        let rest: String = chars.collect();
+        // The tag is the first character, so its byte length is a valid slice
+        // boundary: decoding needs no intermediate copy of the payload.
+        let rest = &s[tag.len_utf8()..];
         match tag {
             '~' if rest.is_empty() => Ok(Value::Null),
             'b' if rest == "0" || rest == "1" => Ok(Value::Boolean(rest == "1")),
@@ -205,12 +207,12 @@ impl Value {
                 .map(Value::Integer)
                 .map_err(|_| Error::new(format!("bad integer encoding: {s}"))),
             'r' if rest.len() == 16 && rest.bytes().all(|c| c.is_ascii_hexdigit()) => {
-                u64::from_str_radix(&rest, 16)
+                u64::from_str_radix(rest, 16)
                     .map(|bits| Value::Real(f64::from_bits(bits)))
                     .map_err(|_| Error::new(format!("bad real encoding: {s}")))
             }
-            'x' => decode_hex(&rest).map(Value::Blob),
-            't' => unescape_text(&rest).map(Value::Text),
+            'x' => decode_hex(rest).map(Value::Blob),
+            't' => unescape_text(rest).map(Value::Text),
             _ => Err(Error::new(format!("bad value encoding: {s}"))),
         }
     }

@@ -18,20 +18,33 @@ impl Default for Limits {
     }
 }
 
-fn lock_path(path: &Path) -> Result<(PathBuf, std::fs::File)> {
+/// Resolve a database path once for opening and saving: the parent is
+/// canonicalized and the requested file name is appended. Different spellings
+/// of one file therefore compare equal, and symlinks are rejected.
+fn resolve_target(path: &Path) -> Result<PathBuf> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let path = parent.canonicalize()?.join(
+    let target = parent.canonicalize()?.join(
         path.file_name()
             .ok_or_else(|| Error::new("database path needs a file name"))?,
     );
-    if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+    if std::fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_symlink()) {
         return Err(Error::new("database symlinks are not supported"));
     }
+    Ok(target)
+}
+
+fn acquire_lock(path: &Path) -> Result<std::fs::File> {
     let mut name = path.as_os_str().to_os_string();
     name.push(".lock");
+    let name = PathBuf::from(name);
+    // Opening a symlinked sidecar would follow it outside the database
+    // directory, so reject one exactly as for a symlinked database file.
+    if std::fs::symlink_metadata(&name).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(Error::new("database lock symlinks are not supported"));
+    }
     let mut options = std::fs::OpenOptions::new();
     options.read(true).write(true).create(true).truncate(false);
     #[cfg(unix)]
@@ -39,10 +52,16 @@ fn lock_path(path: &Path) -> Result<(PathBuf, std::fs::File)> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let file = options.open(name)?;
+    let file = options.open(&name)?;
     file.try_lock()
         .map_err(|e| Error::new(format!("database lock unavailable: {e}")))?;
-    Ok((path, file))
+    Ok(file)
+}
+
+fn lock_path(path: &Path) -> Result<(PathBuf, std::fs::File)> {
+    let target = resolve_target(path)?;
+    let lock = acquire_lock(&target)?;
+    Ok((target, lock))
 }
 
 use crate::ast::Statement;
@@ -186,13 +205,17 @@ impl Database {
 
     /// Save to a new path and make it the current database file.
     pub fn save_as(&mut self, path: impl AsRef<Path>) -> Result<()> {
-        if self.path.as_deref() == Some(path.as_ref()) {
+        let target = resolve_target(path.as_ref())?;
+        // A different spelling of the file this connection already holds must
+        // reuse its lock: acquiring the same sidecar twice would fail, because
+        // the existing lock is exclusive.
+        if self.path.as_deref() == Some(target.as_path()) {
             return self.save();
         }
-        let (p, lock) = lock_path(path.as_ref())?;
-        self.catalog.save_to(&p)?;
+        let lock = acquire_lock(&target)?;
+        self.catalog.save_to(&target)?;
         self.lock = Some(lock);
-        self.path = Some(p);
+        self.path = Some(target);
         Ok(())
     }
 

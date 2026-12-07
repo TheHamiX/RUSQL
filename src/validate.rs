@@ -5,13 +5,15 @@ use crate::error::{Error, Result};
 use crate::eval::{is_aggregate_name, validate_function, Scope};
 use crate::params::Bindings;
 use crate::value::Value;
+use std::rc::Rc;
 
 pub(crate) fn table_scope(table: &Table, label: &str) -> Scope {
+    let label: Rc<str> = Rc::from(label);
     Scope {
         entries: table
             .columns
             .iter()
-            .map(|c| (label.to_string(), c.name.clone(), Value::Null))
+            .map(|c| (label.clone(), Rc::from(c.name.as_str()), Value::Null))
             .collect(),
     }
 }
@@ -135,6 +137,12 @@ fn normalized(expr: &Expr, scope: &Scope) -> Expr {
     let mut expr = expr.clone();
     normalize_columns(&mut expr, scope);
     expr
+}
+
+/// Structural equality after resolving unqualified column references, so `a`,
+/// `t.a` and differently-cased spellings of one expression compare equal.
+pub(crate) fn same_expression(a: &Expr, b: &Expr, scope: &Scope) -> bool {
+    normalized(a, scope) == normalized(b, scope)
 }
 
 fn normalize_columns(expr: &mut Expr, scope: &Scope) {

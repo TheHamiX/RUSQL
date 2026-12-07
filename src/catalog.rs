@@ -249,19 +249,28 @@ impl Table {
         if removed.is_empty() {
             return Ok(());
         }
-        let mut kept = Vec::with_capacity(self.rows.len() - removed.len());
+        let mut sorted: Vec<usize> = removed.iter().copied().collect();
+        sorted.sort_unstable();
+
+        // Compact rows in one pass with a cursor into the sorted removals, so
+        // the surviving rows are copied once and no hash lookup runs per row.
+        let mut kept = Vec::with_capacity(self.rows.len() - sorted.len());
+        let mut next = 0usize;
         for (ri, row) in std::mem::take(&mut self.rows).into_iter().enumerate() {
-            if !removed.contains(&ri) {
+            if next < sorted.len() && sorted[next] == ri {
+                next += 1;
+            } else {
                 kept.push(row);
             }
         }
         self.rows = kept;
 
-        let mut sorted: Vec<usize> = removed.iter().copied().collect();
-        sorted.sort_unstable();
+        // Index entries are position-keyed: drop removed positions, then shift
+        // survivors by the number of removed positions before them. Both
+        // lookups use the sorted list instead of hashing every entry.
         for idx in self.indexes.values_mut() {
             idx.map.retain(|_, positions| {
-                positions.retain(|p| !removed.contains(p));
+                positions.retain(|p| sorted.binary_search(p).is_err());
                 for p in positions.iter_mut() {
                     *p -= sorted.partition_point(|&r| r < *p);
                 }
@@ -415,11 +424,15 @@ impl Catalog {
         }
         let mut cat = Catalog::default();
         let mut current: Option<Table> = None;
+        // One reusable field buffer keeps loading free of a heap allocation
+        // per record.
+        let mut parts: Vec<&str> = Vec::new();
         for (line_no, line) in lines.enumerate() {
             if line.is_empty() {
                 continue;
             }
-            let parts: Vec<&str> = line.split('\t').collect();
+            parts.clear();
+            parts.extend(line.split('\t'));
             let invalid = || Error::new(format!("bad {} record at line {}", parts[0], line_no + 2));
             match parts[0] {
                 "TABLE" => {

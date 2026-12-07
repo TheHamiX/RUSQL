@@ -3,6 +3,8 @@
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashSet};
+use std::ops::Bound;
+use std::rc::Rc;
 
 use crate::ast::*;
 use crate::catalog::{resolve_columns, Catalog, IndexDef, Table};
@@ -301,6 +303,7 @@ fn update_rows(
         resolved.push((ci, expr));
     }
     let label = t.name.clone();
+    let names = column_names(&label, &t.columns);
     let positions: Vec<usize> = match lookup_index(t, &label, where_clause, bindings) {
         Some(p) => p.into_iter().filter(|&i| i < t.rows.len()).collect(),
         None => (0..t.rows.len()).collect(),
@@ -308,7 +311,7 @@ fn update_rows(
     let mut updates = Vec::new();
     for ri in positions {
         let row = &t.rows[ri];
-        let scope = scope_from_row(&t.name, t, row);
+        let scope = scope_from_row(&names, row);
         let keep = match &where_clause {
             Some(e) => sql_truthy(&eval_expr_bound(e, &scope, None, bindings)?)?,
             None => true,
@@ -342,11 +345,12 @@ fn delete_rows(
     if let Some(expr) = &where_clause {
         validate::expression(expr, &binding, false, bindings)?;
     }
+    let names = column_names(&t.name, &t.columns);
     let positions = lookup_index(t, &t.name, where_clause, bindings)
         .unwrap_or_else(|| (0..t.rows.len()).collect());
     let mut removed = HashSet::new();
     for ri in positions {
-        let scope = scope_from_row(&t.name, t, &t.rows[ri]);
+        let scope = scope_from_row(&names, &t.rows[ri]);
         let matched = match &where_clause {
             Some(expr) => sql_truthy(&eval_expr_bound(expr, &scope, None, bindings)?)?,
             None => true,
@@ -390,7 +394,7 @@ pub(crate) fn select_rows(
     let layout: Vec<_> = binding
         .entries
         .iter()
-        .map(|(t, c, _)| (t.clone(), c.clone()))
+        .map(|(t, c, _)| (t.to_string(), c.to_string()))
         .collect();
     let projections = plan_projections(&sel.projections, &layout)?;
     let names: Vec<String> = projections.iter().map(|p| p.name.clone()).collect();
@@ -420,20 +424,47 @@ pub(crate) fn select_rows(
         }
         let order_expr = match &ob.expr {
             Expr::Column { table: None, name } => {
-                let matches: Vec<_> = projections
+                let mut matches = projections
                     .iter()
-                    .filter(|p| p.name.eq_ignore_ascii_case(name))
-                    .collect();
-                if matches.len() > 1 {
-                    return Err(Error::new(format!("ambiguous ORDER BY alias: {name}")));
+                    .filter(|p| p.name.eq_ignore_ascii_case(name));
+                match matches.next() {
+                    // Repeating one expression under one name yields the same
+                    // values, so it is not an ambiguous reference. Resolving
+                    // unqualified names first also unifies `a` with `t.a`.
+                    Some(first)
+                        if matches.all(|p| {
+                            validate::same_expression(
+                                p.expr.as_ref(),
+                                first.expr.as_ref(),
+                                &binding,
+                            )
+                        }) =>
+                    {
+                        first.expr.as_ref()
+                    }
+                    Some(_) => {
+                        return Err(Error::new(format!("ambiguous ORDER BY alias: {name}")));
+                    }
+                    None => &ob.expr,
                 }
-                matches.first().map_or(&ob.expr, |p| &p.expr)
             }
             _ => &ob.expr,
         };
         validate::expression(order_expr, &binding, true, bindings)?;
         if aggregated {
             validate::grouped(order_expr, &binding, &sel.group_by)?;
+        }
+        // DISTINCT keeps one representative row per value, so ordering by an
+        // expression outside the result set would silently depend on which
+        // duplicate arrived first (and therefore on the chosen scan path).
+        if sel.distinct
+            && !projections
+                .iter()
+                .any(|p| validate::same_expression(order_expr, &p.expr, &binding))
+        {
+            return Err(Error::new(
+                "ORDER BY expressions must appear in the select list when DISTINCT is used",
+            ));
         }
     }
     let mut budget = QueryBudget::new(query_limits);
@@ -486,14 +517,16 @@ pub(crate) fn select_rows(
             });
         }
     } else {
-        for s in &filtered {
+        // The row scope is only needed for ORDER BY here, so move it into the
+        // output row instead of copying every value a second time.
+        for s in filtered {
             let mut values = Vec::with_capacity(projections.len());
             for p in &projections {
-                values.push(eval_expr_bound(&p.expr, s, None, bindings)?);
+                values.push(eval_expr_bound(&p.expr, &s, None, bindings)?);
             }
             out.push(OutRow {
                 values,
-                scope: s.clone(),
+                scope: s,
                 group: None,
             });
         }
@@ -641,26 +674,35 @@ fn expr_name(expr: &Expr) -> String {
     }
 }
 
-fn scope_from_row(label: &str, table: &Table, row: &Row) -> Scope {
-    let entries = table
-        .columns
+/// Table and column names for one source, shared by every row scope.
+fn column_names(label: &str, columns: &[ColumnDef]) -> Vec<(Rc<str>, Rc<str>)> {
+    let label: Rc<str> = Rc::from(label);
+    columns
         .iter()
-        .zip(row.iter())
-        .map(|(c, v)| (label.to_string(), c.name.clone(), v.clone()))
-        .collect();
-    Scope { entries }
+        .map(|c| (label.clone(), Rc::from(c.name.as_str())))
+        .collect()
+}
+
+fn scope_from_row(names: &[(Rc<str>, Rc<str>)], row: &Row) -> Scope {
+    Scope {
+        entries: names
+            .iter()
+            .zip(row)
+            .map(|((t, c), v)| (t.clone(), c.clone(), v.clone()))
+            .collect(),
+    }
 }
 
 fn null_scope(layout: &[(String, String)]) -> Scope {
     Scope {
         entries: layout
             .iter()
-            .map(|(t, c)| (t.clone(), c.clone(), Value::Null))
+            .map(|(t, c)| (Rc::from(t.as_str()), Rc::from(c.as_str()), Value::Null))
             .collect(),
     }
 }
 
-/// Prefer an equality index on a single-table query; otherwise full scan.
+/// Prefer an index on a single-table query; otherwise full scan.
 fn build_initial_source(
     cat: &Catalog,
     from: &Option<TableRef>,
@@ -709,20 +751,77 @@ fn equality_terms(
             ] {
                 if let Expr::Column { table, name } = column {
                     if table.as_ref().is_none_or(|t| t.eq_ignore_ascii_case(label)) {
-                        let v = match value {
-                            Expr::Literal(v) => Some(v),
-                            Expr::Parameter(p) => {
-                                Some(bindings.get(p.slot).expect("parameter preflight completed"))
-                            }
-                            _ => None,
-                        };
-                        if let Some(v) = v {
-                            terms.push((name.clone(), v.clone()));
+                        if let Some(v) = constant_value(value, bindings) {
+                            terms.push((name.clone(), v));
                         }
                     }
                 }
             }
         }
+    }
+}
+
+/// Constant operand of a comparison: a literal or a bound parameter.
+fn constant_value(expr: &Expr, bindings: &Bindings<'_>) -> Option<Value> {
+    match expr {
+        Expr::Literal(v) => Some(v.clone()),
+        Expr::Parameter(p) => bindings.get(p.slot).ok().cloned(),
+        _ => None,
+    }
+}
+
+/// Mirror a comparison so the indexed column is always the left operand.
+/// Other operators pass through and are rejected by `range_term`.
+fn flipped(op: BinaryOp) -> BinaryOp {
+    match op {
+        BinaryOp::Lt => BinaryOp::Gt,
+        BinaryOp::LtEq => BinaryOp::GtEq,
+        BinaryOp::Gt => BinaryOp::Lt,
+        BinaryOp::GtEq => BinaryOp::LtEq,
+        other => other,
+    }
+}
+
+/// `column <op> constant` (in either operand order) for the range operators.
+fn range_term(
+    expr: &Expr,
+    label: &str,
+    bindings: &Bindings<'_>,
+) -> Option<(String, BinaryOp, Value)> {
+    let Expr::Binary { left, op, right } = expr else {
+        return None;
+    };
+    let column_of = |e: &Expr| match e {
+        Expr::Column { table, name }
+            if table.as_ref().is_none_or(|t| t.eq_ignore_ascii_case(label)) =>
+        {
+            Some(name.clone())
+        }
+        _ => None,
+    };
+    let (column, op, bound) = match (column_of(left), column_of(right)) {
+        (Some(column), None) => (column, *op, right.as_ref()),
+        (None, Some(column)) => (column, flipped(*op), left.as_ref()),
+        _ => return None,
+    };
+    if !matches!(
+        op,
+        BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq
+    ) {
+        return None;
+    }
+    Some((column, op, constant_value(bound, bindings)?))
+}
+
+/// Key range of one comparison in the index's `Value` order, which is also the
+/// order SQL comparisons use, so the range holds a superset of matching keys.
+fn range_bounds(value: &Value, op: BinaryOp) -> (Bound<Vec<Value>>, Bound<Vec<Value>>) {
+    let key = vec![value.clone()];
+    match op {
+        BinaryOp::Lt => (Bound::Unbounded, Bound::Excluded(key)),
+        BinaryOp::LtEq => (Bound::Unbounded, Bound::Included(key)),
+        BinaryOp::Gt => (Bound::Excluded(key), Bound::Unbounded),
+        _ => (Bound::Included(key), Bound::Unbounded),
     }
 }
 
@@ -763,6 +862,27 @@ fn lookup_candidates(
     }
     if best.is_some() {
         return best;
+    }
+    // A single-column index can also restrict a range predicate to its keys.
+    if let Some((column, op, value)) = range_term(expr, label, bindings) {
+        // Every comparison with NULL is unknown, so no row can match.
+        if value.is_null() {
+            return Some(Vec::new());
+        }
+        for idx in table.indexes.values() {
+            if idx.columns.len() != 1 || !idx.columns[0].eq_ignore_ascii_case(&column) {
+                continue;
+            }
+            let mut positions: Vec<usize> = idx
+                .map
+                .range(range_bounds(&value, op))
+                .flat_map(|(_, positions)| positions.iter().copied())
+                .collect();
+            positions.sort_unstable();
+            positions.dedup();
+            // Every index on this column holds the same keys, so one is enough.
+            return Some(positions);
+        }
     }
     if let Expr::Binary { left, op, right } = expr {
         match op {
@@ -813,16 +933,17 @@ fn build_source(
         .iter()
         .map(|c| (base_label.clone(), c.name.clone()))
         .collect();
+    let base_names = column_names(&base_label, &base.columns);
     let mut scopes: Vec<Scope> = match positions {
         Some(p) => p
             .iter()
             .filter(|&&i| i < base.rows.len())
-            .map(|&i| scope_from_row(&base_label, base, &base.rows[i]))
+            .map(|&i| scope_from_row(&base_names, &base.rows[i]))
             .collect(),
         None => base
             .rows
             .iter()
-            .map(|row| scope_from_row(&base_label, base, row))
+            .map(|row| scope_from_row(&base_names, row))
             .collect(),
     };
 
@@ -832,16 +953,22 @@ fn build_source(
         for c in &right.columns {
             layout.push((rlabel.clone(), c.name.clone()));
         }
+        let rlabel: Rc<str> = Rc::from(rlabel.as_str());
+        let right_names: Vec<Rc<str>> = right
+            .columns
+            .iter()
+            .map(|c| Rc::from(c.name.as_str()))
+            .collect();
         let mut next = Vec::new();
         for left in &scopes {
             let mut matched = false;
             for rrow in &right.rows {
                 budget.take_join_pair()?;
                 let mut combined = left.clone();
-                for (c, v) in right.columns.iter().zip(rrow.iter()) {
+                for (name, v) in right_names.iter().zip(rrow.iter()) {
                     combined
                         .entries
-                        .push((rlabel.clone(), c.name.clone(), v.clone()));
+                        .push((rlabel.clone(), name.clone(), v.clone()));
                 }
                 let keep = match &join.on {
                     Some(e) => sql_truthy(&eval_expr_bound(e, &combined, None, bindings)?)?,
@@ -856,10 +983,10 @@ fn build_source(
             if !matched && join.kind == JoinKind::Left {
                 budget.check_row_push(next.len())?;
                 let mut combined = left.clone();
-                for c in &right.columns {
+                for name in &right_names {
                     combined
                         .entries
-                        .push((rlabel.clone(), c.name.clone(), Value::Null));
+                        .push((rlabel.clone(), name.clone(), Value::Null));
                 }
                 next.push(combined);
             }

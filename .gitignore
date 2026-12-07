@@ -1,7 +1,6 @@
 /target/
 /graphify-out/
 /.freebuff/
-/tests/
 /.superpowers/
 /docs/superpowers/
 *.db
