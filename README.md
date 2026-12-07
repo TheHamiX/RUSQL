@@ -433,9 +433,11 @@ cargo run --example prepared
 cargo run --release --example bench
 ```
 
-Regression tests cover NULL/numeric semantics, parser and CLI errors, schema binding, grouped queries, indexed/scanned equivalence, mutation atomicity, failed persistence, malformed storage and format validation. CI runs formatting, Clippy and tests on Linux, macOS and Windows.
+The published source includes unit tests for bounded ordering, statement caching,
+transaction snapshots and shell parsing, plus executable documentation examples.
+CI runs formatting, Clippy and these tests on Linux, macOS and Windows.
 
-[CHANGELOG.md](CHANGELOG.md) records the improvements, and [the roadmap](docs/ROADMAP.md) describes the remaining work. Local Graphify outputs live in `graphify-out/`; they and Cargo build artifacts are ignored by Git and are not included in the repository.
+[CHANGELOG.md](CHANGELOG.md) records the improvements, and [the roadmap](docs/ROADMAP.md) describes the remaining work.
 
 ## Roadmap and contributions
 
