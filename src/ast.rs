@@ -141,6 +141,7 @@ pub enum BinaryOp {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Expr {
+    Parameter(Parameter),
     Literal(Value),
     Column {
         table: Option<String>,
@@ -190,4 +191,16 @@ pub enum Expr {
         expr: Box<Expr>,
         to: DataType,
     },
+}
+
+/// A canonical one-based slot, with occurrence spelling retained for labels.
+#[derive(Debug, Clone)]
+pub struct Parameter {
+    pub slot: usize,
+    pub spelling: String,
+}
+impl PartialEq for Parameter {
+    fn eq(&self, other: &Self) -> bool {
+        self.slot == other.slot
+    }
 }

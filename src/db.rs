@@ -49,7 +49,10 @@ use crate::ast::Statement;
 use crate::catalog::Catalog;
 use crate::error::{Error, Result};
 use crate::exec::{self, QueryResult};
+use crate::params::{self, Bindings};
 use crate::parser;
+use crate::statement_cache::StatementCache;
+use crate::{PreparedStatement, Value};
 
 pub struct Database {
     catalog: Arc<Catalog>,
@@ -58,6 +61,7 @@ pub struct Database {
     path: Option<PathBuf>,
     tx: Option<Arc<Catalog>>,
     tx_dirty: bool,
+    statement_cache: StatementCache,
 }
 
 impl Default for Database {
@@ -80,6 +84,7 @@ impl Database {
             path: None,
             tx: None,
             tx_dirty: false,
+            statement_cache: StatementCache::default(),
         }
     }
 
@@ -102,7 +107,61 @@ impl Database {
             path: Some(p),
             tx: None,
             tx_dirty: false,
+            statement_cache: StatementCache::default(),
         })
+    }
+
+    /// Parse one statement without borrowing this database or resolving its schema.
+    pub fn prepare(&self, sql: &str) -> Result<PreparedStatement> {
+        self.check_sql(sql)?;
+        PreparedStatement::parse(sql)
+    }
+    fn check_sql(&self, sql: &str) -> Result<()> {
+        if sql.len() > self.limits.max_sql_bytes {
+            return Err(Error::new("SQL input exceeds byte limit"));
+        }
+        Ok(())
+    }
+    pub fn prepare_cached(&mut self, sql: &str) -> Result<PreparedStatement> {
+        self.check_sql(sql)?;
+        if let Some(p) = self.statement_cache.get(sql) {
+            return Ok(p);
+        }
+        let p = self.prepare(sql)?;
+        self.statement_cache.insert(p.clone());
+        Ok(p)
+    }
+    pub fn execute_prepared(
+        &mut self,
+        prepared: &PreparedStatement,
+        values: &[Value],
+    ) -> Result<QueryResult> {
+        self.check_sql(&prepared.inner.sql)?;
+        let bindings = Bindings::positional(&prepared.inner.parameters, values)?;
+        self.execute_bound(&prepared.inner.statement, &bindings)
+    }
+    pub fn execute_prepared_named(
+        &mut self,
+        prepared: &PreparedStatement,
+        values: &[(&str, Value)],
+    ) -> Result<QueryResult> {
+        self.check_sql(&prepared.inner.sql)?;
+        let bindings = Bindings::named(&prepared.inner.parameters, values)?;
+        self.execute_bound(&prepared.inner.statement, &bindings)
+    }
+    pub fn execute_params(&mut self, sql: &str, values: &[Value]) -> Result<QueryResult> {
+        let p = self.prepare_cached(sql)?;
+        self.execute_prepared(&p, values)
+    }
+    pub fn execute_named(&mut self, sql: &str, values: &[(&str, Value)]) -> Result<QueryResult> {
+        let p = self.prepare_cached(sql)?;
+        self.execute_prepared_named(&p, values)
+    }
+    pub fn set_statement_cache_capacity(&mut self, capacity: usize) {
+        self.statement_cache.set_capacity(capacity);
+    }
+    pub fn clear_statement_cache(&mut self) {
+        self.statement_cache.clear();
     }
 
     pub fn in_transaction(&self) -> bool {
@@ -135,6 +194,9 @@ impl Database {
             return Err(Error::new("SQL input exceeds byte limit"));
         }
         let statements = parser::parse_statements(sql)?;
+        for statement in &statements {
+            params::preflight(statement, &Bindings::empty())?;
+        }
         let mut out = Vec::with_capacity(statements.len());
         for s in statements {
             out.push(self.execute(s)?);
@@ -150,6 +212,9 @@ impl Database {
             return Err(Error::new("SQL input exceeds byte limit"));
         }
         let statements = parser::parse_statements(sql)?;
+        for statement in &statements {
+            params::preflight(statement, &Bindings::empty())?;
+        }
         if statements.iter().any(|s| {
             matches!(
                 s,
@@ -229,8 +294,12 @@ impl Database {
     }
 
     pub fn execute(&mut self, stmt: Statement) -> Result<QueryResult> {
+        self.execute_bound(&stmt, &Bindings::empty())
+    }
+    fn execute_bound(&mut self, stmt: &Statement, bindings: &Bindings<'_>) -> Result<QueryResult> {
+        params::preflight(stmt, bindings)?;
         match stmt {
-            Statement::Select(select) => exec::select_rows(self.current(), &select),
+            Statement::Select(select) => exec::select_rows(self.current(), select, bindings),
             Statement::Begin => {
                 self.begin()?;
                 Ok(QueryResult::command("BEGIN"))
@@ -250,13 +319,14 @@ impl Database {
                 if writes && self.tx.is_none() {
                     if let Some(path) = &self.path {
                         let mut staged = self.catalog.clone();
-                        let result = exec::execute_stmt(Arc::make_mut(&mut staged), other)?;
+                        let result =
+                            exec::execute_stmt_bound(Arc::make_mut(&mut staged), other, bindings)?;
                         staged.save_to(path)?;
                         self.catalog = staged;
                         return Ok(result);
                     }
                 }
-                let result = exec::execute_stmt(self.current_mut(), other)?;
+                let result = exec::execute_stmt_bound(self.current_mut(), other, bindings)?;
                 if writes && self.tx.is_some() {
                     self.tx_dirty = true;
                 }

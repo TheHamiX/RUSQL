@@ -3,6 +3,7 @@ use crate::ast::{Expr, Select, TableRef};
 use crate::catalog::{Catalog, Table};
 use crate::error::{Error, Result};
 use crate::eval::{is_aggregate_name, validate_function, Scope};
+use crate::params::Bindings;
 use crate::value::Value;
 
 pub(crate) fn table_scope(table: &Table, label: &str) -> Scope {
@@ -43,8 +44,16 @@ pub(crate) fn children(expr: &Expr) -> Vec<&Expr> {
     }
 }
 
-pub(crate) fn expression(expr: &Expr, scope: &Scope, allow_aggregate: bool) -> Result<()> {
+pub(crate) fn expression(
+    expr: &Expr,
+    scope: &Scope,
+    allow_aggregate: bool,
+    bindings: &Bindings<'_>,
+) -> Result<()> {
     match expr {
+        Expr::Parameter(p) => {
+            bindings.get(p.slot)?;
+        }
         Expr::Column { table, name } => {
             scope.get(table.as_deref(), name)?;
         }
@@ -70,19 +79,23 @@ pub(crate) fn expression(expr: &Expr, scope: &Scope, allow_aggregate: bool) -> R
                 return Ok(());
             }
             for arg in args {
-                expression(arg, scope, allow_aggregate && !aggregate)?;
+                expression(arg, scope, allow_aggregate && !aggregate, bindings)?;
             }
             return Ok(());
         }
         _ => {}
     }
     for child in children(expr) {
-        expression(child, scope, allow_aggregate)?;
+        expression(child, scope, allow_aggregate, bindings)?;
     }
     Ok(())
 }
 
-pub(crate) fn source_scope(cat: &Catalog, from: &Option<TableRef>) -> Result<Scope> {
+pub(crate) fn source_scope(
+    cat: &Catalog,
+    from: &Option<TableRef>,
+    bindings: &Bindings<'_>,
+) -> Result<Scope> {
     let Some(tr) = from else {
         return Ok(Scope::default());
     };
@@ -99,7 +112,7 @@ pub(crate) fn source_scope(cat: &Catalog, from: &Option<TableRef>) -> Result<Sco
             .entries
             .extend(table_scope(cat.get_table(&join.table)?, label).entries);
         if let Some(on) = &join.on {
-            expression(on, &scope, false)?;
+            expression(on, &scope, false, bindings)?;
         }
     }
     Ok(scope)
@@ -210,19 +223,19 @@ pub(crate) fn grouped(expr: &Expr, scope: &Scope, groups: &[Expr]) -> Result<()>
     Ok(())
 }
 
-pub(crate) fn select_clauses(sel: &Select, scope: &Scope) -> Result<()> {
+pub(crate) fn select_clauses(sel: &Select, scope: &Scope, bindings: &Bindings<'_>) -> Result<()> {
     if let Some(expr) = &sel.where_clause {
-        expression(expr, scope, false)?;
+        expression(expr, scope, false, bindings)?;
     }
     for group in &sel.group_by {
-        expression(group, scope, false)?;
+        expression(group, scope, false, bindings)?;
     }
     if let Some(expr) = &sel.having {
-        expression(expr, scope, true)?;
+        expression(expr, scope, true, bindings)?;
     }
     // LIMIT/OFFSET cannot refer to a row or an aggregate.
     for expr in sel.limit.iter().chain(sel.offset.iter()) {
-        expression(expr, &Scope::default(), false)?;
+        expression(expr, &Scope::default(), false, bindings)?;
     }
     Ok(())
 }

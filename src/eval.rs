@@ -1,5 +1,6 @@
 //! Expression evaluation, scalar functions and aggregates.
 
+use crate::params::Bindings;
 use std::cmp::Ordering;
 use std::collections::HashSet;
 
@@ -189,8 +190,8 @@ pub fn contains_aggregate(expr: &Expr) -> bool {
     }
 }
 
-pub fn eval_const_int(expr: &Expr) -> Result<usize> {
-    let v = eval_expr(expr, &Scope::default(), None)?;
+pub(crate) fn eval_const_int_bound(expr: &Expr, bindings: &Bindings<'_>) -> Result<usize> {
+    let v = eval_expr_bound(expr, &Scope::default(), None, bindings)?;
     match v {
         Value::Integer(i) if i >= 0 => usize::try_from(i)
             .map_err(|_| Error::new("LIMIT/OFFSET is too large for this platform")),
@@ -198,20 +199,26 @@ pub fn eval_const_int(expr: &Expr) -> Result<usize> {
     }
 }
 
-pub fn eval_expr(expr: &Expr, scope: &Scope, group: Option<&[Scope]>) -> Result<Value> {
+pub(crate) fn eval_expr_bound(
+    expr: &Expr,
+    scope: &Scope,
+    group: Option<&[Scope]>,
+    bindings: &Bindings<'_>,
+) -> Result<Value> {
     match expr {
+        Expr::Parameter(p) => Ok(bindings.get(p.slot)?.clone()),
         Expr::Literal(v) => Ok(v.clone()),
         Expr::Column { table, name } => scope.get(table.as_deref(), name),
         Expr::Star => Err(Error::new("'*' is not allowed here")),
         Expr::Unary { op, expr } => {
-            let v = eval_expr(expr, scope, group)?;
+            let v = eval_expr_bound(expr, scope, group, bindings)?;
             match op {
                 UnaryOp::Neg => negate(&v),
                 UnaryOp::Not => sql_not(v),
             }
         }
         Expr::Binary { left, op, right } => {
-            let l = eval_expr(left, scope, group)?;
+            let l = eval_expr_bound(left, scope, group, bindings)?;
             // A decisive left operand avoids evaluating a potentially invalid
             // or expensive right operand. UNKNOWN still needs the right side.
             if *op == BinaryOp::And && !l.is_null() && !sql_truthy(&l)? {
@@ -220,16 +227,16 @@ pub fn eval_expr(expr: &Expr, scope: &Scope, group: Option<&[Scope]>) -> Result<
             if *op == BinaryOp::Or && sql_truthy(&l)? {
                 return Ok(Value::Boolean(true));
             }
-            let r = eval_expr(right, scope, group)?;
+            let r = eval_expr_bound(right, scope, group, bindings)?;
             eval_binary(op, &l, &r)
         }
         Expr::Function {
             name,
             args,
             distinct,
-        } => eval_function(name, args, *distinct, scope, group),
+        } => eval_function(name, args, *distinct, scope, group, bindings),
         Expr::IsNull { expr, negated } => {
-            let v = eval_expr(expr, scope, group)?;
+            let v = eval_expr_bound(expr, scope, group, bindings)?;
             Ok(Value::Boolean(v.is_null() != *negated))
         }
         Expr::Between {
@@ -238,9 +245,9 @@ pub fn eval_expr(expr: &Expr, scope: &Scope, group: Option<&[Scope]>) -> Result<
             high,
             negated,
         } => {
-            let v = eval_expr(expr, scope, group)?;
-            let lo = eval_expr(low, scope, group)?;
-            let hi = eval_expr(high, scope, group)?;
+            let v = eval_expr_bound(expr, scope, group, bindings)?;
+            let lo = eval_expr_bound(low, scope, group, bindings)?;
+            let hi = eval_expr_bound(high, scope, group, bindings)?;
             let lower = eval_binary(&BinaryOp::GtEq, &v, &lo)?;
             let upper = eval_binary(&BinaryOp::LtEq, &v, &hi)?;
             let inside = sql_and(&lower, &upper)?;
@@ -255,7 +262,7 @@ pub fn eval_expr(expr: &Expr, scope: &Scope, group: Option<&[Scope]>) -> Result<
             list,
             negated,
         } => {
-            let v = eval_expr(expr, scope, group)?;
+            let v = eval_expr_bound(expr, scope, group, bindings)?;
             if list.is_empty() {
                 return Ok(Value::Boolean(*negated));
             }
@@ -264,7 +271,7 @@ pub fn eval_expr(expr: &Expr, scope: &Scope, group: Option<&[Scope]>) -> Result<
             }
             let mut unknown = false;
             for item in list {
-                let iv = eval_expr(item, scope, group)?;
+                let iv = eval_expr_bound(item, scope, group, bindings)?;
                 if iv.is_null() {
                     unknown = true;
                 } else if v.cmp(&iv) == Ordering::Equal {
@@ -282,8 +289,8 @@ pub fn eval_expr(expr: &Expr, scope: &Scope, group: Option<&[Scope]>) -> Result<
             pattern,
             negated,
         } => {
-            let v = eval_expr(expr, scope, group)?;
-            let p = eval_expr(pattern, scope, group)?;
+            let v = eval_expr_bound(expr, scope, group, bindings)?;
+            let p = eval_expr_bound(pattern, scope, group, bindings)?;
             if v.is_null() || p.is_null() {
                 return Ok(Value::Null);
             }
@@ -301,9 +308,10 @@ pub fn eval_expr(expr: &Expr, scope: &Scope, group: Option<&[Scope]>) -> Result<
             else_expr.as_deref(),
             scope,
             group,
+            bindings,
         ),
         Expr::Cast { expr, to } => {
-            let v = eval_expr(expr, scope, group)?;
+            let v = eval_expr_bound(expr, scope, group, bindings)?;
             v.cast_to(*to)
         }
     }
@@ -315,25 +323,26 @@ fn eval_case(
     else_expr: Option<&Expr>,
     scope: &Scope,
     group: Option<&[Scope]>,
+    bindings: &Bindings<'_>,
 ) -> Result<Value> {
     if let Some(op_expr) = operand {
-        let op = eval_expr(op_expr, scope, group)?;
+        let op = eval_expr_bound(op_expr, scope, group, bindings)?;
         for (when, then) in branches {
-            let wv = eval_expr(when, scope, group)?;
+            let wv = eval_expr_bound(when, scope, group, bindings)?;
             if !op.is_null() && !wv.is_null() && op.cmp(&wv) == Ordering::Equal {
-                return eval_expr(then, scope, group);
+                return eval_expr_bound(then, scope, group, bindings);
             }
         }
     } else {
         for (when, then) in branches {
-            let wv = eval_expr(when, scope, group)?;
+            let wv = eval_expr_bound(when, scope, group, bindings)?;
             if sql_truthy(&wv)? {
-                return eval_expr(then, scope, group);
+                return eval_expr_bound(then, scope, group, bindings);
             }
         }
     }
     match else_expr {
-        Some(e) => eval_expr(e, scope, group),
+        Some(e) => eval_expr_bound(e, scope, group, bindings),
         None => Ok(Value::Null),
     }
 }
@@ -468,6 +477,7 @@ fn eval_function(
     distinct: bool,
     scope: &Scope,
     group: Option<&[Scope]>,
+    bindings: &Bindings<'_>,
 ) -> Result<Value> {
     let lower = name.to_ascii_lowercase();
     validate_function(
@@ -480,7 +490,7 @@ fn eval_function(
         let g = group.ok_or_else(|| {
             Error::new(format!("aggregate function {lower}() is not allowed here"))
         })?;
-        return eval_aggregate(&lower, args, distinct, g);
+        return eval_aggregate(&lower, args, distinct, g, bindings);
     }
     if distinct {
         return Err(Error::new("DISTINCT is only valid in aggregate functions"));
@@ -496,7 +506,7 @@ fn eval_function(
             }));
         }
         for arg in args {
-            let value = eval_expr(arg, scope, group)?;
+            let value = eval_expr_bound(arg, scope, group, bindings)?;
             if !value.is_null() {
                 return Ok(value);
             }
@@ -505,12 +515,18 @@ fn eval_function(
     }
     let mut argv = Vec::with_capacity(args.len());
     for a in args {
-        argv.push(eval_expr(a, scope, group)?);
+        argv.push(eval_expr_bound(a, scope, group, bindings)?);
     }
     eval_scalar(&lower, &argv)
 }
 
-fn eval_aggregate(name: &str, args: &[Expr], distinct: bool, group: &[Scope]) -> Result<Value> {
+fn eval_aggregate(
+    name: &str,
+    args: &[Expr],
+    distinct: bool,
+    group: &[Scope],
+    bindings: &Bindings<'_>,
+) -> Result<Value> {
     if args.len() == 1 && matches!(args[0], Expr::Star) {
         if distinct {
             return Err(Error::new("DISTINCT cannot be used with '*'"));
@@ -527,7 +543,7 @@ fn eval_aggregate(name: &str, args: &[Expr], distinct: bool, group: &[Scope]) ->
     }
     let mut values: Vec<Value> = Vec::new();
     for s in group {
-        let v = eval_expr(&args[0], s, None)?;
+        let v = eval_expr_bound(&args[0], s, None, bindings)?;
         if !v.is_null() {
             values.push(v);
         }
@@ -849,4 +865,15 @@ fn like_match(text: &str, pattern: &str) -> bool {
         }
     }
     dp[t.len()]
+}
+
+/// Evaluate with no parameter bindings, checking even skipped branches.
+pub fn eval_expr(expr: &Expr, scope: &Scope, group: Option<&[Scope]>) -> Result<Value> {
+    let bindings = Bindings::empty();
+    crate::params::preflight_expr(expr, &bindings)?;
+    eval_expr_bound(expr, scope, group, &bindings)
+}
+pub fn eval_const_int(expr: &Expr) -> Result<usize> {
+    crate::params::preflight_expr(expr, &Bindings::empty())?;
+    eval_const_int_bound(expr, &Bindings::empty())
 }

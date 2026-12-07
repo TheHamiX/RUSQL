@@ -1,12 +1,14 @@
 //! Statement execution: DDL, DML and the SELECT pipeline.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashSet};
 
 use crate::ast::*;
 use crate::catalog::{resolve_columns, Catalog, IndexDef, Table};
 use crate::error::{Error, Result};
-use crate::eval::{contains_aggregate, eval_const_int, eval_expr, sql_truthy, Scope};
+use crate::eval::{contains_aggregate, eval_const_int_bound, eval_expr_bound, sql_truthy, Scope};
+use crate::params::Bindings;
 use crate::validate;
 use crate::value::{Row, Value};
 
@@ -32,41 +34,58 @@ impl QueryResult {
 }
 
 pub fn execute_stmt(cat: &mut Catalog, stmt: Statement) -> Result<QueryResult> {
+    execute_stmt_bound(cat, &stmt, &Bindings::empty())
+}
+pub(crate) fn execute_stmt_bound(
+    cat: &mut Catalog,
+    stmt: &Statement,
+    bindings: &Bindings<'_>,
+) -> Result<QueryResult> {
+    crate::params::preflight(stmt, bindings)?;
     match stmt {
         Statement::CreateTable {
             name,
             if_not_exists,
             columns,
-        } => create_table(cat, name, if_not_exists, columns),
-        Statement::DropTable { name, if_exists } => drop_table(cat, name, if_exists),
+        } => create_table(cat, name.clone(), *if_not_exists, columns.clone()),
+        Statement::DropTable { name, if_exists } => drop_table(cat, name.clone(), *if_exists),
         Statement::CreateIndex {
             name,
             table,
             columns,
             unique,
             if_not_exists,
-        } => create_index(cat, name, table, columns, unique, if_not_exists),
-        Statement::AlterTable { name, action } => crate::schema::alter_table(cat, name, action),
+        } => create_index(
+            cat,
+            name.clone(),
+            table.clone(),
+            columns.clone(),
+            *unique,
+            *if_not_exists,
+        ),
+        Statement::AlterTable { name, action } => {
+            crate::schema::alter_table(cat, name.clone(), action.clone())
+        }
         Statement::DropIndex {
             name,
             table,
             if_exists,
-        } => crate::schema::drop_index(cat, name, table, if_exists),
+        } => crate::schema::drop_index(cat, name.clone(), table.clone(), *if_exists),
         Statement::Insert {
             table,
             columns,
             rows,
-        } => insert_rows(cat, table, columns, rows),
+        } => insert_rows(cat, table, columns, rows, bindings),
         Statement::Update {
             table,
             assignments,
             where_clause,
-        } => update_rows(cat, table, assignments, where_clause),
+        } => update_rows(cat, table, assignments, where_clause, bindings),
         Statement::Delete {
             table,
             where_clause,
-        } => delete_rows(cat, table, where_clause),
-        Statement::Select(select) => select_rows(cat, &select),
+        } => delete_rows(cat, table, where_clause, bindings),
+        Statement::Select(select) => select_rows(cat, select, bindings),
         Statement::Begin | Statement::Commit | Statement::Rollback => {
             Err(Error::new("transaction statement handled by the database"))
         }
@@ -200,17 +219,18 @@ fn create_index(
 
 fn insert_rows(
     cat: &mut Catalog,
-    table: String,
-    columns: Vec<String>,
-    value_rows: Vec<Vec<Expr>>,
+    table: &str,
+    columns: &[String],
+    value_rows: &[Vec<Expr>],
+    bindings: &Bindings<'_>,
 ) -> Result<QueryResult> {
-    let t = cat.get_table_mut(&table)?;
+    let t = cat.get_table_mut(table)?;
     let col_indices: Vec<usize> = if columns.is_empty() {
         (0..t.columns.len()).collect()
     } else {
         let mut out = Vec::new();
         let mut seen = BTreeMap::new();
-        for c in &columns {
+        for c in columns {
             let i = t
                 .column_index(c)
                 .ok_or_else(|| Error::new(format!("no such column: {c}")))?;
@@ -238,8 +258,8 @@ fn insert_rows(
             .map(|c| c.default.clone().unwrap_or(Value::Null))
             .collect();
         for (expr, &ci) in exprs.iter().zip(col_indices.iter()) {
-            validate::expression(expr, &empty, false)?;
-            let v = eval_expr(expr, &empty, None)?;
+            validate::expression(expr, &empty, false, bindings)?;
+            let v = eval_expr_bound(expr, &empty, None, bindings)?;
             full[ci] = v.coerce_to(t.columns[ci].data_type)?;
         }
         new_rows.push(full);
@@ -255,29 +275,30 @@ fn insert_rows(
 
 fn update_rows(
     cat: &mut Catalog,
-    table: String,
-    assignments: Vec<(String, Expr)>,
-    where_clause: Option<Expr>,
+    table: &str,
+    assignments: &[(String, Expr)],
+    where_clause: &Option<Expr>,
+    bindings: &Bindings<'_>,
 ) -> Result<QueryResult> {
-    let t = cat.get_table_mut(&table)?;
+    let t = cat.get_table_mut(table)?;
     let binding = validate::table_scope(t, &t.name);
     if let Some(expr) = &where_clause {
-        validate::expression(expr, &binding, false)?;
+        validate::expression(expr, &binding, false, bindings)?;
     }
     let mut resolved = Vec::with_capacity(assignments.len());
     let mut assigned = HashSet::new();
-    for (col, expr) in &assignments {
+    for (col, expr) in assignments {
         let ci = t
             .column_index(col)
             .ok_or_else(|| Error::new(format!("no such column: {col}")))?;
         if !assigned.insert(ci) {
             return Err(Error::new(format!("duplicate assignment: {col}")));
         }
-        validate::expression(expr, &binding, false)?;
+        validate::expression(expr, &binding, false, bindings)?;
         resolved.push((ci, expr));
     }
     let label = t.name.clone();
-    let positions: Vec<usize> = match lookup_index(t, &label, &where_clause) {
+    let positions: Vec<usize> = match lookup_index(t, &label, where_clause, bindings) {
         Some(p) => p.into_iter().filter(|&i| i < t.rows.len()).collect(),
         None => (0..t.rows.len()).collect(),
     };
@@ -286,7 +307,7 @@ fn update_rows(
         let row = &t.rows[ri];
         let scope = scope_from_row(&t.name, t, row);
         let keep = match &where_clause {
-            Some(e) => sql_truthy(&eval_expr(e, &scope, None)?)?,
+            Some(e) => sql_truthy(&eval_expr_bound(e, &scope, None, bindings)?)?,
             None => true,
         };
         if !keep {
@@ -294,7 +315,7 @@ fn update_rows(
         }
         let mut new_row = row.clone();
         for (ci, expr) in &resolved {
-            let v = eval_expr(expr, &scope, None)?;
+            let v = eval_expr_bound(expr, &scope, None, bindings)?;
             new_row[*ci] = v.coerce_to(t.columns[*ci].data_type)?;
         }
         updates.push((ri, new_row));
@@ -309,21 +330,22 @@ fn update_rows(
 
 fn delete_rows(
     cat: &mut Catalog,
-    table: String,
-    where_clause: Option<Expr>,
+    table: &str,
+    where_clause: &Option<Expr>,
+    bindings: &Bindings<'_>,
 ) -> Result<QueryResult> {
-    let t = cat.get_table_mut(&table)?;
+    let t = cat.get_table_mut(table)?;
     let binding = validate::table_scope(t, &t.name);
     if let Some(expr) = &where_clause {
-        validate::expression(expr, &binding, false)?;
+        validate::expression(expr, &binding, false, bindings)?;
     }
-    let positions =
-        lookup_index(t, &t.name, &where_clause).unwrap_or_else(|| (0..t.rows.len()).collect());
+    let positions = lookup_index(t, &t.name, where_clause, bindings)
+        .unwrap_or_else(|| (0..t.rows.len()).collect());
     let mut removed = HashSet::new();
     for ri in positions {
         let scope = scope_from_row(&t.name, t, &t.rows[ri]);
         let matched = match &where_clause {
-            Some(expr) => sql_truthy(&eval_expr(expr, &scope, None)?)?,
+            Some(expr) => sql_truthy(&eval_expr_bound(expr, &scope, None, bindings)?)?,
             None => true,
         };
         if matched {
@@ -343,8 +365,8 @@ fn delete_rows(
 /// One joined row per entry plus the (table, column) layout of the FROM clause.
 type Source = (Vec<Scope>, Vec<(String, String)>);
 
-struct Proj {
-    expr: Expr,
+struct Proj<'a> {
+    expr: Cow<'a, Expr>,
     name: String,
 }
 
@@ -354,9 +376,13 @@ struct OutRow {
     group: Option<Vec<Scope>>,
 }
 
-pub(crate) fn select_rows(cat: &Catalog, sel: &Select) -> Result<QueryResult> {
-    let binding = validate::source_scope(cat, &sel.from)?;
-    validate::select_clauses(sel, &binding)?;
+pub(crate) fn select_rows(
+    cat: &Catalog,
+    sel: &Select,
+    bindings: &Bindings<'_>,
+) -> Result<QueryResult> {
+    let binding = validate::source_scope(cat, &sel.from, bindings)?;
+    validate::select_clauses(sel, &binding, bindings)?;
     let layout: Vec<_> = binding
         .entries
         .iter()
@@ -372,7 +398,7 @@ pub(crate) fn select_rows(cat: &Catalog, sel: &Select) -> Result<QueryResult> {
         return Err(Error::new("HAVING requires GROUP BY or an aggregate"));
     }
     for p in &projections {
-        validate::expression(&p.expr, &binding, true)?;
+        validate::expression(&p.expr, &binding, true, bindings)?;
         if aggregated {
             validate::grouped(&p.expr, &binding, &sel.group_by)?;
         }
@@ -401,17 +427,17 @@ pub(crate) fn select_rows(cat: &Catalog, sel: &Select) -> Result<QueryResult> {
             }
             _ => &ob.expr,
         };
-        validate::expression(order_expr, &binding, true)?;
+        validate::expression(order_expr, &binding, true, bindings)?;
         if aggregated {
             validate::grouped(order_expr, &binding, &sel.group_by)?;
         }
     }
-    let (scopes, _) = build_initial_source(cat, &sel.from, &sel.where_clause)?;
+    let (scopes, _) = build_initial_source(cat, &sel.from, &sel.where_clause, bindings)?;
 
     let mut filtered = Vec::new();
     for s in scopes {
         let keep = match &sel.where_clause {
-            Some(e) => sql_truthy(&eval_expr(e, &s, None)?)?,
+            Some(e) => sql_truthy(&eval_expr_bound(e, &s, None, bindings)?)?,
             None => true,
         };
         if keep {
@@ -428,7 +454,7 @@ pub(crate) fn select_rows(cat: &Catalog, sel: &Select) -> Result<QueryResult> {
             for s in &filtered {
                 let mut key = Vec::with_capacity(sel.group_by.len());
                 for g in &sel.group_by {
-                    key.push(eval_expr(g, s, None)?);
+                    key.push(eval_expr_bound(g, s, None, bindings)?);
                 }
                 groups.entry(key).or_default().push(s.clone());
             }
@@ -439,13 +465,13 @@ pub(crate) fn select_rows(cat: &Catalog, sel: &Select) -> Result<QueryResult> {
                 .cloned()
                 .unwrap_or_else(|| null_scope(&layout));
             if let Some(having) = &sel.having {
-                if !sql_truthy(&eval_expr(having, &rep, Some(&group))?)? {
+                if !sql_truthy(&eval_expr_bound(having, &rep, Some(&group), bindings)?)? {
                     continue;
                 }
             }
             let mut values = Vec::with_capacity(projections.len());
             for p in &projections {
-                values.push(eval_expr(&p.expr, &rep, Some(&group))?);
+                values.push(eval_expr_bound(&p.expr, &rep, Some(&group), bindings)?);
             }
             out.push(OutRow {
                 values,
@@ -457,7 +483,7 @@ pub(crate) fn select_rows(cat: &Catalog, sel: &Select) -> Result<QueryResult> {
         for s in &filtered {
             let mut values = Vec::with_capacity(projections.len());
             for p in &projections {
-                values.push(eval_expr(&p.expr, s, None)?);
+                values.push(eval_expr_bound(&p.expr, s, None, bindings)?);
             }
             out.push(OutRow {
                 values,
@@ -477,7 +503,7 @@ pub(crate) fn select_rows(cat: &Catalog, sel: &Select) -> Result<QueryResult> {
         for r in out {
             let mut keys = Vec::with_capacity(sel.order_by.len());
             for ob in &sel.order_by {
-                keys.push(order_value(&ob.expr, &r, &names)?);
+                keys.push(order_value(&ob.expr, &r, &names, bindings)?);
             }
             keyed.push((keys, r));
         }
@@ -497,13 +523,15 @@ pub(crate) fn select_rows(cat: &Catalog, sel: &Select) -> Result<QueryResult> {
     }
 
     let offset = match &sel.offset {
-        Some(e) => eval_const_int(e)?,
+        Some(e) => eval_const_int_bound(e, bindings)?,
         None => 0,
     };
     let total = out.len();
     let start = offset.min(total);
     let end = match &sel.limit {
-        Some(e) => start.saturating_add(eval_const_int(e)?).min(total),
+        Some(e) => start
+            .saturating_add(eval_const_int_bound(e, bindings)?)
+            .min(total),
         None => total,
     };
     let rows = out[start..end].iter().map(|r| r.values.clone()).collect();
@@ -514,26 +542,34 @@ pub(crate) fn select_rows(cat: &Catalog, sel: &Select) -> Result<QueryResult> {
     })
 }
 
-fn order_value(expr: &Expr, row: &OutRow, names: &[String]) -> Result<Value> {
+fn order_value(
+    expr: &Expr,
+    row: &OutRow,
+    names: &[String],
+    bindings: &Bindings<'_>,
+) -> Result<Value> {
     if let Expr::Column { table: None, name } = expr {
         if let Some(pos) = names.iter().position(|n| n.eq_ignore_ascii_case(name)) {
             return Ok(row.values[pos].clone());
         }
     }
-    eval_expr(expr, &row.scope, row.group.as_deref())
+    eval_expr_bound(expr, &row.scope, row.group.as_deref(), bindings)
 }
 
-fn plan_projections(items: &[SelectItem], layout: &[(String, String)]) -> Result<Vec<Proj>> {
+fn plan_projections<'a>(
+    items: &'a [SelectItem],
+    layout: &[(String, String)],
+) -> Result<Vec<Proj<'a>>> {
     let mut out = Vec::new();
     for item in items {
         match item {
             SelectItem::Star => {
                 for (t, c) in layout {
                     out.push(Proj {
-                        expr: Expr::Column {
+                        expr: Cow::Owned(Expr::Column {
                             table: Some(t.clone()),
                             name: c.clone(),
-                        },
+                        }),
                         name: c.clone(),
                     });
                 }
@@ -544,10 +580,10 @@ fn plan_projections(items: &[SelectItem], layout: &[(String, String)]) -> Result
                     if lt.eq_ignore_ascii_case(t) {
                         found = true;
                         out.push(Proj {
-                            expr: Expr::Column {
+                            expr: Cow::Owned(Expr::Column {
                                 table: Some(lt.clone()),
                                 name: c.clone(),
-                            },
+                            }),
                             name: c.clone(),
                         });
                     }
@@ -559,7 +595,7 @@ fn plan_projections(items: &[SelectItem], layout: &[(String, String)]) -> Result
             SelectItem::Expr { expr, alias } => {
                 let name = alias.clone().unwrap_or_else(|| expr_name(expr));
                 out.push(Proj {
-                    expr: expr.clone(),
+                    expr: Cow::Borrowed(expr),
                     name,
                 });
             }
@@ -578,6 +614,7 @@ fn expr_name(expr: &Expr) -> String {
             table: Some(t),
             name,
         } => format!("{t}.{name}"),
+        Expr::Parameter(p) => p.spelling.clone(),
         Expr::Literal(v) => v.to_display(),
         Expr::Function { name, args, .. } => {
             let inner: Vec<String> = args.iter().map(expr_name).collect();
@@ -612,54 +649,74 @@ fn build_initial_source(
     cat: &Catalog,
     from: &Option<TableRef>,
     where_clause: &Option<Expr>,
+    bindings: &Bindings<'_>,
 ) -> Result<Source> {
     if let Some(tr) = from {
         if tr.joins.is_empty() {
             let table = cat.get_table(&tr.name)?;
             let label = tr.alias.clone().unwrap_or_else(|| tr.name.clone());
-            if let Some(positions) = lookup_index(table, &label, where_clause) {
-                return build_source(cat, from, Some(&positions));
+            if let Some(positions) = lookup_index(table, &label, where_clause, bindings) {
+                return build_source(cat, from, Some(&positions), bindings);
             }
         }
     }
-    build_source(cat, from, None)
+    build_source(cat, from, None, bindings)
 }
 
 /// Candidate lookup only: callers always evaluate the complete predicate.
 /// Conjunctions can use composite equality indexes or any usable sub-index;
 /// disjunctions use an index only when both branches provide candidates.
-fn lookup_index(table: &Table, label: &str, where_clause: &Option<Expr>) -> Option<Vec<usize>> {
-    lookup_candidates(table, label, where_clause.as_ref()?)
+fn lookup_index(
+    table: &Table,
+    label: &str,
+    where_clause: &Option<Expr>,
+    bindings: &Bindings<'_>,
+) -> Option<Vec<usize>> {
+    lookup_candidates(table, label, where_clause.as_ref()?, bindings)
 }
 
-fn equality_terms<'a>(expr: &'a Expr, label: &str, terms: &mut Vec<(&'a str, &'a Value)>) {
+fn equality_terms(
+    expr: &Expr,
+    label: &str,
+    terms: &mut Vec<(String, Value)>,
+    bindings: &Bindings<'_>,
+) {
     if let Expr::Binary { left, op, right } = expr {
         if *op == BinaryOp::And {
-            equality_terms(left, label, terms);
-            equality_terms(right, label, terms);
+            equality_terms(left, label, terms, bindings);
+            equality_terms(right, label, terms, bindings);
         } else if *op == BinaryOp::Eq {
-            let pair = match (left.as_ref(), right.as_ref()) {
-                (Expr::Column { table, name }, Expr::Literal(value))
-                | (Expr::Literal(value), Expr::Column { table, name }) => {
-                    Some((table, name, value))
-                }
-                _ => None,
-            };
-            if let Some((hint, name, value)) = pair {
-                if hint
-                    .as_ref()
-                    .is_none_or(|hint| hint.eq_ignore_ascii_case(label))
-                {
-                    terms.push((name, value));
+            for (column, value) in [
+                (left.as_ref(), right.as_ref()),
+                (right.as_ref(), left.as_ref()),
+            ] {
+                if let Expr::Column { table, name } = column {
+                    if table.as_ref().is_none_or(|t| t.eq_ignore_ascii_case(label)) {
+                        let v = match value {
+                            Expr::Literal(v) => Some(v),
+                            Expr::Parameter(p) => {
+                                Some(bindings.get(p.slot).expect("parameter preflight completed"))
+                            }
+                            _ => None,
+                        };
+                        if let Some(v) = v {
+                            terms.push((name.clone(), v.clone()));
+                        }
+                    }
                 }
             }
         }
     }
 }
 
-fn lookup_candidates(table: &Table, label: &str, expr: &Expr) -> Option<Vec<usize>> {
+fn lookup_candidates(
+    table: &Table,
+    label: &str,
+    expr: &Expr,
+    bindings: &Bindings<'_>,
+) -> Option<Vec<usize>> {
     let mut terms = Vec::new();
-    equality_terms(expr, label, &mut terms);
+    equality_terms(expr, label, &mut terms, bindings);
     if terms.iter().any(|(_, value)| value.is_null()) {
         return Some(Vec::new());
     }
@@ -675,7 +732,7 @@ fn lookup_candidates(table: &Table, label: &str, expr: &Expr) -> Option<Vec<usiz
                 terms
                     .iter()
                     .find(|(name, _)| name.eq_ignore_ascii_case(column))
-                    .map(|(_, v)| (*v).clone())
+                    .map(|(_, v)| v.clone())
             })
             .collect();
         if let Some(key) = key {
@@ -693,16 +750,16 @@ fn lookup_candidates(table: &Table, label: &str, expr: &Expr) -> Option<Vec<usiz
     if let Expr::Binary { left, op, right } = expr {
         match op {
             BinaryOp::And => match (
-                lookup_candidates(table, label, left),
-                lookup_candidates(table, label, right),
+                lookup_candidates(table, label, left, bindings),
+                lookup_candidates(table, label, right, bindings),
             ) {
                 (Some(a), Some(b)) => Some(if a.len() <= b.len() { a } else { b }),
                 (Some(a), None) | (None, Some(a)) => Some(a),
                 _ => None,
             },
             BinaryOp::Or => {
-                let mut positions = lookup_candidates(table, label, left)?;
-                positions.extend(lookup_candidates(table, label, right)?);
+                let mut positions = lookup_candidates(table, label, left, bindings)?;
+                positions.extend(lookup_candidates(table, label, right, bindings)?);
                 positions.sort_unstable();
                 positions.dedup();
                 Some(positions)
@@ -718,6 +775,7 @@ fn build_source(
     cat: &Catalog,
     from: &Option<TableRef>,
     positions: Option<&[usize]>,
+    bindings: &Bindings<'_>,
 ) -> Result<Source> {
     let tr = match from {
         Some(tr) => tr,
@@ -760,7 +818,7 @@ fn build_source(
                         .push((rlabel.clone(), c.name.clone(), v.clone()));
                 }
                 let keep = match &join.on {
-                    Some(e) => sql_truthy(&eval_expr(e, &combined, None)?)?,
+                    Some(e) => sql_truthy(&eval_expr_bound(e, &combined, None, bindings)?)?,
                     None => true,
                 };
                 if keep {

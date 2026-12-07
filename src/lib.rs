@@ -28,12 +28,16 @@ pub mod error;
 pub mod eval;
 pub mod exec;
 pub mod lexer;
+mod params;
 pub mod parser;
 mod schema;
+pub mod statement;
+mod statement_cache;
 mod validate;
 pub mod value;
 
 pub use db::{Database, Limits};
 pub use error::{Error, Result};
 pub use exec::QueryResult;
+pub use statement::PreparedStatement;
 pub use value::{DataType, Row, Value};

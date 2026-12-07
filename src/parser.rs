@@ -6,11 +6,21 @@ use crate::lexer::{sym_str, tokenize, Sym, Token};
 use crate::value::{DataType, Value};
 
 pub fn parse_statements(sql: &str) -> Result<Vec<Statement>> {
+    Ok(parse_with_metadata(sql)?
+        .into_iter()
+        .map(|(s, _)| s)
+        .collect())
+}
+
+pub(crate) fn parse_with_metadata(
+    sql: &str,
+) -> Result<Vec<(Statement, crate::params::ParameterMetadata)>> {
     let tokens = tokenize(sql)?;
     let mut p = Parser {
         tokens,
         pos: 0,
         nesting: 0,
+        parameters: Default::default(),
     };
     let mut out = Vec::new();
     loop {
@@ -18,7 +28,8 @@ pub fn parse_statements(sql: &str) -> Result<Vec<Statement>> {
         if p.at_end() {
             break;
         }
-        out.push(p.parse_statement()?);
+        let statement = p.parse_statement()?;
+        out.push((statement, std::mem::take(&mut p.parameters)));
         if !p.at_end() && !matches!(p.peek(), Token::Symbol(Sym::Semicolon)) {
             return Err(Error::new(format!(
                 "expected ';' between statements, found {}",
@@ -33,6 +44,7 @@ struct Parser {
     tokens: Vec<Token>,
     pos: usize,
     nesting: usize,
+    parameters: crate::params::ParameterMetadata,
 }
 
 impl Parser {
@@ -600,7 +612,7 @@ impl Parser {
                         push(other.as_ref());
                     }
                 }
-                Expr::Literal(_) | Expr::Column { .. } | Expr::Star => {}
+                Expr::Parameter(_) | Expr::Literal(_) | Expr::Column { .. } | Expr::Star => {}
             }
         }
         Ok(expr)
@@ -813,6 +825,11 @@ impl Parser {
                 self.pos += 1;
                 Ok(Expr::Literal(Value::Real(f)))
             }
+            Token::Parameter(spelling) => {
+                self.advance();
+                let slot = self.parameters.allocate(&spelling)?;
+                Ok(Expr::Parameter(Parameter { slot, spelling }))
+            }
             Token::Blob(bytes) => {
                 self.pos += 1;
                 Ok(Expr::Literal(Value::Blob(bytes)))
@@ -1021,6 +1038,7 @@ pub fn describe(t: &Token) -> String {
         Token::Int(i) => i.to_string(),
         Token::MinIntegerMagnitude => "9223372036854775808".to_string(),
         Token::Real(f) => f.to_string(),
+        Token::Parameter(s) => s.clone(),
         Token::Blob(bytes) => Value::Blob(bytes.clone()).to_display(),
         Token::Str(s) => format!("'{s}'"),
         Token::Symbol(s) => format!("'{}'", sym_str(*s)),

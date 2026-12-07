@@ -33,6 +33,7 @@ pub enum Token {
     Real(f64),
     Str(String),
     Blob(Vec<u8>),
+    Parameter(String),
     Symbol(Sym),
     Eof,
 }
@@ -98,6 +99,24 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>> {
             if depth != 0 {
                 return Err(Error::new("unterminated block comment"));
             }
+            continue;
+        }
+        if matches!(c, '?' | ':' | '@' | '$') {
+            let start = i;
+            i += 1;
+            if c == '?' {
+                while i < n && chars[i].is_ascii_digit() {
+                    i += 1;
+                }
+            } else {
+                if i == n || !(chars[i].is_alphabetic() || chars[i] == '_') {
+                    return Err(Error::new("parameter name requires an identifier"));
+                }
+                while i < n && (chars[i].is_alphanumeric() || chars[i] == '_' || chars[i] == '$') {
+                    i += 1;
+                }
+            }
+            tokens.push(Token::Parameter(chars[start..i].iter().collect()));
             continue;
         }
         // A binary prefix must be directly adjacent to its quote.
