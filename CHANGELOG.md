@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Account for materialized value bytes in `QueryLimits` (`max_intermediate_bytes`, default 64 MiB per source/join stage) alongside the row and join-pair budgets, and add a nested-loop join benchmark. The new public field breaks existing `QueryLimits` struct literals; add it or finish the literal with `..Default::default()`.
+- Accumulate aggregates in one pass without materializing a value vector per aggregate or cloning scopes into groups, cutting GROUP BY time and per-group allocation (~40% faster here).
 - Restrict `<`, `<=`, `>` and `>=` predicates to a single-column index key range in SELECT, UPDATE and DELETE candidate lookup; the full predicate still decides every row.
 - Share table/column names between the row scopes of one source and move scopes into output rows instead of copying them (~2.5× faster full scans, grouping and sorting here).
 - Decode storage values in place and reuse one field buffer per loaded record, removing per-field and per-record allocations.
