@@ -16,6 +16,7 @@ pub enum Value {
     Integer(i64),
     Real(f64),
     Text(String),
+    Blob(Vec<u8>),
 }
 
 /// The declared type of a column.
@@ -25,6 +26,7 @@ pub enum DataType {
     Real,
     Text,
     Boolean,
+    Blob,
 }
 
 impl DataType {
@@ -34,6 +36,7 @@ impl DataType {
             "integer" | "int" | "bigint" | "smallint" | "tinyint" => Some(DataType::Integer),
             "real" | "float" | "double" | "numeric" | "decimal" => Some(DataType::Real),
             "text" | "varchar" | "char" | "string" | "varchar2" | "clob" => Some(DataType::Text),
+            "blob" => Some(DataType::Blob),
             "boolean" | "bool" => Some(DataType::Boolean),
             _ => None,
         }
@@ -45,6 +48,7 @@ impl DataType {
             DataType::Real => "REAL",
             DataType::Text => "TEXT",
             DataType::Boolean => "BOOLEAN",
+            DataType::Blob => "BLOB",
         }
     }
 }
@@ -61,6 +65,7 @@ impl Value {
             Value::Integer(_) => "INTEGER",
             Value::Real(_) => "REAL",
             Value::Text(_) => "TEXT",
+            Value::Blob(_) => "BLOB",
         }
     }
 
@@ -82,7 +87,7 @@ impl Value {
         }
     }
 
-    /// Text used when a value is converted to a text column (NULL -> "").
+    /// Diagnostic text (NULL -> ""); BLOB rendering is not an implicit SQL cast.
     pub fn to_text(&self) -> String {
         match self {
             Value::Null => String::new(),
@@ -96,6 +101,7 @@ impl Value {
             Value::Integer(i) => i.to_string(),
             Value::Real(f) => format_real(*f),
             Value::Text(s) => s.clone(),
+            Value::Blob(bytes) => format!("X'{}'", encode_hex(bytes).to_ascii_uppercase()),
         }
     }
 
@@ -112,7 +118,14 @@ impl Value {
         if self.is_null() {
             return Ok(Value::Null);
         }
+        if matches!(self, Value::Blob(_)) && ty != DataType::Blob {
+            return Err(Error::new(format!("cannot convert BLOB to {}", ty.name())));
+        }
         match ty {
+            DataType::Blob => match self {
+                Value::Blob(_) => Ok(self.clone()),
+                _ => Err(Error::new("BLOB assignment requires BLOB or NULL")),
+            },
             DataType::Integer => match self {
                 Value::Integer(_) => Ok(self.clone()),
                 Value::Boolean(b) => Ok(Value::Integer(if *b { 1 } else { 0 })),
@@ -124,6 +137,7 @@ impl Value {
                     .parse::<i64>()
                     .map(Value::Integer)
                     .map_err(|_| Error::new(format!("cannot convert '{s}' to INTEGER"))),
+                Value::Blob(_) => Err(Error::new("cannot convert BLOB")),
                 Value::Null => Ok(Value::Null),
             },
             DataType::Real => match self {
@@ -135,6 +149,7 @@ impl Value {
                     .parse::<f64>()
                     .map(Value::Real)
                     .map_err(|_| Error::new(format!("cannot convert '{s}' to REAL"))),
+                Value::Blob(_) => Err(Error::new("cannot convert BLOB")),
                 Value::Null => Ok(Value::Null),
             },
             DataType::Text => Ok(Value::Text(self.to_text())),
@@ -147,8 +162,20 @@ impl Value {
                     "false" | "f" | "no" | "n" | "0" => Ok(Value::Boolean(false)),
                     _ => Err(Error::new(format!("cannot convert '{s}' to BOOLEAN"))),
                 },
+                Value::Blob(_) => Err(Error::new("cannot convert BLOB")),
                 Value::Null => Ok(Value::Null),
             },
+        }
+    }
+
+    /// Explicit SQL CAST; binary/text conversions validate UTF-8.
+    pub fn cast_to(&self, ty: DataType) -> Result<Value> {
+        match (self, ty) {
+            (Value::Text(text), DataType::Blob) => Ok(Value::Blob(text.as_bytes().to_vec())),
+            (Value::Blob(bytes), DataType::Text) => String::from_utf8(bytes.clone())
+                .map(Value::Text)
+                .map_err(|_| Error::new("BLOB is not valid UTF-8")),
+            _ => self.coerce_to(ty),
         }
     }
 
@@ -160,6 +187,7 @@ impl Value {
             Value::Integer(i) => format!("i{i}"),
             Value::Real(f) => format!("r{:016x}", f.to_bits()),
             Value::Text(s) => format!("t{}", escape_text(s)),
+            Value::Blob(bytes) => format!("x{}", encode_hex(bytes)),
         }
     }
 
@@ -181,6 +209,7 @@ impl Value {
                     .map(|bits| Value::Real(f64::from_bits(bits)))
                     .map_err(|_| Error::new(format!("bad real encoding: {s}")))
             }
+            'x' => decode_hex(&rest).map(Value::Blob),
             't' => unescape_text(&rest).map(Value::Text),
             _ => Err(Error::new(format!("bad value encoding: {s}"))),
         }
@@ -274,6 +303,7 @@ fn type_rank(v: &Value) -> u8 {
         Value::Boolean(_) => 1,
         Value::Integer(_) | Value::Real(_) => 2,
         Value::Text(_) => 3,
+        Value::Blob(_) => 4,
     }
 }
 
@@ -302,6 +332,7 @@ impl Ord for Value {
             (Integer(a), Real(b)) => compare_integer_real(*a, *b),
             (Real(a), Integer(b)) => compare_integer_real(*b, *a).reverse(),
             (Text(a), Text(b)) => a.cmp(b),
+            (Blob(a), Blob(b)) => a.cmp(b),
             _ => type_rank(self).cmp(&type_rank(other)),
         }
     }
@@ -334,10 +365,47 @@ impl Hash for Value {
                     }
                 }
             }
+            Value::Blob(bytes) => {
+                4u8.hash(state);
+                bytes.hash(state);
+            }
             Value::Text(s) => {
                 3u8.hash(state);
                 s.hash(state);
             }
         }
     }
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8] = b"0123456789abcdef";
+    let mut text = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        text.push(HEX[(byte >> 4) as usize] as char);
+        text.push(HEX[(byte & 15) as usize] as char);
+    }
+    text
+}
+
+pub(crate) fn decode_hex(text: &str) -> Result<Vec<u8>> {
+    if !text.len().is_multiple_of(2) || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(Error::new(
+            "BLOB requires an even number of hexadecimal digits",
+        ));
+    }
+    text.as_bytes()
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| {
+            let digit = |b: u8| {
+                if b.is_ascii_digit() {
+                    b - b'0'
+                } else {
+                    b.to_ascii_lowercase() - b'a' + 10
+                }
+            };
+            Ok((digit(pair[0]) << 4) | digit(pair[1]))
+        })
+        .collect()
 }

@@ -60,7 +60,8 @@ fn to_num(v: &Value) -> Option<Num> {
     }
 }
 
-/// SQL truthiness. NULL counts as false in a boolean context.
+/// Low-level truthiness. NULL and BLOB fall back to false.
+/// SQL evaluation uses `sql_truthy` to reject binary boolean operands.
 pub fn truthy(v: &Value) -> bool {
     match v {
         Value::Null => false,
@@ -68,35 +69,49 @@ pub fn truthy(v: &Value) -> bool {
         Value::Integer(i) => *i != 0,
         Value::Real(f) => *f != 0.0,
         Value::Text(s) => !s.is_empty(),
+        Value::Blob(_) => false,
     }
 }
 
-fn sql_not(value: Value) -> Value {
-    if value.is_null() {
+pub(crate) fn sql_truthy(value: &Value) -> Result<bool> {
+    if matches!(value, Value::Blob(_)) {
+        Err(Error::new("BLOB cannot be used in a boolean context"))
+    } else {
+        Ok(truthy(value))
+    }
+}
+
+fn sql_not(value: Value) -> Result<Value> {
+    let truth = sql_truthy(&value)?;
+    Ok(if value.is_null() {
         Value::Null
     } else {
-        Value::Boolean(!truthy(&value))
-    }
+        Value::Boolean(!truth)
+    })
 }
 
-fn sql_and(left: &Value, right: &Value) -> Value {
-    if (!left.is_null() && !truthy(left)) || (!right.is_null() && !truthy(right)) {
+fn sql_and(left: &Value, right: &Value) -> Result<Value> {
+    let l = sql_truthy(left)?;
+    let r = sql_truthy(right)?;
+    Ok(if (!left.is_null() && !l) || (!right.is_null() && !r) {
         Value::Boolean(false)
     } else if left.is_null() || right.is_null() {
         Value::Null
     } else {
         Value::Boolean(true)
-    }
+    })
 }
 
-fn sql_or(left: &Value, right: &Value) -> Value {
-    if truthy(left) || truthy(right) {
+fn sql_or(left: &Value, right: &Value) -> Result<Value> {
+    let l = sql_truthy(left)?;
+    let r = sql_truthy(right)?;
+    Ok(if l || r {
         Value::Boolean(true)
     } else if left.is_null() || right.is_null() {
         Value::Null
     } else {
         Value::Boolean(false)
-    }
+    })
 }
 
 pub fn is_aggregate_name(name: &str) -> bool {
@@ -192,17 +207,17 @@ pub fn eval_expr(expr: &Expr, scope: &Scope, group: Option<&[Scope]>) -> Result<
             let v = eval_expr(expr, scope, group)?;
             match op {
                 UnaryOp::Neg => negate(&v),
-                UnaryOp::Not => Ok(sql_not(v)),
+                UnaryOp::Not => sql_not(v),
             }
         }
         Expr::Binary { left, op, right } => {
             let l = eval_expr(left, scope, group)?;
             // A decisive left operand avoids evaluating a potentially invalid
             // or expensive right operand. UNKNOWN still needs the right side.
-            if *op == BinaryOp::And && !l.is_null() && !truthy(&l) {
+            if *op == BinaryOp::And && !l.is_null() && !sql_truthy(&l)? {
                 return Ok(Value::Boolean(false));
             }
-            if *op == BinaryOp::Or && truthy(&l) {
+            if *op == BinaryOp::Or && sql_truthy(&l)? {
                 return Ok(Value::Boolean(true));
             }
             let r = eval_expr(right, scope, group)?;
@@ -228,8 +243,12 @@ pub fn eval_expr(expr: &Expr, scope: &Scope, group: Option<&[Scope]>) -> Result<
             let hi = eval_expr(high, scope, group)?;
             let lower = eval_binary(&BinaryOp::GtEq, &v, &lo)?;
             let upper = eval_binary(&BinaryOp::LtEq, &v, &hi)?;
-            let inside = sql_and(&lower, &upper);
-            Ok(if *negated { sql_not(inside) } else { inside })
+            let inside = sql_and(&lower, &upper)?;
+            if *negated {
+                sql_not(inside)
+            } else {
+                Ok(inside)
+            }
         }
         Expr::InList {
             expr,
@@ -268,6 +287,7 @@ pub fn eval_expr(expr: &Expr, scope: &Scope, group: Option<&[Scope]>) -> Result<
             if v.is_null() || p.is_null() {
                 return Ok(Value::Null);
             }
+            reject_blobs([&v, &p])?;
             let matched = like_match(&v.to_text(), &p.to_text());
             Ok(Value::Boolean(if *negated { !matched } else { matched }))
         }
@@ -284,7 +304,7 @@ pub fn eval_expr(expr: &Expr, scope: &Scope, group: Option<&[Scope]>) -> Result<
         ),
         Expr::Cast { expr, to } => {
             let v = eval_expr(expr, scope, group)?;
-            v.coerce_to(*to)
+            v.cast_to(*to)
         }
     }
 }
@@ -307,7 +327,7 @@ fn eval_case(
     } else {
         for (when, then) in branches {
             let wv = eval_expr(when, scope, group)?;
-            if truthy(&wv) {
+            if sql_truthy(&wv)? {
                 return eval_expr(then, scope, group);
             }
         }
@@ -328,6 +348,7 @@ fn negate(v: &Value) -> Result<Value> {
         Value::Real(f) => Ok(Value::Real(-f)),
         Value::Boolean(b) => Ok(Value::Integer(if *b { -1 } else { 0 })),
         Value::Text(_) => Err(Error::new("cannot negate TEXT")),
+        Value::Blob(_) => Err(Error::new("cannot negate BLOB")),
     }
 }
 
@@ -401,8 +422,8 @@ fn eval_arith(op: &BinaryOp, a: &Value, b: &Value) -> Result<Value> {
 
 fn eval_binary(op: &BinaryOp, l: &Value, r: &Value) -> Result<Value> {
     match op {
-        BinaryOp::And => Ok(sql_and(l, r)),
-        BinaryOp::Or => Ok(sql_or(l, r)),
+        BinaryOp::And => sql_and(l, r),
+        BinaryOp::Or => sql_or(l, r),
         BinaryOp::Eq
         | BinaryOp::Neq
         | BinaryOp::Lt
@@ -428,6 +449,7 @@ fn eval_binary(op: &BinaryOp, l: &Value, r: &Value) -> Result<Value> {
             if l.is_null() || r.is_null() {
                 Ok(Value::Null)
             } else {
+                reject_blobs([l, r])?;
                 Ok(Value::Text(format!("{}{}", l.to_text(), r.to_text())))
             }
         }
@@ -570,7 +592,21 @@ fn expect_arity(args: &[Value], n: usize, name: &str) -> Result<()> {
     }
 }
 
+fn reject_blobs<'a>(args: impl IntoIterator<Item = &'a Value>) -> Result<()> {
+    if args.into_iter().any(|v| matches!(v, Value::Blob(_))) {
+        Err(Error::new("BLOB is not supported by this text operation"))
+    } else {
+        Ok(())
+    }
+}
+
 fn eval_scalar(name: &str, args: &[Value]) -> Result<Value> {
+    if matches!(
+        name,
+        "lower" | "upper" | "trim" | "ltrim" | "rtrim" | "replace" | "concat"
+    ) {
+        reject_blobs(args)?;
+    }
     match name {
         "coalesce" => {
             for v in args {
@@ -621,6 +657,8 @@ fn eval_scalar(name: &str, args: &[Value]) -> Result<Value> {
             expect_arity(args, 1, name)?;
             if args[0].is_null() {
                 Ok(Value::Null)
+            } else if let Value::Blob(bytes) = &args[0] {
+                Ok(Value::Integer(bytes.len() as i64))
             } else {
                 Ok(Value::Integer(args[0].to_text().chars().count() as i64))
             }
@@ -645,14 +683,22 @@ fn eval_scalar(name: &str, args: &[Value]) -> Result<Value> {
             if args.iter().any(|v| v.is_null()) {
                 return Ok(Value::Null);
             }
-            let chars: Vec<char> = args[0].to_text().chars().collect();
+            let chars: Vec<char> = if matches!(args[0], Value::Blob(_)) {
+                Vec::new()
+            } else {
+                args[0].to_text().chars().collect()
+            };
+            let size = match &args[0] {
+                Value::Blob(bytes) => bytes.len(),
+                _ => chars.len(),
+            };
             let start = args[1]
                 .as_i64()
                 .ok_or_else(|| Error::new(format!("{name}() requires an integer start")))?;
             let begin = if start > 0 {
                 (start - 1) as usize
             } else if start < 0 {
-                let n = chars.len() as i64 + start;
+                let n = size as i64 + start;
                 n.max(0) as usize
             } else {
                 0
@@ -662,12 +708,16 @@ fn eval_scalar(name: &str, args: &[Value]) -> Result<Value> {
                     .as_i64()
                     .ok_or_else(|| Error::new(format!("{name}() requires an integer length")))?;
                 let len = len.max(0) as usize;
-                begin.saturating_add(len).min(chars.len())
+                begin.saturating_add(len).min(size)
             } else {
-                chars.len()
+                size
             };
-            let begin = begin.min(chars.len());
-            Ok(Value::Text(chars[begin..end.max(begin)].iter().collect()))
+            let begin = begin.min(size);
+            if let Value::Blob(bytes) = &args[0] {
+                Ok(Value::Blob(bytes[begin..end.max(begin)].to_vec()))
+            } else {
+                Ok(Value::Text(chars[begin..end.max(begin)].iter().collect()))
+            }
         }
         "replace" => {
             expect_arity(args, 3, name)?;

@@ -68,6 +68,7 @@ fn validate_value(column: &ColumnDef, value: &Value, check_null: bool) -> Result
         (DataType::Integer, Value::Integer(_))
             | (DataType::Real, Value::Real(_))
             | (DataType::Text, Value::Text(_))
+            | (DataType::Blob, Value::Blob(_))
             | (DataType::Boolean, Value::Boolean(_))
     );
     if !valid {

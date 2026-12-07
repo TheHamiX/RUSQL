@@ -32,6 +32,7 @@ pub enum Token {
     MinIntegerMagnitude,
     Real(f64),
     Str(String),
+    Blob(Vec<u8>),
     Symbol(Sym),
     Eof,
 }
@@ -97,6 +98,21 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>> {
             if depth != 0 {
                 return Err(Error::new("unterminated block comment"));
             }
+            continue;
+        }
+        // A binary prefix must be directly adjacent to its quote.
+        if matches!(c, 'x' | 'X') && i + 1 < n && chars[i + 1] == '\'' {
+            i += 2;
+            let start = i;
+            while i < n && chars[i] != '\'' {
+                i += 1;
+            }
+            if i == n {
+                return Err(Error::new("unterminated BLOB literal"));
+            }
+            let hex: String = chars[start..i].iter().collect();
+            tokens.push(Token::Blob(crate::value::decode_hex(&hex)?));
+            i += 1;
             continue;
         }
         // string literal

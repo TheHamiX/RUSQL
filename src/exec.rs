@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashSet};
 use crate::ast::*;
 use crate::catalog::{resolve_columns, Catalog, IndexDef, Table};
 use crate::error::{Error, Result};
-use crate::eval::{contains_aggregate, eval_const_int, eval_expr, truthy, Scope};
+use crate::eval::{contains_aggregate, eval_const_int, eval_expr, sql_truthy, Scope};
 use crate::validate;
 use crate::value::{Row, Value};
 
@@ -286,7 +286,7 @@ fn update_rows(
         let row = &t.rows[ri];
         let scope = scope_from_row(&t.name, t, row);
         let keep = match &where_clause {
-            Some(e) => truthy(&eval_expr(e, &scope, None)?),
+            Some(e) => sql_truthy(&eval_expr(e, &scope, None)?)?,
             None => true,
         };
         if !keep {
@@ -323,7 +323,7 @@ fn delete_rows(
     for ri in positions {
         let scope = scope_from_row(&t.name, t, &t.rows[ri]);
         let matched = match &where_clause {
-            Some(expr) => truthy(&eval_expr(expr, &scope, None)?),
+            Some(expr) => sql_truthy(&eval_expr(expr, &scope, None)?)?,
             None => true,
         };
         if matched {
@@ -411,7 +411,7 @@ pub(crate) fn select_rows(cat: &Catalog, sel: &Select) -> Result<QueryResult> {
     let mut filtered = Vec::new();
     for s in scopes {
         let keep = match &sel.where_clause {
-            Some(e) => truthy(&eval_expr(e, &s, None)?),
+            Some(e) => sql_truthy(&eval_expr(e, &s, None)?)?,
             None => true,
         };
         if keep {
@@ -439,7 +439,7 @@ pub(crate) fn select_rows(cat: &Catalog, sel: &Select) -> Result<QueryResult> {
                 .cloned()
                 .unwrap_or_else(|| null_scope(&layout));
             if let Some(having) = &sel.having {
-                if !truthy(&eval_expr(having, &rep, Some(&group))?) {
+                if !sql_truthy(&eval_expr(having, &rep, Some(&group))?)? {
                     continue;
                 }
             }
@@ -760,7 +760,7 @@ fn build_source(
                         .push((rlabel.clone(), c.name.clone(), v.clone()));
                 }
                 let keep = match &join.on {
-                    Some(e) => truthy(&eval_expr(e, &combined, None)?),
+                    Some(e) => sql_truthy(&eval_expr(e, &combined, None)?)?,
                     None => true,
                 };
                 if keep {

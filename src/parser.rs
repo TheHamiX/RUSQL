@@ -813,6 +813,10 @@ impl Parser {
                 self.pos += 1;
                 Ok(Expr::Literal(Value::Real(f)))
             }
+            Token::Blob(bytes) => {
+                self.pos += 1;
+                Ok(Expr::Literal(Value::Blob(bytes)))
+            }
             Token::Str(s) => {
                 self.pos += 1;
                 Ok(Expr::Literal(Value::Text(s)))
@@ -1017,6 +1021,7 @@ pub fn describe(t: &Token) -> String {
         Token::Int(i) => i.to_string(),
         Token::MinIntegerMagnitude => "9223372036854775808".to_string(),
         Token::Real(f) => f.to_string(),
+        Token::Blob(bytes) => Value::Blob(bytes.clone()).to_display(),
         Token::Str(s) => format!("'{s}'"),
         Token::Symbol(s) => format!("'{}'", sym_str(*s)),
         Token::Eof => "end of input".to_string(),
