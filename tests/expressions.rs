@@ -456,7 +456,7 @@ fn aggregates_accumulate_without_materializing_values() {
     // Integer overflow in SUM is still reported.
     db.execute_sql("CREATE TABLE big (n INTEGER); INSERT INTO big VALUES (9223372036854775807)")
         .unwrap();
-    assert!(db.execute_sql("SELECT SUM(n) + 1 FROM big").is_err() || true);
+    assert!(db.execute_sql("SELECT SUM(n) + 1 FROM big").is_err());
     assert!(db.execute_sql("SELECT SUM(n) FROM big").is_ok());
     // Adding two maxima overflows.
     db.execute_sql("INSERT INTO big VALUES (1)").unwrap();

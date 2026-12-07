@@ -523,6 +523,15 @@ fn eval_function(
     eval_scalar(&lower, &argv)
 }
 
+/// Returns true when `value` should be kept for a (possibly DISTINCT)
+/// aggregate: always true without DISTINCT, or on first sighting with it.
+fn keep_distinct(value: &Value, seen: &mut Option<HashSet<Value>>) -> bool {
+    match seen {
+        Some(set) => set.insert(value.clone()),
+        None => true,
+    }
+}
+
 fn eval_aggregate(
     name: &str,
     args: &[Expr],
@@ -549,28 +558,7 @@ fn eval_aggregate(
     // seen-set instead of a full vector plus a retain pass.
     match name {
         "count" => {
-            if distinct {
-                let mut seen = HashSet::new();
-                for s in group {
-                    let v = eval_expr_bound(&args[0], s, None, bindings)?;
-                    if !v.is_null() {
-                        seen.insert(v);
-                    }
-                }
-                Ok(Value::Integer(seen.len() as i64))
-            } else {
-                let mut n = 0i64;
-                for s in group {
-                    let v = eval_expr_bound(&args[0], s, None, bindings)?;
-                    if !v.is_null() {
-                        n += 1;
-                    }
-                }
-                Ok(Value::Integer(n))
-            }
-        }
-        "sum" => {
-            let mut acc: Option<Value> = None;
+            let mut n = 0i64;
             let mut seen: Option<HashSet<Value>> =
                 if distinct { Some(HashSet::new()) } else { None };
             for s in group {
@@ -578,19 +566,31 @@ fn eval_aggregate(
                 if v.is_null() {
                     continue;
                 }
-                if let Some(set) = &mut seen {
-                    if !set.insert(v.clone()) {
-                        continue;
-                    }
+                if !keep_distinct(&v, &mut seen) {
+                    continue;
                 }
-                // Validate numeric types even for the first value, matching the
-                // original `Integer(0) + v` behaviour (so BLOB/TEXT are rejected).
-                match &mut acc {
-                    None => acc = Some(add_values(&Value::Integer(0), &v)?),
-                    Some(a) => *a = add_values(a, &v)?,
-                }
+                n += 1;
             }
-            Ok(acc.unwrap_or(Value::Null))
+            Ok(Value::Integer(n))
+        }
+        "sum" => {
+            let mut acc = Value::Integer(0);
+            let mut any = false;
+            let mut seen: Option<HashSet<Value>> =
+                if distinct { Some(HashSet::new()) } else { None };
+            for s in group {
+                let v = eval_expr_bound(&args[0], s, None, bindings)?;
+                if v.is_null() || !keep_distinct(&v, &mut seen) {
+                    continue;
+                }
+                acc = add_values(&acc, &v)?;
+                any = true;
+            }
+            if any {
+                Ok(acc)
+            } else {
+                Ok(Value::Null)
+            }
         }
         "avg" => {
             let mut sum = 0.0;
@@ -599,13 +599,8 @@ fn eval_aggregate(
                 if distinct { Some(HashSet::new()) } else { None };
             for s in group {
                 let v = eval_expr_bound(&args[0], s, None, bindings)?;
-                if v.is_null() {
+                if v.is_null() || !keep_distinct(&v, &mut seen) {
                     continue;
-                }
-                if let Some(set) = &mut seen {
-                    if !set.insert(v.clone()) {
-                        continue;
-                    }
                 }
                 sum += v
                     .as_f64()
@@ -624,13 +619,8 @@ fn eval_aggregate(
                 if distinct { Some(HashSet::new()) } else { None };
             for s in group {
                 let v = eval_expr_bound(&args[0], s, None, bindings)?;
-                if v.is_null() {
+                if v.is_null() || !keep_distinct(&v, &mut seen) {
                     continue;
-                }
-                if let Some(set) = &mut seen {
-                    if !set.insert(v.clone()) {
-                        continue;
-                    }
                 }
                 match &mut best {
                     None => best = Some(v),
