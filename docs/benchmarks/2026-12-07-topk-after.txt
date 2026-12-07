@@ -1,0 +1,41 @@
+Within-engine full-sort versus top-k workload
+host: x86_64-linux, logical CPUs available: 8
+rustc 1.100.1 (20ddd0171 2026-11-25)
+binary: rustc
+commit-hash: 20ddd01716a87c0fcf06ae4752d85a4abc15bcdf
+commit-date: 2026-11-25
+host: x86_64-unknown-linux-gnu
+release: 1.100.1
+LLVM version: 23.1.5
+Linux fedora 7.3.7-300.fc45.x86_64 #1 SMP PREEMPT_DYNAMIC Mon Nov 30 23:35:46 UTC 2026 x86_64 GNU/Linux
+rows=20000, k=10, warmup pairs=6, measured pairs=21
+Prepared SQL; alternating execution order; checksum and result drop timed for both.
+full SQL: SELECT id, sort_key, group_key FROM topk ORDER BY sort_key ASC, group_key DESC
+limited SQL: SELECT id, sort_key, group_key FROM topk ORDER BY sort_key ASC, group_key DESC LIMIT 10
+sample     full ORDER BY + Rust take(10) (ms)     LIMIT 10 (ms)
+     1                                18.932             9.749
+     2                                18.923             8.836
+     3                                19.192             9.947
+     4                                17.838             9.314
+     5                                19.554             8.981
+     6                                18.456             9.290
+     7                                19.661             9.415
+     8                                18.636             8.750
+     9                                17.351             9.530
+    10                                16.575             8.931
+    11                                17.685             8.884
+    12                                18.048             8.782
+    13                                16.370             8.774
+    14                                16.964             9.780
+    15                                18.073             8.806
+    16                                17.624             9.496
+    17                                19.418             9.390
+    18                                18.921             8.790
+    19                                16.857             9.526
+    20                                16.754             9.160
+    21                                19.175             8.966
+full-sort median=18.073 ms, p95=19.554 ms
+top-k median=9.160 ms, p95=9.780 ms
+Within-engine full-sort/top-k median ratio: 1.973x for this workload only.
+Equal first-ten checksums: 11840266464162558918 / 11840266464162558918
+Single-host observations; no comparison with other databases or guaranteed speedup.

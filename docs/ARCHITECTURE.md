@@ -30,6 +30,8 @@ flowchart LR
 - `src/statement_cache.rs`: per-database exact-SQL LRU (32 entries by default, fixed 1 MiB SQL-text budget).
 - `src/validate.rs`: binds column names against schema before scanning, checks aggregate placement and GROUP BY coverage, and rejects ambiguous sources.
 - `src/exec.rs`: DDL/DML dispatch, index candidate selection, row scopes and the SELECT pipeline.
+- `src/query_limits.rs`: per-SELECT source row and attempted join-pair budgets.
+- `src/topk.rs`: stable fallible ordering with bounded retention for LIMIT.
 - `src/schema.rs`: staged ALTER TABLE and DROP INDEX, index dependency protection, default backfill and schema rename propagation.
 - `src/eval.rs`: expression evaluation, three-valued SQL logic, lazy branches, functions and aggregates. LIKE uses dynamic programming with linear working memory.
 - `src/value.rs`: typed values, coercion, exact integer/float comparison, consistent ordering/hashing and tagged encoding.
@@ -82,6 +84,24 @@ Schema export recreates column constraints and the original index definitions. I
 ## Query pipeline
 
 Schema binding and function/group checks precede data scans, so empty results cannot hide invalid references. Then the executor builds sources and joined scopes, filters WHERE, groups and evaluates HAVING, projects values, applies DISTINCT, sorts ORDER BY, and slices OFFSET/LIMIT. An ungrouped aggregate over no input rows still has one group; COUNT returns zero and other aggregates return NULL.
+
+Source construction checks the executing database's `QueryLimits` before base
+scope allocation and each joined output. Every nested-loop pair consumes the
+shared statement pair budget before building/evaluating its combined scope,
+including pairs rejected by ON. Each SELECT gets fresh budgets; an atomic batch
+uses the same configured limits without publishing changes when a later SELECT
+exhausts its budget. These are count limits, not global byte or time quotas.
+
+For ORDER BY with LIMIT, a worst-first heap retains the best OFFSET + LIMIT
+entries and sorts only that subset. Encounter sequence breaks ties, preserving
+the previous stable-sort behavior. OFFSET + LIMIT uses saturating arithmetic and
+heap capacity grows from actual input, not the requested limit. The iterator
+still computes every row's order keys and propagates errors, including LIMIT 0
+and rows discarded from the heap. DISTINCT/grouping run before selection. When
+OFFSET + LIMIT covers the complete output, the executor uses the stable full
+sort to avoid heap overhead; unbounded ORDER BY also retains that path. Source
+and projection materialization remains; only ordering retention and comparison
+work are reduced.
 
 `BTreeMap<Vec<Value>, Vec<usize>>` indexes map keys to row positions. Equality terms from conjunctions can fill complete composite keys. Candidate selection can also use one indexed branch of AND, or union indexed OR branches. Every candidate is checked against the original predicate before projection/update/delete. Deleting rows compacts the vector and remaps positions. Updates validate all new unique keys together so swapping unique values in one statement works.
 

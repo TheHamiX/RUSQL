@@ -250,7 +250,7 @@ Parser recursion is limited to 64 levels and expression trees to depth 128; larg
 
 Names are ASCII case-insensitive, including quoted names; double quotes and backticks quote identifiers. Strings use single quotes, with doubled quotes for escaping (`'it''s'`). SQL NULL propagates through comparisons; WHERE keeps only true results. Boolean contexts also accept numeric/text truthiness. AND/OR, CASE, COALESCE and IFNULL evaluate only necessary branches. Unknown columns, invalid functions, nested aggregates and ungrouped aggregate projections fail even when input tables are empty.
 
-Indexes accelerate equality predicates, including conjunctions and full composite keys. OR can use index candidates when both branches are indexable; complete predicates are still checked. Range scans, join indexes and a cost-based optimizer are not implemented. Results have no guaranteed ordering without ORDER BY. NULL sorts first ascending, last descending. Numeric equality avoids rounding large INTEGER values to REAL; signed zero compares equal, and NaN values form one stable collection key.
+Indexes accelerate equality predicates, including conjunctions and full composite keys. OR can use index candidates when both branches are indexable; complete predicates are still checked. ORDER BY with LIMIT selects a stable best subset before sorting it, retaining at most OFFSET + LIMIT sort entries. Range scans, join indexes and a cost-based optimizer are not implemented. Results have no guaranteed ordering without ORDER BY. NULL sorts first ascending, last descending. Numeric equality avoids rounding large INTEGER values to REAL; signed zero compares equal, and NaN values form one stable collection key.
 
 Unsupported syntax returns an error: subqueries, UNION, CTEs, foreign keys, CHECK, table-level/composite PRIMARY KEY, autoincrement, type lengths/precision (such as VARCHAR(20)), window functions, ORDER BY ordinal positions and GROUP BY aliases. This is a deliberately bounded dialect, not a SQLite/PostgreSQL replacement or a claim of Turso parity.
 
@@ -346,7 +346,7 @@ The file header is exactly `RUSQL`, followed by text records with encoded values
 
 Saves create an exclusive temporary file in the same directory, sync its contents and rename it over the target. New Unix files have mode `0600`; existing file permissions are retained. Parent-directory syncing is best effort after rename. `Database::open` holds an exclusive OS lock on a persistent `.lock` sidecar; competing opens fail immediately. Locks release when the connection drops or its process exits. Do not delete live lock sidecars. There is no pager, WAL or MVCC.
 
-The database and query intermediates fit in memory. BEGIN shares a snapshot until the first write; atomic write batches use copy-on-write catalogs; file-backed autocommit stages a clone and rewrites the entire file for each write. Batch writes in a transaction for better throughput. Joins are nested loops, and ORDER BY sorts materialized results before LIMIT. These limits are described further in [the architecture notes](docs/ARCHITECTURE.md).
+The database and query intermediates fit in memory. BEGIN shares a snapshot until the first write; atomic write batches use copy-on-write catalogs; file-backed autocommit stages a clone and rewrites the entire file for each write. Batch writes in a transaction for better throughput. Joins are nested loops. ORDER BY with LIMIT uses a bounded heap, while source and projected rows remain materialized and all expressions still run. These limits are described further in [the architecture notes](docs/ARCHITECTURE.md).
 
 ## Security and concurrency
 
@@ -360,6 +360,15 @@ batch** and **256 MiB per storage load**. These do not cap total query memory,
 execution time or row count. Files are not encrypted and there is no built-in
 authentication. Multiple concurrent writers and MVCC are not implemented.
 
+`QueryLimits` separately bounds SELECT source growth: defaults allow **100,000
+rows per source/join stage** and **1,000,000 attempted join pairs per SELECT**,
+including pairs rejected by ON. Set limits with
+`db.set_query_limits(QueryLimits { max_intermediate_rows: 10_000, max_join_pairs: 50_000 })`.
+They apply to SQL, direct ASTs, prepared statements and atomic batches; exhaustion
+returns an error and preserves existing atomic-batch rollback. Each SELECT gets
+a fresh budget. These counts do not cap total bytes or elapsed execution time;
+see the [precise budget contract](docs/HARDENING.md#query-source-budgets).
+
 For thread sharing, use one `Database` behind `Arc<Mutex<Database>>` and retain
 the guard for the complete transaction. See the [security, performance and
 concurrency guide](docs/HARDENING.md) for configuration and the locking contract.
@@ -370,6 +379,7 @@ Run the included workload on your own machine:
 
 ```sh
 cargo run --release --example bench
+cargo run --release --example bench_topk
 ```
 
 It exercises inserts, indexed and scanned point lookups, updates, deletes,
@@ -383,6 +393,32 @@ depends on the machine, build and workload; historical numbers are not a promise
 of current performance. BEGIN and read-only transactions share catalog snapshots;
 the first write to shared data still copies the catalog. Group file-backed writes
 in one transaction or atomic batch to avoid saving the whole file per statement.
+
+`bench_topk` checks the same first ten rows for full ORDER BY and ORDER BY LIMIT
+10 on 20,000 prebuilt rows. It warms both paths, alternates their execution order,
+reports 21 samples plus median/p95, and asserts identical checksums. Query result
+destruction is timed for both paths. This compares execution paths within rusql;
+it does not establish performance against other databases.
+
+Measured on **2026-12-07**, in memory, on Linux x86_64 with an **Intel Core
+i5-1145G7** (8 logical CPUs available), Rust **1.100.1**, and the release profile
+(`opt-level=3`, LTO, one codegen unit). Both builds ran the same benchmark with
+6 warmup pairs and 21 measured pairs; lower times are better.
+
+| Query on 20,000 rows | Before median | Before p95 | After median | After p95 |
+| --- | ---: | ---: | ---: | ---: |
+| Full ORDER BY, control | 18.175 ms | 18.882 ms | 18.073 ms | 19.554 ms |
+| Same ORDER BY with LIMIT 10 | 16.074 ms | 17.229 ms | **9.160 ms** | **9.780 ms** |
+
+For the **same LIMIT 10 query**, median latency fell **43.0%** in this run
+(before/after ratio **1.75×**). The baseline is `d07ccb1`; the optimized engine is
+`ac28723`. Both produced identical first-ten results and accumulated checksums
+(`11840266464162558918`). The baseline uses the same benchmark source as the
+optimized revision. These are single-host observations without CPU pinning;
+performance depends on the workload and environment.
+
+See the [benchmark record and raw samples](docs/benchmarks/2026-12-07-topk.md)
+for exact revisions, timing boundaries and reproduction instructions.
 
 ## Development
 

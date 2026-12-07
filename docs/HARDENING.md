@@ -41,6 +41,42 @@ quotas. Direct parser/executor APIs and constructed ASTs bypass SQL byte bounds.
 Applications accepting untrusted queries need additional isolation and workload
 controls. Data is not encrypted and the engine provides no authentication.
 
+## Query source budgets
+
+`QueryLimits` separately controls SELECT source construction. Defaults allow at
+most **100,000 source/intermediate rows** at each source/join stage and
+**1,000,000 attempted nested-loop join pairs** across a SELECT. A rejected `ON`
+predicate still consumes a pair attempt. A LEFT JOIN's unmatched NULL row
+consumes a row slot. Base/index candidate rows are checked before scopes are
+constructed; each join output is checked before growing the next stage.
+
+```rust
+use rusql::{Database, QueryLimits};
+let mut db = Database::new();
+db.set_query_limits(QueryLimits {
+    max_intermediate_rows: 10_000,
+    max_join_pairs: 50_000,
+});
+db.execute_sql("SELECT 1")?;
+# Ok::<(), rusql::Error>(())
+```
+
+Each SELECT gets a fresh budget. The executing database's configuration applies
+to plain SQL, direct AST execution, existing prepared handles and atomic batches.
+Low-level `exec::execute_stmt` uses the default budget. Exhaustion returns an
+error; the connection remains usable. Ordinary batches keep earlier successful
+statements, while `execute_atomic` restores the prior state, including within an
+active transaction. Zero limits are valid; a SELECT without FROM needs one source
+row. Raise limits explicitly when a trusted workload needs larger sources.
+
+These budgets count source rows and join pairs, not bytes or elapsed time. Wide
+values, projected results, grouping, functions and index candidate construction
+can consume additional memory or work. COUNT and LIMIT do not bypass source
+limits. ORDER BY with LIMIT keeps at most OFFSET + LIMIT sort entries (capped by
+the actual row count), but the executor still materializes source and projected
+rows and evaluates all sort expressions. A huge OFFSET can require full sort
+retention. These controls are not a complete sandbox for untrusted SQL.
+
 ## Snapshot costs
 
 Committed and transaction catalogs use `Arc` snapshots. `BEGIN` shares the

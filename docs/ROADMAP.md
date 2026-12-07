@@ -8,6 +8,7 @@ rusql 0.2.0 is an embedded, single-process SQL engine with a deliberately limite
 - Embedded library, interactive shell, SQL files and stdin execution.
 - Queries, joins, grouping, aggregates and equality indexes.
 - Typed parameters, reusable prepared syntax, bounded AST caching and exact BLOB values.
+- Stable bounded ORDER BY/LIMIT selection and configurable SELECT source/join budgets.
 - Atomic statement mutations, explicit transactions and atomic batches.
 - Schema changes, constraint validation and replayable schema exports.
 - Local file persistence, regression tests and Linux/macOS/Windows CI.

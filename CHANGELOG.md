@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Bound SELECT source growth and nested-loop pair attempts with configurable `QueryLimits`, including prepared/direct/atomic execution; retain batch and transaction failure guarantees.
+- Use stable bounded heap selection for ORDER BY with LIMIT, preserving tie order, full expression-error visibility and DISTINCT/grouping semantics; add an equivalent-results median/p95 benchmark.
 - Add typed positional/named parameters, owned reusable `PreparedStatement` handles and bounded exact-SQL LRU caching; validate bindings before execution and resolve schema on each use.
 - Support `?`, `?NNN`, `:name`, `@name`, `$name`, 1-based metadata inspection and cached one-statement convenience APIs; reject unbound parameters across legacy batches before mutation.
 - Add exact binary `Value::Blob`/`DataType::Blob`, SQL BLOB declarations and hex literals, explicit UTF-8 casts, byte LENGTH/SUBSTR, binary ordering/indexing and replayable defaults.
