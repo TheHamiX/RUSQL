@@ -14,7 +14,7 @@
 
 - Keep the independent Rust engine, zero external dependencies and `#![forbid(unsafe_code)]`.
 - Preserve old storage files, bindings, schema validation and failed-save atomicity.
-- Work in `/home/thehamix/.codex/worktrees/rusql-performance-limits/rusql` on `codex/rusql-performance-limits`, based on `d07ccb1`.
+- Work in `/home/thehamix/.codex/worktrees/rusql-performance-limits/rusql` on `codex/rusql-performance-limits`, based on `13d53bd`.
 - Do not edit other checkouts, merge, push or claim complete SQL/security parity.
 
 ## Task 1: SELECT source budgets

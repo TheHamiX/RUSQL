@@ -1,6 +1,6 @@
 # Task 2 implementation report
 
-Base: `a2ec451` (reviewed Task 1 BLOB implementation). Scope: typed parameters, reusable immutable prepared syntax, and bounded syntax cache. Only the attached rusql-expansion checkout was changed. No external dependencies or unsafe code were added.
+Base: `59743eb` (reviewed Task 1 BLOB implementation). Scope: typed parameters, reusable immutable prepared syntax, and bounded syntax cache. Only the attached rusql-expansion checkout was changed. No external dependencies or unsafe code were added.
 
 ## Delivered
 

@@ -411,8 +411,8 @@ i5-1145G7** (8 logical CPUs available), Rust **1.100.1**, and the release profil
 | Same ORDER BY with LIMIT 10 | 16.074 ms | 17.229 ms | **9.160 ms** | **9.780 ms** |
 
 For the **same LIMIT 10 query**, median latency fell **43.0%** in this run
-(before/after ratio **1.75×**). The baseline is `d07ccb1`; the optimized engine is
-`ac28723`. Both produced identical first-ten results and accumulated checksums
+(before/after ratio **1.75×**). The baseline is `13d53bd`; the optimized engine is
+`b8773fc`. Both produced identical first-ten results and accumulated checksums
 (`11840266464162558918`). The baseline uses the same benchmark source as the
 optimized revision. These are single-host observations without CPU pinning;
 performance depends on the workload and environment.

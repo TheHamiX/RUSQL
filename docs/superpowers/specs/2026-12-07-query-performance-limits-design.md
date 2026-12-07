@@ -1,7 +1,7 @@
 # Query performance and bounded source construction
 
 The user selected an independent embedded Rust database. Continue the existing
-parameters/prepared/BLOB implementation at `d07ccb1`; do not modify the other
+parameters/prepared/BLOB implementation at `13d53bd`; do not modify the other
 development checkouts or merge into main. SQL remains the query language and
 Rust remains the implementation language.
 
