@@ -41,6 +41,8 @@ library, with `#![forbid(unsafe_code)]` enforced at compile time.
 - [Build and run](#build-and-run)
 - [SQL example](#sql-example)
 - [Embedded library](#embedded-library)
+- [Parameters and prepared statements](#parameters-and-prepared-statements)
+- [Binary values](#binary-values)
 - [Supported dialect](#supported-dialect)
 - [Schema changes](#schema-changes)
 - [Interactive shell](#interactive-shell)
@@ -113,11 +115,127 @@ fn main() -> rusql::Result<()> {
 
 A failed file-backed autocommit write leaves memory and the previous file unchanged. A failed commit keeps the transaction active for retry or rollback. `SELECT` and read-only commits perform no writes. Explicit `save` and `save_as` save the **committed** catalog; pending transaction changes require `commit`.
 
+## Parameters and prepared statements
+
+Bind Rust `Value`s without interpolating them into SQL. A prepared handle owns
+shared, immutable syntax; it does not borrow a database and can be cloned or used
+with another database. Schema names and constraints are resolved on every
+execution, including after DDL and rollback. Preparation accepts exactly one
+nonempty statement (a trailing semicolon is allowed); it does not validate schema.
+
+```rust
+use rusql::{Database, QueryResult, Value};
+
+fn main() -> rusql::Result<()> {
+    let mut db = Database::new();
+    db.execute_sql("CREATE TABLE files (id INTEGER PRIMARY KEY, payload BLOB);")?;
+    let insert = db.prepare("INSERT INTO files VALUES (?1, ?2)")?;
+    db.execute_prepared(&insert, &[Value::Integer(1), Value::Blob(vec![0, 255])])?;
+    let find = db.prepare_cached("SELECT payload FROM files WHERE id = :id")?;
+    assert_eq!(find.parameter_count(), 1);
+    assert_eq!(find.parameter_name(1), Some(":id"));
+    assert_eq!(find.parameter_index(":id"), Some(1));
+    let QueryResult::Select { rows, .. } =
+        db.execute_prepared_named(&find, &[(":id", Value::Integer(1))])?
+    else { panic!("expected SELECT") };
+    assert_eq!(rows, vec![vec![Value::Blob(vec![0, 255])]]);
+    Ok(())
+}
+```
+
+For repeated INSERT and SELECT with changing positional/named values and binary
+data, run `cargo run --example prepared` ([source](examples/prepared.rs)).
+
+| Method | Behavior |
+| --- | --- |
+| `prepare(&self, sql)` | Parse one statement without populating the cache |
+| `prepare_cached(&mut self, sql)` | Reuse or cache parsed syntax for exact SQL text |
+| `execute_prepared(&mut self, &handle, &[Value])` | Execute using positional slots; returns one `QueryResult` |
+| `execute_prepared_named(&mut self, &handle, &[(&str, Value)])` | Execute using exact parameter names; returns one `QueryResult` |
+| `execute_params(&mut self, sql, &[Value])` / `execute_named(&mut self, sql, &[(&str, Value)])` | Cached preparation followed by bound execution of one statement |
+| `set_statement_cache_capacity(&mut self, usize)` | Change entry limit and immediately evict excess entries; zero disables caching |
+| `clear_statement_cache(&mut self)` | Remove all cached entries |
+
+Placeholder rules:
+
+- `?` allocates the next slot after the highest allocated index. `?NNN` selects
+  that explicit 1-based slot, with leading zeroes allowed. Indices must be
+  1 through 32,766; zero, overflow and larger indices are errors.
+- `:name`, `@name`, `$name` allocate the next slot; repeated identical names share
+  it. Names are case-sensitive and include the prefix: `:x`, `@x`, `$x` and `:X`
+  are distinct. A name starts with an alphabetic character or `_`, followed by
+  alphanumeric characters, `_` or `$` (Unicode letters/digits are accepted).
+- `parameter_count()` is the highest slot index, including unused sparse gaps.
+  Positional values must fill every slot through that index, including gaps
+  (use `Value::Null` for unused gaps). Named execution requires every **used**
+  slot to have a name; an anonymous/numbered-only slot requires positional use.
+- `parameter_name(index)` and `parameter_index(name)` are 1-based and return
+  `None` for invalid/unknown indices or names. Anonymous, numbered-only and gap
+  slots have no name. A later numbered alias preserves an existing name:
+  `:x, ?1` has count 1 and name `:x`; `?1, ?01` has count 1 and no name.
+  Name lookup includes exact prefix and case; numbered tokens are not names.
+- Missing, extra, unknown and duplicate bindings fail before execution or
+  mutation. Explicit NULL is a supplied value. Quoted text and comments do not
+  allocate slots. All parameters are checked, including skipped branches and
+  empty-table queries. Legacy `execute_sql`/`execute_atomic` reject unbound
+  parameters across the entire batch before running its first statement.
+- Parameters are value expressions, including predicates, projections,
+  arithmetic, JOIN ON, aggregate arguments, INSERT/UPDATE values and LIMIT/OFFSET.
+  They cannot replace identifiers, types or DDL defaults. Slot identity governs
+  expression equality (`?1` equals `?01`); projection labels retain their SQL
+  spelling across executions. An integer bound to `ORDER BY ?` stays a value
+  expression, rather than becoming an ordinal position.
+
+The per-database LRU cache defaults to **32 entries** and has a fixed **1 MiB
+aggregate SQL-text byte budget**, even if the entry capacity is raised. Larger
+valid statements execute uncached, subject to `Limits.max_sql_bytes`. SQL text is
+an exact key (including whitespace/case/comments). Only the AST and metadata are
+cached: no bound values, schema bindings, executable plans or results. Schema or
+binding errors are checked on execution, so a cached AST is no guarantee of a
+successful execution. Eviction/clearing does not invalidate live handles. The SQL
+byte budget does not bound all AST memory or handles retained by callers.
+
+## Binary values
+
+Declare `BLOB`, use `Value::Blob(Vec<u8>)`, or write an adjacent `X'...'`/`x'...'`
+hex literal. Hex digits are case-insensitive; odd-length and nonhex literals fail
+before execution. `X''`, NULL and empty TEXT are distinct.
+
+```sql
+CREATE TABLE assets (id INTEGER PRIMARY KEY, data BLOB DEFAULT X'00FF');
+INSERT INTO assets (id) VALUES (1);
+SELECT TYPEOF(data), LENGTH(data), SUBSTR(data, 2, 1) FROM assets;
+-- blob, 2, X'FF'
+SELECT CAST('hello' AS BLOB), CAST(X'6869' AS TEXT);
+```
+
+BLOB column assignment accepts only BLOB or NULL; implicit text/numeric/boolean
+conversion is rejected. TEXT columns also reject BLOB without an explicit CAST.
+`CAST(TEXT AS BLOB)` encodes UTF-8; `CAST(BLOB AS TEXT)` validates UTF-8 and errors
+on invalid bytes. BLOB-to-numeric/boolean casts are errors. `TYPEOF` returns
+`blob`; `LENGTH` (and its aliases) counts bytes; `SUBSTR`/`SUBSTRING` slices bytes
+using the same 1-based/negative-start rules as text. Text transformations, LIKE,
+concatenation and arithmetic reject binary operands. Comparisons, grouping,
+DISTINCT, MIN/MAX, NULL-handling functions, defaults, constraints and indexes
+support binary values. Binary ordering is lexicographic by byte, with its own
+type rank after TEXT; equality, ordering and hashing agree.
+
+Shell/schema output and the infallible `Value::to_text()` render canonical
+uppercase `X'HEX'` diagnostic literals. This rendering is not an implicit SQL
+text cast. Storage retains the exact `RUSQL` header and existing records, adding
+an `x` value tag with validated hex (written lowercase). Existing files remain
+readable; binary data including zero bytes and invalid UTF-8 round trips exactly.
+Schema export emits replayable BLOB declarations and hex defaults. **Older readers
+cannot read files containing BLOB column types or `x` values** and reject them;
+this is not SQLite file compatibility. New `Value::Blob`, `DataType::Blob`,
+parameter AST/token and BLOB token variants may require downstream exhaustive
+matches to be updated.
+
 ## Supported dialect
 
 | Area | Supported |
 | --- | --- |
-| Types | INTEGER (signed 64-bit), REAL (64-bit float), TEXT, BOOLEAN, NULL |
+| Types | INTEGER (signed 64-bit), REAL (64-bit float), TEXT, BOOLEAN, BLOB, NULL |
 | Schema | CREATE/DROP TABLE, IF [NOT] EXISTS, ALTER TABLE RENAME / ADD COLUMN / DROP COLUMN, column PRIMARY KEY / UNIQUE / NOT NULL / constant DEFAULT |
 | Indexes | CREATE [UNIQUE] INDEX, DROP INDEX [IF EXISTS], multiple columns, automatic PK/UNIQUE indexes |
 | Writes | Multirow INSERT VALUES, UPDATE, DELETE; constraints checked before mutation |
@@ -134,7 +252,7 @@ Names are ASCII case-insensitive, including quoted names; double quotes and back
 
 Indexes accelerate equality predicates, including conjunctions and full composite keys. OR can use index candidates when both branches are indexable; complete predicates are still checked. Range scans, join indexes and a cost-based optimizer are not implemented. Results have no guaranteed ordering without ORDER BY. NULL sorts first ascending, last descending. Numeric equality avoids rounding large INTEGER values to REAL; signed zero compares equal, and NaN values form one stable collection key.
 
-Unsupported syntax returns an error: subqueries, UNION, CTEs, foreign keys, CHECK, table-level/composite PRIMARY KEY, autoincrement, SQL parameters, type lengths/precision (such as VARCHAR(20)), window functions, ORDER BY ordinal positions and GROUP BY aliases. This is a deliberately bounded dialect, not a SQLite/PostgreSQL replacement.
+Unsupported syntax returns an error: subqueries, UNION, CTEs, foreign keys, CHECK, table-level/composite PRIMARY KEY, autoincrement, type lengths/precision (such as VARCHAR(20)), window functions, ORDER BY ordinal positions and GROUP BY aliases. This is a deliberately bounded dialect, not a SQLite/PostgreSQL replacement or a claim of Turso parity.
 
 ## Schema changes
 
@@ -196,6 +314,9 @@ flowchart LR
 | `src/lexer.rs` | Tokens, quoted text and comments |
 | `src/parser.rs` | SQL grammar and nesting guards |
 | `src/ast.rs` | Statements and expression nodes |
+| `src/statement.rs` | Owned prepared handles and 1-based parameter metadata |
+| `src/params.rs` | Binding validation and per-execution values |
+| `src/statement_cache.rs` | Exact-text bounded LRU of shared syntax |
 | `src/validate.rs` | Query binding and aggregate validation |
 | `src/exec.rs` | DDL, DML and SELECT execution |
 | `src/eval.rs` | Expressions, functions and SQL NULL semantics |
@@ -223,7 +344,7 @@ trade-offs.
 
 The file header is exactly `RUSQL`, followed by text records with encoded values and identifiers. Other file headers are rejected. Index maps are derived from rows and rebuilt on load. Invalid records, duplicate metadata and constraint violations are rejected. Files from earlier experimental formats need to be exported with their original executable before importing into this format.
 
-Saves create an exclusive temporary file in the same directory, sync its contents and rename it over the target. New Unix files have mode `0600`; existing file permissions are retained. Parent-directory syncing is best effort after rename. `Database::open` holds an exclusive OS lock on a persistent `.lock` sidecar; competing opens fail immediately. Locks release when the connection drops or its process exits. Do not delete live lock sidecars. There is no WAL or MVCC.
+Saves create an exclusive temporary file in the same directory, sync its contents and rename it over the target. New Unix files have mode `0600`; existing file permissions are retained. Parent-directory syncing is best effort after rename. `Database::open` holds an exclusive OS lock on a persistent `.lock` sidecar; competing opens fail immediately. Locks release when the connection drops or its process exits. Do not delete live lock sidecars. There is no pager, WAL or MVCC.
 
 The database and query intermediates fit in memory. BEGIN shares a snapshot until the first write; atomic write batches use copy-on-write catalogs; file-backed autocommit stages a clone and rewrites the entire file for each write. Batch writes in a transaction for better throughput. Joins are nested loops, and ORDER BY sorts materialized results before LIMIT. These limits are described further in [the architecture notes](docs/ARCHITECTURE.md).
 
@@ -251,7 +372,13 @@ Run the included workload on your own machine:
 cargo run --release --example bench
 ```
 
-It exercises inserts, indexed and scanned point lookups, and updates. Timing
+It exercises inserts, indexed and scanned point lookups, updates, deletes,
+aggregation, sorting and file-backed writes. It also compares 2,000 identical
+parameterized PK queries with caching disabled (parse included) against one
+reusable prepared handle on the same 22,000-row dataset. SQL/data generation and
+preparation are outside timing; both loops check every returned row and assert
+identical expected checksums. This is a single elapsed-time observation per path,
+not a distribution, a Turso comparison or a guaranteed prepared speedup. Timing
 depends on the machine, build and workload; historical numbers are not a promise
 of current performance. BEGIN and read-only transactions share catalog snapshots;
 the first write to shared data still copies the catalog. Group file-backed writes
@@ -265,6 +392,8 @@ cargo clippy --all-targets -- -D warnings
 cargo test --all-targets
 cargo test --doc
 cargo test --release --all-targets
+cargo +1.89.0 check --all-targets
+cargo run --example prepared
 cargo run --release --example bench
 ```
 

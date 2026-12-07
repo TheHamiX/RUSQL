@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Add typed positional/named parameters, owned reusable `PreparedStatement` handles and bounded exact-SQL LRU caching; validate bindings before execution and resolve schema on each use.
+- Support `?`, `?NNN`, `:name`, `@name`, `$name`, 1-based metadata inspection and cached one-statement convenience APIs; reject unbound parameters across legacy batches before mutation.
+- Add exact binary `Value::Blob`/`DataType::Blob`, SQL BLOB declarations and hex literals, explicit UTF-8 casts, byte LENGTH/SUBSTR, binary ordering/indexing and replayable defaults.
+- Retain existing RUSQL files/header while adding the `x` binary value tag; older readers reject BLOB types/values. Additive public enum variants require exhaustive-match updates.
+- Document binding/cache/binary guarantees; add an asserting prepared example and checksummed parse-inclusive versus reusable-prepared benchmark observations without speed guarantees.
+
 - Coordinate file-backed connections with exclusive OS sidecar locks.
 - Bound SQL and storage input through configurable Limits.
 - Share transaction snapshots until first mutation; SELECT preserves sharing.

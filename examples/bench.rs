@@ -3,9 +3,11 @@
 //! Reports wall-clock time for the operations that dominate real use:
 //! inserts, point lookups with and without an index, and updates.
 
+#![forbid(unsafe_code)]
+
 use std::time::{Duration, Instant};
 
-use rusql::Database;
+use rusql::{Database, QueryResult, Value};
 
 const ROWS: usize = 20_000;
 const GROUPS: i64 = 100;
@@ -24,6 +26,59 @@ fn timed<F: FnMut()>(label: &str, ops: usize, mut f: F) {
         f();
     }
     report(label, start.elapsed(), ops);
+}
+
+// Each loop performs the same exact row checks and checksum arithmetic.
+fn checked_lookup(result: QueryResult, id: i64) -> u64 {
+    let QueryResult::Select { rows, .. } = result else {
+        panic!("expected SELECT");
+    };
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].len(), 2);
+    assert_eq!(rows[0][0], Value::Integer(id));
+    let amount = (id - 1) as f64 + 0.5;
+    assert_eq!(rows[0][1], Value::Real(amount));
+    (id as u64).wrapping_add(amount.to_bits())
+}
+
+fn compare_prepared(db: &mut Database) {
+    // Same template, bindings, 22k-row database and 2k operations for both paths.
+    // Data generation and parsing the reusable handle are outside both timers.
+    let sql = "SELECT id, amount FROM bench WHERE id = ?1";
+    let ids: Vec<i64> = (0..2_000).map(|n| n * 7 + 1).collect();
+    let bindings: Vec<[Value; 1]> = ids.iter().map(|id| [Value::Integer(*id)]).collect();
+    let expected = ids.iter().fold(0_u64, |sum, id| {
+        sum.wrapping_add((*id as u64).wrapping_add(((*id - 1) as f64 + 0.5).to_bits()))
+    });
+    db.set_statement_cache_capacity(0);
+    let prepared = db.prepare(sql).unwrap();
+    let mut parsed_checksum = 0_u64;
+    let start = Instant::now();
+    for (id, values) in ids.iter().zip(&bindings) {
+        let result = db.execute_params(sql, values).unwrap();
+        parsed_checksum = parsed_checksum.wrapping_add(checked_lookup(result, *id));
+    }
+    report(
+        "Bound PK, parse included (2k queries, cache off)",
+        start.elapsed(),
+        ids.len(),
+    );
+    let mut prepared_checksum = 0_u64;
+    let start = Instant::now();
+    for (id, values) in ids.iter().zip(&bindings) {
+        let result = db.execute_prepared(&prepared, values).unwrap();
+        prepared_checksum = prepared_checksum.wrapping_add(checked_lookup(result, *id));
+    }
+    report(
+        "Bound PK, reusable prepared (same 2k queries)",
+        start.elapsed(),
+        ids.len(),
+    );
+    assert_eq!(parsed_checksum, expected);
+    assert_eq!(prepared_checksum, expected);
+    println!("    -> matching exact checksums: {parsed_checksum} / {prepared_checksum}");
+    println!("    Single host observations; no distribution or guaranteed speedup.");
+    db.set_statement_cache_capacity(32);
 }
 
 fn main() {
@@ -125,6 +180,8 @@ fn main() {
         },
     );
 
+    compare_prepared(&mut db);
+
     // --- updates ---
     let updates: Vec<String> = (0..200)
         .map(|n| {
@@ -191,10 +248,12 @@ fn main() {
             fdb.execute_sql(&format!("INSERT INTO t VALUES ({n}, 'v{n}');"))
                 .unwrap();
         }
+        let inserts: Vec<String> = (1_000..1_500)
+            .map(|n| format!("INSERT INTO t VALUES ({n}, 'v{n}');"))
+            .collect();
         let start = Instant::now();
-        for n in 1_000..1_500 {
-            fdb.execute_sql(&format!("INSERT INTO t VALUES ({n}, 'v{n}');"))
-                .unwrap();
+        for sql in &inserts {
+            fdb.execute_sql(sql).unwrap();
         }
         report(
             "INSERT file DB, 1-row stmts (1.5k rows on disk)",

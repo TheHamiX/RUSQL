@@ -7,18 +7,18 @@ rusql 0.2.0 is an embedded, single-process SQL engine with a deliberately limite
 - Safe Rust with no external dependencies.
 - Embedded library, interactive shell, SQL files and stdin execution.
 - Queries, joins, grouping, aggregates and equality indexes.
+- Typed parameters, reusable prepared syntax, bounded AST caching and exact BLOB values.
 - Atomic statement mutations, explicit transactions and atomic batches.
 - Schema changes, constraint validation and replayable schema exports.
 - Local file persistence, regression tests and Linux/macOS/Windows CI.
 
 ## Suggested delivery order
 
-1. **Parameterized execution.** Define placeholder syntax and typed bindings for the Rust API. Test missing/extra bindings, NULL, repeated placeholders and transaction behavior. Keep values separate from SQL syntax.
-2. **Compound queries.** Implement UNION and UNION ALL, specifying column-count validation, duplicate handling and final ORDER BY/LIMIT semantics.
-3. **Data interchange.** Add CSV import/export with explicit quoting, headers, NULL representation and transactional import failures.
-4. **Broader query grammar.** Design subqueries and CTEs separately, including name binding, correlation rules and recursion limits before implementation.
-5. **Query performance.** Measure range/IN index planning, indexed joins and stable row identifiers against representative workloads. Preserve indexed/scanned result equivalence and residual predicate validation.
-6. **Storage durability and concurrency.** Design file locking, a journal/WAL and crash recovery together with compatibility and recovery tests. The current whole-file, single-writer model remains the documented contract until those guarantees are implemented.
+1. **Compound queries.** Implement UNION and UNION ALL, specifying column-count validation, duplicate handling and final ORDER BY/LIMIT semantics.
+2. **Data interchange.** Add CSV import/export with explicit quoting, headers, NULL representation and transactional import failures.
+3. **Broader query grammar.** Design subqueries and CTEs separately, including name binding, correlation rules and recursion limits before implementation.
+4. **Query performance.** Measure range/IN index planning, indexed joins and stable row identifiers against representative workloads. Preserve indexed/scanned result equivalence and residual predicate validation.
+5. **Storage durability and concurrency.** Extend current exclusive file locking with a pager, journal/WAL and crash recovery together with compatibility and recovery tests. The current whole-file, single-writer model remains the documented contract until those guarantees are implemented.
 
 ## Completion criteria for each milestone
 
