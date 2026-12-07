@@ -2,11 +2,12 @@
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Bound;
 use std::rc::Rc;
 
 use crate::ast::*;
+use crate::ast::ColumnDef;
 use crate::catalog::{resolve_columns, Catalog, IndexDef, Table};
 use crate::error::{Error, Result};
 use crate::eval::{contains_aggregate, eval_const_int_bound, eval_expr_bound, sql_truthy, Scope};
@@ -690,6 +691,164 @@ fn row_bytes(row: &Row) -> usize {
         .fold(0usize, |sum, v| sum.saturating_add(v.payload_bytes()))
 }
 
+/// Detect an equi-join: `ON` is a conjunction of `left.col = right.col`
+/// comparisons. Returns aligned column indices into the left scope entries
+/// and the right row. Anything else (non-equality, mixed predicates, unknown
+/// columns) returns `None` so the caller falls back to the nested loop.
+#[allow(clippy::too_many_arguments)]
+fn equi_join_keys(
+    on: Option<&Expr>,
+    left_label: &str,
+    right_label: &str,
+    base_names: &[(Rc<str>, Rc<str>)],
+    right_columns: &[ColumnDef],
+) -> Option<(Vec<usize>, Vec<usize>)> {
+    let on = on?;
+    let mut left_keys = Vec::new();
+    let mut right_keys = Vec::new();
+    let mut ok = true;
+    // Collect key pairs from an AND-chain of equality predicates.
+    fn collect(
+        expr: &Expr,
+        left_label: &str,
+        right_label: &str,
+        base_names: &[(Rc<str>, Rc<str>)],
+        right_columns: &[ColumnDef],
+        left_keys: &mut Vec<usize>,
+        right_keys: &mut Vec<usize>,
+        ok: &mut bool,
+    ) {
+        if !*ok {
+            return;
+        }
+        match expr {
+            Expr::Binary {
+                left,
+                op: BinaryOp::And,
+                right,
+            } => {
+                collect(
+                    left,
+                    left_label,
+                    right_label,
+                    base_names,
+                    right_columns,
+                    left_keys,
+                    right_keys,
+                    ok,
+                );
+                collect(
+                    right,
+                    left_label,
+                    right_label,
+                    base_names,
+                    right_columns,
+                    left_keys,
+                    right_keys,
+                    ok,
+                );
+            }
+            Expr::Binary {
+                left,
+                op: BinaryOp::Eq,
+                right,
+            } => {
+                // Try left=right, then right=left.
+                let (li, ri) = match (
+                    resolve_left_join_col(left, left_label, base_names),
+                    resolve_right_join_col(right, right_label, right_columns),
+                ) {
+                    (Some(l), Some(r)) => (l, r),
+                    _ => match (
+                        resolve_left_join_col(right, left_label, base_names),
+                        resolve_right_join_col(left, right_label, right_columns),
+                    ) {
+                        (Some(l), Some(r)) => (l, r),
+                        _ => {
+                            *ok = false;
+                            return;
+                        }
+                    },
+                };
+                left_keys.push(li);
+                right_keys.push(ri);
+            }
+            _ => {
+                *ok = false;
+            }
+        }
+    }
+    collect(
+        on,
+        left_label,
+        right_label,
+        base_names,
+        right_columns,
+        &mut left_keys,
+        &mut right_keys,
+        &mut ok,
+    );
+    if !ok || left_keys.is_empty() {
+        return None;
+    }
+    // Reject duplicate key columns (would make the tuple ambiguous).
+    let mut seen = HashSet::new();
+    for &k in &left_keys {
+        if !seen.insert(k) {
+            return None;
+        }
+    }
+    Some((left_keys, right_keys))
+}
+
+fn resolve_left_join_col(
+    expr: &Expr,
+    label: &str,
+    columns: &[(Rc<str>, Rc<str>)],
+) -> Option<usize> {
+    let Expr::Column { table, name } = expr else {
+        return None;
+    };
+    if let Some(t) = table {
+        if !t.eq_ignore_ascii_case(label) {
+            return None;
+        }
+    }
+    let mut idx = None;
+    let mut count = 0usize;
+    for (i, (_, c)) in columns.iter().enumerate() {
+        if c.eq_ignore_ascii_case(name) {
+            idx = Some(i);
+            count += 1;
+        }
+    }
+    if count == 1 { idx } else { None }
+}
+
+fn resolve_right_join_col(
+    expr: &Expr,
+    label: &str,
+    columns: &[ColumnDef],
+) -> Option<usize> {
+    let Expr::Column { table, name } = expr else {
+        return None;
+    };
+    if let Some(t) = table {
+        if !t.eq_ignore_ascii_case(label) {
+            return None;
+        }
+    }
+    let mut idx = None;
+    let mut count = 0usize;
+    for (i, c) in columns.iter().enumerate() {
+        if c.name.eq_ignore_ascii_case(name) {
+            idx = Some(i);
+            count += 1;
+        }
+    }
+    if count == 1 { idx } else { None }
+}
+
 fn scope_from_row(names: &[(Rc<str>, Rc<str>)], row: &Row) -> Scope {
     Scope {
         entries: names
@@ -983,43 +1142,115 @@ fn build_source(
             .map(|c| Rc::from(c.name.as_str()))
             .collect();
         let right_bytes: Vec<usize> = right.rows.iter().map(row_bytes).collect();
+        let left_label = tr.alias.clone().unwrap_or_else(|| tr.name.clone());
+        let equi = equi_join_keys(join.on.as_ref(), &left_label, &rlabel, &base_names, &right.columns);
         let mut next = Vec::new();
         let mut next_bytes = Vec::new();
         let mut used = 0usize;
-        for (left, &left_bytes) in scopes.iter().zip(&scope_bytes) {
-            let mut matched = false;
-            for (rrow, &rbytes) in right.rows.iter().zip(&right_bytes) {
-                budget.take_join_pair()?;
-                let mut combined = left.clone();
-                for (name, v) in right_names.iter().zip(rrow.iter()) {
-                    combined
-                        .entries
-                        .push((rlabel.clone(), name.clone(), v.clone()));
+        if let Some((left_keys, right_keys)) = equi {
+            // Hash join: build a map from the right join key to row positions,
+            // then probe with each left scope. Pair budget keeps nested-loop
+            // semantics (left_count * right_count attempted pairs).
+            budget.take_join_pairs(scopes.len().saturating_mul(right.rows.len()))?;
+            let mut right_map: HashMap<Vec<Value>, Vec<usize>> = HashMap::new();
+            for (ri, rrow) in right.rows.iter().enumerate() {
+                let mut key = Vec::with_capacity(right_keys.len());
+                let mut has_null = false;
+                for &ki in &right_keys {
+                    let v = rrow[ki].clone();
+                    if v.is_null() {
+                        has_null = true;
+                        break;
+                    }
+                    key.push(v);
                 }
-                let keep = match &join.on {
-                    Some(e) => sql_truthy(&eval_expr_bound(e, &combined, None, bindings)?)?,
-                    None => true,
-                };
-                if keep {
+                if has_null {
+                    continue;
+                }
+                right_map.entry(key).or_default().push(ri);
+            }
+            for (left, &left_bytes) in scopes.iter().zip(&scope_bytes) {
+                let mut lkey = Vec::with_capacity(left_keys.len());
+                let mut has_null = false;
+                for &li in &left_keys {
+                    let v = left.entries[li].2.clone();
+                    if v.is_null() {
+                        has_null = true;
+                        break;
+                    }
+                    lkey.push(v);
+                }
+                let mut matched = false;
+                if !has_null {
+                    if let Some(bucket) = right_map.get(&lkey) {
+                        for &ri in bucket {
+                            let rrow = &right.rows[ri];
+                            let rbytes = right_bytes[ri];
+                            budget.check_row_push(next.len())?;
+                            let mut combined = left.clone();
+                            for (name, v) in right_names.iter().zip(rrow.iter()) {
+                                combined
+                                    .entries
+                                    .push((rlabel.clone(), name.clone(), v.clone()));
+                            }
+                            let bytes = left_bytes.saturating_add(rbytes);
+                            budget.charge_bytes(&mut used, bytes)?;
+                            next_bytes.push(bytes);
+                            next.push(combined);
+                            matched = true;
+                        }
+                    }
+                }
+                if !matched && join.kind == JoinKind::Left {
                     budget.check_row_push(next.len())?;
-                    let bytes = left_bytes.saturating_add(rbytes);
-                    budget.charge_bytes(&mut used, bytes)?;
-                    next_bytes.push(bytes);
+                    budget.charge_bytes(&mut used, left_bytes)?;
+                    let mut combined = left.clone();
+                    for name in &right_names {
+                        combined
+                            .entries
+                            .push((rlabel.clone(), name.clone(), Value::Null));
+                    }
+                    next_bytes.push(left_bytes);
                     next.push(combined);
-                    matched = true;
                 }
             }
-            if !matched && join.kind == JoinKind::Left {
-                budget.check_row_push(next.len())?;
-                budget.charge_bytes(&mut used, left_bytes)?;
-                let mut combined = left.clone();
-                for name in &right_names {
-                    combined
-                        .entries
-                        .push((rlabel.clone(), name.clone(), Value::Null));
+        } else {
+            // Nested-loop fallback (non-equi or unknown ON).
+            for (left, &left_bytes) in scopes.iter().zip(&scope_bytes) {
+                let mut matched = false;
+                for (rrow, &rbytes) in right.rows.iter().zip(&right_bytes) {
+                    budget.take_join_pair()?;
+                    let mut combined = left.clone();
+                    for (name, v) in right_names.iter().zip(rrow.iter()) {
+                        combined
+                            .entries
+                            .push((rlabel.clone(), name.clone(), v.clone()));
+                    }
+                    let keep = match &join.on {
+                        Some(e) => sql_truthy(&eval_expr_bound(e, &combined, None, bindings)?)?,
+                        None => true,
+                    };
+                    if keep {
+                        budget.check_row_push(next.len())?;
+                        let bytes = left_bytes.saturating_add(rbytes);
+                        budget.charge_bytes(&mut used, bytes)?;
+                        next_bytes.push(bytes);
+                        next.push(combined);
+                        matched = true;
+                    }
                 }
-                next_bytes.push(left_bytes);
-                next.push(combined);
+                if !matched && join.kind == JoinKind::Left {
+                    budget.check_row_push(next.len())?;
+                    budget.charge_bytes(&mut used, left_bytes)?;
+                    let mut combined = left.clone();
+                    for name in &right_names {
+                        combined
+                            .entries
+                            .push((rlabel.clone(), name.clone(), Value::Null));
+                    }
+                    next_bytes.push(left_bytes);
+                    next.push(combined);
+                }
             }
         }
         scopes = next;

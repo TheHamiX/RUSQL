@@ -58,6 +58,17 @@ impl QueryBudget {
             .ok_or_else(|| Error::new("SELECT join pair limit exceeded"))?;
         Ok(())
     }
+
+    /// Consume `n` attempted nested-loop pairs at once. Used by the hash-join
+    /// path to keep the pair budget and its error semantics identical to the
+    /// nested-loop path without an O(n*m) decrement loop.
+    pub(crate) fn take_join_pairs(&mut self, n: usize) -> Result<()> {
+        if n > self.join_pairs_remaining {
+            return Err(Error::new("SELECT join pair limit exceeded"));
+        }
+        self.join_pairs_remaining -= n;
+        Ok(())
+    }
 }
 
 impl Default for QueryLimits {
