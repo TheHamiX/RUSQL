@@ -88,9 +88,12 @@ Schema binding and function/group checks precede data scans, so empty results ca
 Source construction checks the executing database's `QueryLimits` before base
 scope allocation and each joined output. Every nested-loop pair consumes the
 shared statement pair budget before building/evaluating its combined scope,
-including pairs rejected by ON. Each SELECT gets fresh budgets; an atomic batch
-uses the same configured limits without publishing changes when a later SELECT
-exhausts its budget. These are count limits, not global byte or time quotas.
+including pairs rejected by ON. Each stage is also charged the payload bytes of
+its values (scalars 8, text/blob contents, NULL zero), so wide values hit the
+byte budget without growing the row count. Each SELECT gets fresh budgets; an
+atomic batch uses the same configured limits without publishing changes when a
+later SELECT exhausts its budget. These limits do not bound elapsed time or
+total process memory.
 
 For ORDER BY with LIMIT, a worst-first heap retains the best OFFSET + LIMIT
 entries and sorts only that subset. Encounter sequence breaks ties, preserving

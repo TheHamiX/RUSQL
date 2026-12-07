@@ -19,6 +19,7 @@ fn oversized_base_source_errors_and_connection_still_accepts_indexed_lookup() {
     db.set_query_limits(QueryLimits {
         max_intermediate_rows: 2,
         max_join_pairs: 0,
+        ..QueryLimits::default()
     });
 
     let error = db.execute_sql("SELECT * FROM t").unwrap_err();
@@ -40,11 +41,13 @@ fn base_budget_checks_candidates_before_filtering_and_limiting() {
     db.set_query_limits(QueryLimits {
         max_intermediate_rows: 3,
         max_join_pairs: 0,
+        ..QueryLimits::default()
     });
     assert_eq!(query(&mut db, "SELECT n FROM t").len(), 3);
     db.set_query_limits(QueryLimits {
         max_intermediate_rows: 2,
         max_join_pairs: 0,
+        ..QueryLimits::default()
     });
     for sql in [
         "SELECT n FROM t WHERE n > 100",
@@ -63,17 +66,20 @@ fn indexed_candidate_counts_respect_exact_and_zero_row_budgets() {
     db.set_query_limits(QueryLimits {
         max_intermediate_rows: 2,
         max_join_pairs: 0,
+        ..QueryLimits::default()
     });
     assert!(db.execute_sql("SELECT n FROM t WHERE n = 1").is_err());
     assert_eq!(query(&mut db, "SELECT n FROM t WHERE n = 2").len(), 1);
     db.set_query_limits(QueryLimits {
         max_intermediate_rows: 3,
         max_join_pairs: 0,
+        ..QueryLimits::default()
     });
     assert_eq!(query(&mut db, "SELECT n FROM t WHERE n = 1").len(), 3);
     db.set_query_limits(QueryLimits {
         max_intermediate_rows: 0,
         max_join_pairs: 0,
+        ..QueryLimits::default()
     });
     assert!(query(&mut db, "SELECT n FROM t WHERE n = 99").is_empty());
     assert!(db.execute_sql("SELECT n FROM t WHERE n = 2").is_err());
@@ -86,6 +92,7 @@ fn zero_row_budget_allows_empty_sources_but_not_fromless_selects() {
     db.set_query_limits(QueryLimits {
         max_intermediate_rows: 0,
         max_join_pairs: 0,
+        ..QueryLimits::default()
     });
     assert!(query(&mut db, "SELECT * FROM empty").is_empty());
     assert_eq!(
@@ -97,6 +104,7 @@ fn zero_row_budget_allows_empty_sources_but_not_fromless_selects() {
     db.set_query_limits(QueryLimits {
         max_intermediate_rows: 1,
         max_join_pairs: 0,
+        ..QueryLimits::default()
     });
     assert_eq!(query(&mut db, "SELECT 1"), vec![vec![Value::Integer(1)]]);
 }
@@ -114,6 +122,7 @@ fn join_output_limit_rejects_growth_past_boundary() {
     db.set_query_limits(QueryLimits {
         max_intermediate_rows: 3,
         max_join_pairs: 4,
+        ..QueryLimits::default()
     });
     let error = db
         .execute_sql("SELECT a.n FROM a CROSS JOIN b")
@@ -125,6 +134,7 @@ fn join_output_limit_rejects_growth_past_boundary() {
     db.set_query_limits(QueryLimits {
         max_intermediate_rows: 4,
         max_join_pairs: 4,
+        ..QueryLimits::default()
     });
     assert_eq!(query(&mut db, "SELECT a.n FROM a CROSS JOIN b").len(), 4);
 }
@@ -137,6 +147,7 @@ fn rejected_on_pairs_count_toward_exact_and_zero_pair_budgets() {
         db.set_query_limits(QueryLimits {
             max_intermediate_rows: 2,
             max_join_pairs: pairs,
+            ..QueryLimits::default()
         });
         let error = db.execute_sql(sql).unwrap_err();
         assert!(error.to_string().contains("join pair limit"), "{error}");
@@ -144,12 +155,14 @@ fn rejected_on_pairs_count_toward_exact_and_zero_pair_budgets() {
     db.set_query_limits(QueryLimits {
         max_intermediate_rows: 2,
         max_join_pairs: 4,
+        ..QueryLimits::default()
     });
     assert!(query(&mut db, sql).is_empty());
     db.execute_sql("DELETE FROM b").unwrap();
     db.set_query_limits(QueryLimits {
         max_intermediate_rows: 2,
         max_join_pairs: 0,
+        ..QueryLimits::default()
     });
     assert!(query(&mut db, sql).is_empty());
 }
@@ -161,16 +174,19 @@ fn chained_joins_share_pair_budget_and_check_each_output_stage() {
     db.set_query_limits(QueryLimits {
         max_intermediate_rows: 8,
         max_join_pairs: 11,
+        ..QueryLimits::default()
     });
     assert!(db.execute_sql(sql).is_err());
     db.set_query_limits(QueryLimits {
         max_intermediate_rows: 8,
         max_join_pairs: 12,
+        ..QueryLimits::default()
     });
     assert_eq!(query(&mut db, sql).len(), 8);
     db.set_query_limits(QueryLimits {
         max_intermediate_rows: 4,
         max_join_pairs: 12,
+        ..QueryLimits::default()
     });
     assert!(db.execute_sql(sql).is_err());
 }
@@ -182,11 +198,13 @@ fn left_null_extensions_count_as_output_rows_without_pair_attempts() {
     db.set_query_limits(QueryLimits {
         max_intermediate_rows: 2,
         max_join_pairs: 4,
+        ..QueryLimits::default()
     });
     assert!(db.execute_sql(sql).is_err());
     db.set_query_limits(QueryLimits {
         max_intermediate_rows: 3,
         max_join_pairs: 4,
+        ..QueryLimits::default()
     });
     assert_eq!(
         query(&mut db, sql),
@@ -200,6 +218,7 @@ fn left_null_extensions_count_as_output_rows_without_pair_attempts() {
     db.set_query_limits(QueryLimits {
         max_intermediate_rows: 2,
         max_join_pairs: 0,
+        ..QueryLimits::default()
     });
     assert_eq!(
         query(
@@ -221,6 +240,7 @@ fn previously_prepared_positional_named_and_direct_ast_use_current_limits() {
     db.set_query_limits(QueryLimits {
         max_intermediate_rows: 1,
         max_join_pairs: 0,
+        ..QueryLimits::default()
     });
     assert!(db
         .execute_prepared(&positional, &[Value::Integer(1)])
@@ -244,6 +264,7 @@ fn previously_prepared_positional_named_and_direct_ast_use_current_limits() {
     db.set_query_limits(QueryLimits {
         max_intermediate_rows: 2,
         max_join_pairs: 0,
+        ..QueryLimits::default()
     });
     assert_eq!(
         rows(
@@ -269,6 +290,7 @@ fn every_select_gets_fresh_budgets_in_sql_atomic_and_prepared_execution() {
     db.set_query_limits(QueryLimits {
         max_intermediate_rows: 4,
         max_join_pairs: 4,
+        ..QueryLimits::default()
     });
     for result in db.execute_sql(&format!("{sql}; {sql}")).unwrap() {
         assert_eq!(rows(result).len(), 4);
@@ -297,6 +319,7 @@ fn limit_failure_in_active_transaction_preserves_prior_work() {
     db.set_query_limits(QueryLimits {
         max_intermediate_rows: 2,
         max_join_pairs: 4,
+        ..QueryLimits::default()
     });
     assert!(db.execute_sql("SELECT * FROM a").is_err());
     assert!(db.in_transaction());
@@ -333,6 +356,7 @@ fn atomic_limit_failure_leaves_file_and_committed_catalog_unchanged() {
     db.set_query_limits(QueryLimits {
         max_intermediate_rows: 2,
         max_join_pairs: 0,
+        ..QueryLimits::default()
     });
     let result = db.execute_atomic(
         "CREATE TABLE unpublished(n INTEGER); INSERT INTO t VALUES (3); SELECT * FROM t",
@@ -386,4 +410,74 @@ fn low_level_public_execution_applies_default_join_pair_limit() {
         .remove(0);
     let error = rusql::exec::execute_stmt(&mut cat, select).unwrap_err();
     assert!(error.to_string().contains("join pair limit"), "{error}");
+}
+
+#[test]
+fn byte_budget_counts_base_values_before_scopes_are_built() {
+    let mut db = Database::new();
+    db.execute_sql("CREATE TABLE t (s TEXT); INSERT INTO t VALUES ('abcd'), ('efgh')")
+        .unwrap();
+    db.set_query_limits(QueryLimits {
+        max_intermediate_bytes: 7,
+        ..QueryLimits::default()
+    });
+    let error = db.execute_sql("SELECT s FROM t").unwrap_err();
+    assert!(
+        error.to_string().contains("intermediate byte limit"),
+        "{error}"
+    );
+    // Both candidate rows total exactly 8 payload bytes.
+    db.set_query_limits(QueryLimits {
+        max_intermediate_bytes: 8,
+        ..QueryLimits::default()
+    });
+    assert_eq!(query(&mut db, "SELECT s FROM t").len(), 2);
+}
+
+#[test]
+fn byte_budget_tracks_joined_rows_and_left_null_extensions() {
+    let mut db = joined_fixture();
+    // Four CROSS JOIN rows of two integers: 4 x 16 = 64 bytes.
+    db.set_query_limits(QueryLimits {
+        max_intermediate_bytes: 63,
+        ..QueryLimits::default()
+    });
+    let error = db
+        .execute_sql("SELECT a.n FROM a CROSS JOIN b")
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("intermediate byte limit"),
+        "{error}"
+    );
+    db.set_query_limits(QueryLimits {
+        max_intermediate_bytes: 64,
+        ..QueryLimits::default()
+    });
+    assert_eq!(query(&mut db, "SELECT a.n FROM a CROSS JOIN b").len(), 4);
+
+    // A base of 16 bytes fits; one 16-byte match plus one NULL extension
+    // (8 bytes) does not fit a 23-byte stage.
+    db.execute_sql("DELETE FROM b; INSERT INTO b VALUES (1)")
+        .unwrap();
+    let sql = "SELECT a.n, b.n FROM a LEFT JOIN b ON a.n = b.n";
+    db.set_query_limits(QueryLimits {
+        max_intermediate_bytes: 23,
+        ..QueryLimits::default()
+    });
+    let error = db.execute_sql(sql).unwrap_err();
+    assert!(
+        error.to_string().contains("intermediate byte limit"),
+        "{error}"
+    );
+    db.set_query_limits(QueryLimits {
+        max_intermediate_bytes: 24,
+        ..QueryLimits::default()
+    });
+    assert_eq!(
+        query(&mut db, sql),
+        vec![
+            vec![Value::Integer(1), Value::Integer(1)],
+            vec![Value::Integer(2), Value::Null],
+        ]
+    );
 }

@@ -683,6 +683,11 @@ fn column_names(label: &str, columns: &[ColumnDef]) -> Vec<(Rc<str>, Rc<str>)> {
         .collect()
 }
 
+fn row_bytes(row: &Row) -> usize {
+    row.iter()
+        .fold(0usize, |sum, v| sum.saturating_add(v.payload_bytes()))
+}
+
 fn scope_from_row(names: &[(Rc<str>, Rc<str>)], row: &Row) -> Scope {
     Scope {
         entries: names
@@ -934,18 +939,34 @@ fn build_source(
         .map(|c| (base_label.clone(), c.name.clone()))
         .collect();
     let base_names = column_names(&base_label, &base.columns);
-    let mut scopes: Vec<Scope> = match positions {
-        Some(p) => p
-            .iter()
-            .filter(|&&i| i < base.rows.len())
-            .map(|&i| scope_from_row(&base_names, &base.rows[i]))
-            .collect(),
-        None => base
-            .rows
-            .iter()
-            .map(|row| scope_from_row(&base_names, row))
-            .collect(),
-    };
+    let mut scopes: Vec<Scope> = Vec::with_capacity(candidate_count);
+    let mut scope_bytes: Vec<usize> = Vec::with_capacity(candidate_count);
+    let mut used = 0usize;
+    {
+        // Charge each candidate row before its scope is built, in one pass.
+        let mut push = |i: usize| -> Result<()> {
+            let row = &base.rows[i];
+            let bytes = row_bytes(row);
+            budget.charge_bytes(&mut used, bytes)?;
+            scope_bytes.push(bytes);
+            scopes.push(scope_from_row(&base_names, row));
+            Ok(())
+        };
+        match positions {
+            Some(p) => {
+                for &i in p {
+                    if i < base.rows.len() {
+                        push(i)?;
+                    }
+                }
+            }
+            None => {
+                for i in 0..base.rows.len() {
+                    push(i)?;
+                }
+            }
+        }
+    }
 
     for join in &tr.joins {
         let right = cat.get_table(&join.table)?;
@@ -959,10 +980,13 @@ fn build_source(
             .iter()
             .map(|c| Rc::from(c.name.as_str()))
             .collect();
+        let right_bytes: Vec<usize> = right.rows.iter().map(row_bytes).collect();
         let mut next = Vec::new();
-        for left in &scopes {
+        let mut next_bytes = Vec::new();
+        let mut used = 0usize;
+        for (left, &left_bytes) in scopes.iter().zip(&scope_bytes) {
             let mut matched = false;
-            for rrow in &right.rows {
+            for (rrow, &rbytes) in right.rows.iter().zip(&right_bytes) {
                 budget.take_join_pair()?;
                 let mut combined = left.clone();
                 for (name, v) in right_names.iter().zip(rrow.iter()) {
@@ -976,22 +1000,28 @@ fn build_source(
                 };
                 if keep {
                     budget.check_row_push(next.len())?;
+                    let bytes = left_bytes.saturating_add(rbytes);
+                    budget.charge_bytes(&mut used, bytes)?;
+                    next_bytes.push(bytes);
                     next.push(combined);
                     matched = true;
                 }
             }
             if !matched && join.kind == JoinKind::Left {
                 budget.check_row_push(next.len())?;
+                budget.charge_bytes(&mut used, left_bytes)?;
                 let mut combined = left.clone();
                 for name in &right_names {
                     combined
                         .entries
                         .push((rlabel.clone(), name.clone(), Value::Null));
                 }
+                next_bytes.push(left_bytes);
                 next.push(combined);
             }
         }
         scopes = next;
+        scope_bytes = next_bytes;
     }
 
     Ok((scopes, layout))

@@ -44,11 +44,12 @@ controls. Data is not encrypted and the engine provides no authentication.
 ## Query source budgets
 
 `QueryLimits` separately controls SELECT source construction. Defaults allow at
-most **100,000 source/intermediate rows** at each source/join stage and
-**1,000,000 attempted nested-loop join pairs** across a SELECT. A rejected `ON`
-predicate still consumes a pair attempt. A LEFT JOIN's unmatched NULL row
-consumes a row slot. Base/index candidate rows are checked before scopes are
-constructed; each join output is checked before growing the next stage.
+most **100,000 source/intermediate rows** and **64 MiB of value payload** at
+each source/join stage, plus **1,000,000 attempted nested-loop join pairs**
+across a SELECT. A rejected `ON` predicate still consumes a pair attempt. A LEFT
+JOIN's unmatched NULL row consumes a row slot and no bytes. Base/index candidate
+rows are counted before scopes are constructed and charged bytes as each scope
+is built; each join output is checked before growing the next stage.
 
 ```rust
 use rusql::{Database, QueryLimits};
@@ -56,6 +57,7 @@ let mut db = Database::new();
 db.set_query_limits(QueryLimits {
     max_intermediate_rows: 10_000,
     max_join_pairs: 50_000,
+    max_intermediate_bytes: 8 * 1024 * 1024,
 });
 db.execute_sql("SELECT 1")?;
 # Ok::<(), rusql::Error>(())
@@ -69,9 +71,13 @@ statements, while `execute_atomic` restores the prior state, including within an
 active transaction. Zero limits are valid; a SELECT without FROM needs one source
 row. Raise limits explicitly when a trusted workload needs larger sources.
 
-These budgets count source rows and join pairs, not bytes or elapsed time. Wide
-values, projected results, grouping, functions and index candidate construction
-can consume additional memory or work. COUNT and LIMIT do not bypass source
+These budgets count source rows, join pairs and the payload bytes of the values
+held in each stage, not elapsed time. Text and blob contents count fully, scalars
+count 8 bytes and NULL counts zero, so wide values hit the byte limit even under
+the row limit. Shared table/column names and per-value overhead are not counted,
+making the byte figure a lower bound on real memory use. Projected results,
+grouping, functions, sort keys and index candidate construction can consume
+additional memory or work. COUNT and LIMIT do not bypass source
 limits. ORDER BY with LIMIT keeps at most OFFSET + LIMIT sort entries (capped by
 the actual row count), but the executor still materializes source and projected
 rows and evaluates all sort expressions. A huge OFFSET can require full sort

@@ -361,13 +361,14 @@ execution time or row count. Files are not encrypted and there is no built-in
 authentication. Multiple concurrent writers and MVCC are not implemented.
 
 `QueryLimits` separately bounds SELECT source growth: defaults allow **100,000
-rows per source/join stage** and **1,000,000 attempted join pairs per SELECT**,
-including pairs rejected by ON. Set limits with
-`db.set_query_limits(QueryLimits { max_intermediate_rows: 10_000, max_join_pairs: 50_000 })`.
+rows and 64 MiB of value payload per source/join stage**, plus **1,000,000
+attempted join pairs per SELECT**, including pairs rejected by ON. Set limits with
+`db.set_query_limits(QueryLimits { max_intermediate_bytes: 8 * 1024 * 1024, ..Default::default() })`.
 They apply to SQL, direct ASTs, prepared statements and atomic batches; exhaustion
 returns an error and preserves existing atomic-batch rollback. Each SELECT gets
-a fresh budget. These counts do not cap total bytes or elapsed execution time;
-see the [precise budget contract](docs/HARDENING.md#query-source-budgets).
+a fresh budget. Rows, join pairs and materialized value bytes are bounded;
+elapsed execution time and projected/grouped output are not. See the
+[precise budget contract](docs/HARDENING.md#query-source-budgets).
 
 For thread sharing, use one `Database` behind `Arc<Mutex<Database>>` and retain
 the guard for the complete transaction. See the [security, performance and
@@ -383,7 +384,7 @@ cargo run --release --example bench_topk
 ```
 
 It exercises inserts, indexed and scanned point lookups, updates, deletes,
-aggregation, sorting and file-backed writes. It also compares 2,000 identical
+aggregation, sorting, a nested-loop join and file-backed writes. It also compares 2,000 identical
 parameterized PK queries with caching disabled (parse included) against one
 reusable prepared handle on the same 22,000-row dataset. SQL/data generation and
 preparation are outside timing; both loops check every returned row and assert

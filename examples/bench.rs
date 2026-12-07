@@ -232,6 +232,34 @@ fn main() {
         }
     );
 
+    // --- nested-loop join against a small dimension table ---
+    db.execute_sql("CREATE TABLE tier (tier INTEGER PRIMARY KEY, label TEXT);")
+        .unwrap();
+    let mut tier_sql = String::from("INSERT INTO tier VALUES ");
+    for n in 0..20 {
+        if n > 0 {
+            tier_sql.push(',');
+        }
+        tier_sql.push_str(&format!("({n}, 'tier {n}')"));
+    }
+    tier_sql.push(';');
+    db.execute_sql(&tier_sql).unwrap();
+
+    let start = Instant::now();
+    let r = db
+        .execute_sql("SELECT COUNT(*), SUM(b.amount) FROM bench b JOIN tier t ON b.grp = t.tier;")
+        .unwrap();
+    report(
+        "JOIN 21.8k rows x 20 tiers (436k pair attempts)",
+        start.elapsed(),
+        1,
+    );
+    let QueryResult::Select { rows, .. } = &r[0] else {
+        panic!("expected SELECT");
+    };
+    assert_eq!(rows[0][0], Value::Integer(4_360));
+    println!("    -> {rows:?}");
+
     let start = Instant::now();
     db.execute_sql("SELECT id FROM bench ORDER BY amount DESC LIMIT 10;")
         .unwrap();

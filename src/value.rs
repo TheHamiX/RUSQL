@@ -69,6 +69,19 @@ impl Value {
         }
     }
 
+    /// Bytes this value contributes to `QueryLimits::max_intermediate_bytes`.
+    /// Fixed-width scalars count their payload; text and blobs count their
+    /// contents. Shared table/column names and per-value overhead are excluded.
+    pub(crate) fn payload_bytes(&self) -> usize {
+        match self {
+            Value::Null => 0,
+            Value::Boolean(_) => 1,
+            Value::Integer(_) | Value::Real(_) => 8,
+            Value::Text(s) => s.len(),
+            Value::Blob(b) => b.len(),
+        }
+    }
+
     pub fn as_i64(&self) -> Option<i64> {
         match self {
             Value::Integer(i) => Some(*i),

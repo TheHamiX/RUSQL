@@ -9,6 +9,9 @@ pub struct QueryLimits {
     pub max_intermediate_rows: usize,
     /// Maximum attempted nested-loop pairs across every join in one SELECT.
     pub max_join_pairs: usize,
+    /// Maximum total payload bytes of the values in any source or join stage.
+    /// Text and blob contents count fully; NULL and shared names count zero.
+    pub max_intermediate_bytes: usize,
 }
 
 pub(crate) struct QueryBudget {
@@ -38,6 +41,16 @@ impl QueryBudget {
         Ok(())
     }
 
+    /// Add one row's payload to the current stage and reject it if the stage
+    /// would exceed the byte budget.
+    pub(crate) fn charge_bytes(&self, used: &mut usize, bytes: usize) -> Result<()> {
+        *used = used.saturating_add(bytes);
+        if *used > self.limits.max_intermediate_bytes {
+            return Err(Error::new("SELECT intermediate byte limit exceeded"));
+        }
+        Ok(())
+    }
+
     pub(crate) fn take_join_pair(&mut self) -> Result<()> {
         self.join_pairs_remaining = self
             .join_pairs_remaining
@@ -52,6 +65,7 @@ impl Default for QueryLimits {
         Self {
             max_intermediate_rows: 100_000,
             max_join_pairs: 1_000_000,
+            max_intermediate_bytes: 64 * 1024 * 1024,
         }
     }
 }
