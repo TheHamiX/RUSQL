@@ -75,12 +75,9 @@ fn failed_commit_can_be_retried_without_losing_changes() {
         vec![vec![Value::Integer(7)]]
     );
     tmp.reconnect();
-    assert!(rows(&mut Database::open(tmp.file()).unwrap(), "SELECT n FROM t").is_empty());
+    assert!(disk_rows(&tmp.file()).is_empty());
     db.commit().unwrap();
-    assert_eq!(
-        rows(&mut Database::open(tmp.file()).unwrap(), "SELECT n FROM t"),
-        vec![vec![Value::Integer(7)]]
-    );
+    assert_eq!(disk_rows(&tmp.file()), vec![vec![Value::Integer(7)]]);
 }
 
 #[test]
@@ -119,10 +116,7 @@ fn failed_autocommit_preserves_memory_and_disk() {
         );
     }
     tmp.reconnect();
-    assert_eq!(
-        rows(&mut Database::open(tmp.file()).unwrap(), "SELECT n FROM t"),
-        vec![vec![Value::Integer(1)]]
-    );
+    assert_eq!(disk_rows(&tmp.file()), vec![vec![Value::Integer(1)]]);
 }
 
 #[test]
@@ -183,10 +177,7 @@ fn failed_atomic_batch_save_does_not_publish_memory() {
     tmp.reconnect();
     db.execute_atomic("CREATE TABLE t (n INTEGER); INSERT INTO t VALUES (1)")
         .unwrap();
-    assert_eq!(
-        rows(&mut Database::open(tmp.file()).unwrap(), "SELECT n FROM t"),
-        vec![vec![Value::Integer(1)]]
-    );
+    assert_eq!(disk_rows(&tmp.file()), vec![vec![Value::Integer(1)]]);
 }
 
 #[test]
@@ -208,4 +199,15 @@ fn schema_export_roundtrips_quoted_names_defaults_and_indexes() {
             Value::Real(2.0)
         ]]
     );
+}
+
+fn disk_rows(path: &std::path::Path) -> Vec<Vec<Value>> {
+    let mut catalog = rusql::catalog::Catalog::load_from(path).unwrap();
+    let stmt = rusql::parser::parse_statements("SELECT n FROM t")
+        .unwrap()
+        .remove(0);
+    match rusql::exec::execute_stmt(&mut catalog, stmt).unwrap() {
+        rusql::QueryResult::Select { rows, .. } => rows,
+        _ => panic!("expected rows"),
+    }
 }

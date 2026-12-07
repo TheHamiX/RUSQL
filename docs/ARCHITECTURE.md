@@ -40,7 +40,7 @@ flowchart LR
 
 Each DML statement collects/validates its row and index changes before publishing them. File-backed autocommit stages a cloned catalog, executes into it, saves it, and only then replaces the committed in-memory state. Failed saves leave the prior memory/file state intact. Memory-only autocommit avoids the clone.
 
-BEGIN clones the committed catalog. All statements see that snapshot. A successful commit saves it if dirty, then publishes it. A failed save keeps the snapshot active; rollback discards it. Read-only commits skip saving. Explicit save/save_as operate on committed data only. The Rust atomic-batch API stages a clone and saves once; within a transaction it replaces only the snapshot after success. Read-only atomic batches skip cloning and saving.
+BEGIN shares the committed catalog through an Arc snapshot; the first write clones shared data. All statements see that snapshot. A successful commit saves it if dirty, then publishes it. A failed save keeps the snapshot active; rollback discards it. Read-only commits skip saving. Explicit save/save_as operate on committed data only. The Rust atomic-batch API stages a clone and saves once; within a transaction it replaces only the snapshot after success. Read-only atomic batches skip cloning and saving.
 
 There are no implicit nested transactions. A failed ordinary statement leaves a transaction usable, unlike PostgreSQL's aborted-transaction model. `execute_atomic` prohibits transaction-control statements.
 
@@ -62,7 +62,7 @@ Schema binding and function/group checks precede data scans, so empty results ca
 
 The writer uses exactly `RUSQL` as the header and TABLE/COL/IDX/ROW/ENDTABLE records, with tagged escaped identifiers and values. Other headers are rejected. It validates record boundaries, field arity, flags, duplicate names, row shape/types, defaults, constraints and index columns. Derived maps are rebuilt from rows and checked for uniqueness.
 
-Saving uses `create_new` on a unique same-directory temporary path, writes/syncs contents, and renames over the destination. Failures before rename clean up only the temporary file owned by that operation. On Unix new files are private and existing permissions are preserved. Directory syncing is best effort after rename; there is no universal power-loss guarantee. External locking/one-writer coordination is the caller's responsibility.
+Saving uses `create_new` on a unique same-directory temporary path, writes/syncs contents, and renames over the destination. Failures before rename clean up only the temporary file owned by that operation. On Unix new files are private and existing permissions are preserved. Directory syncing is best effort after rename; there is no universal power-loss guarantee. `Database` holds an exclusive OS sidecar lock for its connection lifetime. Low-level catalog saves still require caller coordination. See [hardening](HARDENING.md).
 
 ## Scope for future development
 

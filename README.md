@@ -8,7 +8,7 @@ A small SQL database engine built from scratch in safe Rust, with **no external 
 
 ## Build and run
 
-Requires Rust 1.82 or newer and Cargo.
+Requires Rust 1.89 or newer and Cargo.
 
 ```sh
 cargo build --release
@@ -81,7 +81,7 @@ A failed file-backed autocommit write leaves memory and the previous file unchan
 | Comments | `--` line comments, nested `/* block comments */` |
 | Transactions | BEGIN / START TRANSACTION, COMMIT / END, ROLLBACK |
 
-Parser recursion is limited to 64 levels and expression trees to depth 128; larger expressions return an error. Batch size and row count are not limited by these depth guards.
+Parser recursion is limited to 64 levels and expression trees to depth 128; larger expressions return an error. SQL batches default to a 16 MiB byte limit; row count is not limited by these depth guards.
 
 Names are ASCII case-insensitive, including quoted names; double quotes and backticks quote identifiers. Strings use single quotes, with doubled quotes for escaping (`'it''s'`). SQL NULL propagates through comparisons; WHERE keeps only true results. Boolean contexts also accept numeric/text truthiness. AND/OR, CASE, COALESCE and IFNULL evaluate only necessary branches. Unknown columns, invalid functions, nested aggregates and ungrouped aggregate projections fail even when input tables are empty.
 
@@ -126,9 +126,9 @@ Statements can span lines; quoted/comment semicolons do not terminate them. Comp
 
 The file header is exactly `RUSQL`, followed by text records with encoded values and identifiers. Other file headers are rejected. Index maps are derived from rows and rebuilt on load. Invalid records, duplicate metadata and constraint violations are rejected. Files from earlier experimental formats need to be exported with their original executable before importing into this format.
 
-Saves create an exclusive temporary file in the same directory, sync its contents and rename it over the target. New Unix files have mode `0600`; existing file permissions are retained. Parent-directory syncing is best effort after rename. There is **no WAL, process locking, MVCC or concurrent-writer coordination**: use one writer per file. Do not open the same file independently for competing writes.
+Saves create an exclusive temporary file in the same directory, sync its contents and rename it over the target. New Unix files have mode `0600`; existing file permissions are retained. Parent-directory syncing is best effort after rename. `Database::open` holds an exclusive OS lock on a persistent `.lock` sidecar; competing opens fail immediately. Locks release when the connection drops or its process exits. Do not delete live lock sidecars. There is no WAL or MVCC.
 
-The database and query intermediates fit in memory. BEGIN and atomic write batches clone the catalog; file-backed autocommit stages a clone and rewrites the entire file for each write. Batch writes in a transaction for better throughput. Joins are nested loops, and ORDER BY sorts materialized results before LIMIT. These limits are described further in [the architecture notes](docs/ARCHITECTURE.md).
+The database and query intermediates fit in memory. BEGIN shares a snapshot until the first write; atomic write batches use copy-on-write catalogs; file-backed autocommit stages a clone and rewrites the entire file for each write. Batch writes in a transaction for better throughput. Joins are nested loops, and ORDER BY sorts materialized results before LIMIT. These limits are described further in [the architecture notes](docs/ARCHITECTURE.md).
 
 ## Development
 
@@ -146,3 +146,5 @@ Regression tests cover NULL/numeric semantics, parser and CLI errors, schema bin
 [CHANGELOG.md](CHANGELOG.md) records the improvements, and [the roadmap](docs/ROADMAP.md) describes the remaining work. Local Graphify outputs live in `graphify-out/`; they and Cargo build artifacts are ignored by Git and are not included in the repository.
 
 Licensed under GPL-3.0-only; see [LICENSE](LICENSE).
+
+See [Security, performance and concurrency](docs/HARDENING.md) for configurable input limits, file ownership, thread sharing and remaining resource limits.

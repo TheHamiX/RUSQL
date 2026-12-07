@@ -88,6 +88,7 @@ fn quoted_identifiers_and_text_roundtrip_through_disk() {
         "CREATE INDEX \"index,\tline\nname\" ON \"table,\tline\nname\" (\"value\\name\");",
     )
     .unwrap();
+    drop(db);
     let mut reopened = Database::open(&path).unwrap();
     let results = reopened
         .execute_sql(

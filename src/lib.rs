@@ -33,7 +33,7 @@ mod schema;
 mod validate;
 pub mod value;
 
-pub use db::Database;
+pub use db::{Database, Limits};
 pub use error::{Error, Result};
 pub use exec::QueryResult;
 pub use value::{DataType, Row, Value};

@@ -354,7 +354,7 @@ struct OutRow {
     group: Option<Vec<Scope>>,
 }
 
-fn select_rows(cat: &Catalog, sel: &Select) -> Result<QueryResult> {
+pub(crate) fn select_rows(cat: &Catalog, sel: &Select) -> Result<QueryResult> {
     let binding = validate::source_scope(cat, &sel.from)?;
     validate::select_clauses(sel, &binding)?;
     let layout: Vec<_> = binding

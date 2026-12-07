@@ -1,6 +1,49 @@
 //! Database facade: transactions, autocommit and persistence.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// Input bounds applied before parsing SQL or loading storage.
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    pub max_sql_bytes: usize,
+    pub max_storage_bytes: u64,
+}
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_sql_bytes: 16 * 1024 * 1024,
+            max_storage_bytes: 256 * 1024 * 1024,
+        }
+    }
+}
+
+fn lock_path(path: &Path) -> Result<(PathBuf, std::fs::File)> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let path = parent.canonicalize()?.join(
+        path.file_name()
+            .ok_or_else(|| Error::new("database path needs a file name"))?,
+    );
+    if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(Error::new("database symlinks are not supported"));
+    }
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".lock");
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(name)?;
+    file.try_lock()
+        .map_err(|e| Error::new(format!("database lock unavailable: {e}")))?;
+    Ok((path, file))
+}
 
 use crate::ast::Statement;
 use crate::catalog::Catalog;
@@ -9,9 +52,11 @@ use crate::exec::{self, QueryResult};
 use crate::parser;
 
 pub struct Database {
-    catalog: Catalog,
+    catalog: Arc<Catalog>,
+    limits: Limits,
+    lock: Option<std::fs::File>,
     path: Option<PathBuf>,
-    tx: Option<Catalog>,
+    tx: Option<Arc<Catalog>>,
     tx_dirty: bool,
 }
 
@@ -24,8 +69,14 @@ impl Default for Database {
 impl Database {
     /// In-memory database.
     pub fn new() -> Self {
+        Self::with_limits(Limits::default())
+    }
+
+    pub fn with_limits(limits: Limits) -> Self {
         Database {
-            catalog: Catalog::default(),
+            catalog: Arc::new(Catalog::default()),
+            limits,
+            lock: None,
             path: None,
             tx: None,
             tx_dirty: false,
@@ -34,14 +85,20 @@ impl Database {
 
     /// Open (or create) a database file.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let p = path.as_ref().to_path_buf();
+        Self::open_with_limits(path, Limits::default())
+    }
+
+    pub fn open_with_limits(path: impl AsRef<Path>, limits: Limits) -> Result<Self> {
+        let (p, lock) = lock_path(path.as_ref())?;
         let catalog = if p.exists() {
-            Catalog::load_from(&p)?
+            Catalog::load_from_limited(&p, limits.max_storage_bytes)?
         } else {
             Catalog::default()
         };
         Ok(Database {
-            catalog,
+            catalog: Arc::new(catalog),
+            limits,
+            lock: Some(lock),
             path: Some(p),
             tx: None,
             tx_dirty: false,
@@ -62,14 +119,21 @@ impl Database {
 
     /// Save to a new path and make it the current database file.
     pub fn save_as(&mut self, path: impl AsRef<Path>) -> Result<()> {
-        let p = path.as_ref().to_path_buf();
+        if self.path.as_deref() == Some(path.as_ref()) {
+            return self.save();
+        }
+        let (p, lock) = lock_path(path.as_ref())?;
         self.catalog.save_to(&p)?;
+        self.lock = Some(lock);
         self.path = Some(p);
         Ok(())
     }
 
     /// Parse and run one or more semicolon-separated statements.
     pub fn execute_sql(&mut self, sql: &str) -> Result<Vec<QueryResult>> {
+        if sql.len() > self.limits.max_sql_bytes {
+            return Err(Error::new("SQL input exceeds byte limit"));
+        }
         let statements = parser::parse_statements(sql)?;
         let mut out = Vec::with_capacity(statements.len());
         for s in statements {
@@ -82,6 +146,9 @@ impl Database {
     /// are rejected. Within an existing transaction this acts as a savepoint:
     /// failure restores the state from before the batch.
     pub fn execute_atomic(&mut self, sql: &str) -> Result<Vec<QueryResult>> {
+        if sql.len() > self.limits.max_sql_bytes {
+            return Err(Error::new("SQL input exceeds byte limit"));
+        }
         let statements = parser::parse_statements(sql)?;
         if statements.iter().any(|s| {
             matches!(
@@ -97,15 +164,12 @@ impl Database {
             .iter()
             .any(|s| !matches!(s, Statement::Select(_)));
         if !writes {
-            return statements
-                .into_iter()
-                .map(|s| exec::execute_stmt(self.current_mut(), s))
-                .collect();
+            return statements.into_iter().map(|s| self.execute(s)).collect();
         }
-        let mut staged = self.current().clone();
+        let mut staged = self.tx.as_ref().unwrap_or(&self.catalog).clone();
         let mut results = Vec::with_capacity(statements.len());
         for statement in statements {
-            results.push(exec::execute_stmt(&mut staged, statement)?);
+            results.push(exec::execute_stmt(Arc::make_mut(&mut staged), statement)?);
         }
         if self.tx.is_some() {
             self.tx = Some(staged);
@@ -125,8 +189,8 @@ impl Database {
 
     fn current_mut(&mut self) -> &mut Catalog {
         match &mut self.tx {
-            Some(t) => t,
-            None => &mut self.catalog,
+            Some(t) => Arc::make_mut(t),
+            None => Arc::make_mut(&mut self.catalog),
         }
     }
 
@@ -166,6 +230,7 @@ impl Database {
 
     pub fn execute(&mut self, stmt: Statement) -> Result<QueryResult> {
         match stmt {
+            Statement::Select(select) => exec::select_rows(self.current(), &select),
             Statement::Begin => {
                 self.begin()?;
                 Ok(QueryResult::command("BEGIN"))
@@ -185,7 +250,7 @@ impl Database {
                 if writes && self.tx.is_none() {
                     if let Some(path) = &self.path {
                         let mut staged = self.catalog.clone();
-                        let result = exec::execute_stmt(&mut staged, other)?;
+                        let result = exec::execute_stmt(Arc::make_mut(&mut staged), other)?;
                         staged.save_to(path)?;
                         self.catalog = staged;
                         return Ok(result);
@@ -321,5 +386,26 @@ fn sql_literal(value: &crate::value::Value) -> String {
         Value::Real(real) if real.is_finite() && real.fract() == 0.0 => format!("{real:.1}"),
         Value::Real(real) if !real.is_finite() => format!("'{real}'"),
         _ => value.to_display(),
+    }
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+    #[test]
+    fn begin_shares_snapshot_until_first_write() {
+        let mut db = Database::new();
+        db.execute_sql("CREATE TABLE t (n INTEGER); INSERT INTO t VALUES (1)")
+            .unwrap();
+        db.begin().unwrap();
+        assert!(Arc::ptr_eq(&db.catalog, db.tx.as_ref().unwrap()));
+        db.execute_sql("SELECT * FROM t").unwrap();
+        assert!(Arc::ptr_eq(&db.catalog, db.tx.as_ref().unwrap()));
+        db.rollback().unwrap();
+        db.begin().unwrap();
+        db.execute_sql("INSERT INTO t VALUES (2)").unwrap();
+        assert_eq!(db.catalog.get_table("t").unwrap().rows.len(), 1);
+        db.rollback().unwrap();
+        assert_eq!(db.catalog.get_table("t").unwrap().rows.len(), 1);
     }
 }

@@ -589,7 +589,24 @@ impl Catalog {
     }
 
     pub fn load_from(path: &Path) -> Result<Catalog> {
-        let data = fs::read_to_string(path)?;
+        Self::load_from_limited(path, 256 * 1024 * 1024)
+    }
+
+    pub fn load_from_limited(path: &Path, max_bytes: u64) -> Result<Catalog> {
+        use std::io::Read;
+        if !fs::metadata(path)?.is_file() {
+            return Err(Error::new("database must be a regular file"));
+        }
+        let file = fs::File::open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(Error::new("database must be a regular file"));
+        }
+        let mut data = String::new();
+        file.take(max_bytes.saturating_add(1))
+            .read_to_string(&mut data)?;
+        if data.len() as u64 > max_bytes {
+            return Err(Error::new("storage input exceeds byte limit"));
+        }
         Catalog::from_storage_string(&data)
     }
 }

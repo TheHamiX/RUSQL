@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Coordinate file-backed connections with exclusive OS sidecar locks.
+- Bound SQL and storage input through configurable Limits.
+- Share transaction snapshots until first mutation; SELECT preserves sharing.
+- Require Rust 1.89 for dependency-free standard-library file locks.
+- Document concurrency, input bounds and remaining limitations in docs/HARDENING.md.
+
 ## 0.2.0 — 2026-12-07
 
 - Publish the engine sources, regression tests, examples and CI to GitHub; align package metadata with the repository's existing GPLv3 license and document the remaining roadmap.
