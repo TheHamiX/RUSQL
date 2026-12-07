@@ -1,32 +1,54 @@
-# ruSQL
+<div align="center">
 
-[![Rust](https://img.shields.io/badge/rust-stable-orange.svg)](https://www.rust-lang.org/)
+# 🦀 ruSQL
+
+### A hand-built relational SQL engine — written from scratch in Rust
+
+*No dependencies. No `unsafe`. Just Rust and SQL — all the way down.*
+
+[![Rust](https://img.shields.io/badge/rust-stable-orange.svg?logo=rust)](https://www.rust-lang.org/)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
-[![Dependencies: none](https://img.shields.io/badge/dependencies-0-brightgreen.svg)](#)
-[![unsafe: forbidden](https://img.shields.io/badge/unsafe-forbidden-red.svg)](#design-decisions)
+[![Dependencies](https://img.shields.io/badge/dependencies-0-brightgreen.svg)](#)
+[![unsafe](https://img.shields.io/badge/unsafe-forbidden-red.svg)](#design-decisions)
+[![Lines of Rust](https://img.shields.io/badge/lines_of_Rust-~4,200-blueviolet.svg)](#)
+[![Sponsor](https://img.shields.io/badge/sponsor-TheHamiX-ff69b4.svg)](https://github.com/sponsors/TheHamiX)
 
-A hand-built relational SQL engine, written from scratch in Rust — **with zero external dependencies**.
+**Lexer · Parser · AST · Catalog · Executor · Indexes · Transactions · Persistence**
 
-ruSQL is a small but complete implementation of a SQL engine: lexer, parser, AST, catalog, query executor, indexes, transactions, and file persistence — all in about **4,200 lines of Rust** with `#![forbid(unsafe_code)]`.
+</div>
 
-The goal is not to replace SQLite. The goal is a real, readable, understandable SQL engine where you can follow the entire path from *SQL text → result*.
+---
 
-## Contents
+## ✨ What is ruSQL?
 
-- [Features](#features)
-- [Quick Start](#quick-start)
-- [Example](#example)
-- [Architecture](#architecture)
-- [Data Model & Indexes](#data-model--indexes)
-- [Persistence & Transactions](#persistence--transactions)
-- [Benchmark](#benchmark)
-- [Tests](#tests)
-- [Limitations](#limitations)
-- [Design Decisions](#design-decisions)
-- [Roadmap](#roadmap)
-- [License](#license)
+ruSQL is a **small but complete SQL engine**: lexer, parser, AST, catalog, query executor, indexes, transactions, and file persistence — all in about **4,200 lines of Rust** with `#![forbid(unsafe_code)]`.
 
-## Features
+> The goal is **not** to replace SQLite.
+> The goal is a **real, readable, understandable SQL engine** — one where you can follow the entire journey from *SQL text → result*.
+
+| | |
+|---|---|
+| 🧩 **Zero dependencies** | Only `std`. No SQLite wrapper, no parser library. |
+| 🔒 **Zero `unsafe`** | `#![forbid(unsafe_code)]` — enforced at compile time. |
+| 📖 **Readable by design** | Five clean layers; every layer only sees the one below it. |
+| ⚡ **Incremental DML** | `INSERT` / `UPDATE` / `DELETE` touch only changed rows and index entries. |
+
+## 📑 Contents
+
+- [Features](#-features)
+- [Quick Start](#-quick-start)
+- [Example](#-example)
+- [Architecture](#-architecture)
+- [Data Model & Indexes](#-data-model--indexes)
+- [Persistence & Transactions](#-persistence--transactions)
+- [Benchmark](#-benchmark)
+- [Tests](#-tests)
+- [Limitations](#-limitations)
+- [Design Decisions](#-design-decisions)
+- [Roadmap](#-roadmap)
+- [License](#-license)
+
+## 🚀 Features
 
 ### DDL
 
@@ -41,7 +63,7 @@ The goal is not to replace SQLite. The goal is a real, readable, understandable 
 - `UPDATE ... SET ... [WHERE ...]`
 - `DELETE FROM ... [WHERE ...]`
 
-All three are **incremental**: instead of rebuilding the whole table and all indexes, only the changed rows and their index entries are updated.
+> All three are **incremental**: instead of rebuilding the whole table and all indexes, only the changed rows and their index entries are updated.
 
 ### SELECT
 
@@ -53,14 +75,15 @@ All three are **incremental**: instead of rebuilding the whole table and all ind
 
 ### Expressions & Functions
 
-- Operators: `+ - * / %`, `||` (string concatenation), comparisons, `AND` / `OR` / `NOT`, `IS [NOT] NULL`
-- `BETWEEN`, `IN (...)`
-- `LIKE` with `%` and `_`
-- `CASE` (simple and searched) and `CAST`
-- Aggregates: `COUNT`, `SUM`, `AVG`, `MIN`, `MAX` (with `DISTINCT` and `COUNT(*)`)
-- Numeric functions: `abs`, `floor`, `ceil`, `round`, `sqrt`, `power` / `pow`
-- String functions: `lower`, `upper`, `length`, `trim`, `ltrim`, `rtrim`, `substr` / `substring`, `replace`, `concat`
-- NULL functions: `coalesce`, `ifnull`, `nullif`, `typeof`
+| Category | Functions / Operators |
+|---|---|
+| Operators | `+ - * / %`, `||` (concat), comparisons, `AND` / `OR` / `NOT`, `IS [NOT] NULL` |
+| Predicates | `BETWEEN`, `IN (...)`, `LIKE` with `%` and `_` |
+| Control | `CASE` (simple and searched), `CAST` |
+| Aggregates | `COUNT`, `SUM`, `AVG`, `MIN`, `MAX` (with `DISTINCT` and `COUNT(*)`) |
+| Numeric | `abs`, `floor`, `ceil`, `round`, `sqrt`, `power` / `pow` |
+| String | `lower`, `upper`, `length`, `trim`, `ltrim`, `rtrim`, `substr` / `substring`, `replace`, `concat` |
+| NULL | `coalesce`, `ifnull`, `nullif`, `typeof` |
 
 Keywords and table/column names are case-insensitive (ASCII).
 
@@ -69,7 +92,7 @@ Keywords and table/column names are case-insensitive (ASCII).
 - `BEGIN` / `COMMIT` / `ROLLBACK` based on snapshots
 - Atomic saves: write temp file → `fsync` → `rename`
 
-## Quick Start
+## ⚡ Quick Start
 
 Requirement: just a reasonably recent Rust toolchain. No external crates are used.
 
@@ -83,7 +106,7 @@ The database file path (optional) is passed as the first argument to the binary;
 cargo test
 ```
 
-## Example
+## 💡 Example
 
 ```sql
 CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL, age INTEGER DEFAULT 0);
@@ -103,17 +126,23 @@ UPDATE users SET age = 31 WHERE id = 1;
 COMMIT;
 ```
 
-## Architecture
+## 🏛️ Architecture
 
 Data flows through five independent layers:
 
-```text
-SQL text → lexer → parser → AST → exec / eval → catalog / value → db → result
-                                                        ↑
-                                                      shell
+```mermaid
+flowchart LR
+    A["SQL text"] --> B["lexer"]
+    B --> C["parser"]
+    C --> D["AST"]
+    D --> E["exec / eval"]
+    E --> F["catalog / value"]
+    F --> G["db"]
+    G --> H["result"]
+    S["shell"] -.-> E
 ```
 
-### File Map
+### 🗂️ File Map
 
 ```text
 src/
@@ -132,7 +161,7 @@ tests/
 
 The library compiles with `#![forbid(unsafe_code)]` — there is no `unsafe` anywhere in the project.
 
-## Data Model & Indexes
+## 🗃️ Data Model & Indexes
 
 - Each table is a `Vec<Row>`, where `Row = Vec<Value>`.
 - An index is a `BTreeMap<Vec<Value>, Vec<usize>>`: index key → row positions in the `Vec<Row>`.
@@ -144,30 +173,30 @@ The library compiles with `#![forbid(unsafe_code)]` — there is no `unsafe` any
 
 The cost of `UPDATE` / `DELETE` with an equality condition on an indexed column is reduced to a single `BTreeMap` lookup via `lookup_index`.
 
-## Persistence & Transactions
+## 💾 Persistence & Transactions
 
 The file format is text-based and line-oriented (`TABLE`, `COL`, `IDX`, `ROW`, `ENDTABLE`, tab-separated, with the `MIKHAM-SQL 1` header), and values are serialized with `encode` / `decode`.
 
 Saving is atomic:
 
-1. Write the whole database to `path.tmp`
-2. `sync_all()` on the file
-3. `rename` onto the real file
-4. `fsync` on the directory (when possible)
+1. ✍️ Write the whole database to `path.tmp`
+2. 🔄 `sync_all()` on the file
+3. 📝 `rename` onto the real file
+4. 💽 `fsync` on the directory (when possible)
 
 Transactions use snapshots: `BEGIN` takes a copy of the catalog, `ROLLBACK` restores it, and `COMMIT` writes the new state to disk.
 
-## Benchmark
+## 📊 Benchmark
 
 Scenario: 20,000 base rows (22,000 after single-row inserts), numbers measured on an ordinary machine in `--release` mode. Run-to-run variance is about ±15%.
 
 Key takeaways from the numbers:
 
-- The index path is roughly three orders of magnitude faster than a full scan.
-- Single-row `DELETE` is expensive, because besides removing the row it has to shift the positions of all index entries — the best-known bottleneck right now.
-- `INSERT` on a file is expensive because in autocommit mode the whole file is rewritten; bulk loads should run inside a transaction.
+- 🚀 The index path is roughly **three orders of magnitude faster** than a full scan.
+- 🐢 Single-row `DELETE` is expensive, because besides removing the row it has to shift the positions of all index entries — the best-known bottleneck right now.
+- 💾 `INSERT` on a file is expensive because in autocommit mode the whole file is rewritten; bulk loads should run inside a transaction.
 
-## Tests
+## ✅ Tests
 
 9 integration tests in `tests/sql.rs`, including:
 
@@ -176,21 +205,21 @@ Key takeaways from the numbers:
 
 Plus tests covering DDL/DML, uniqueness and `NOT NULL` constraints, joins, aggregates, sorting, and file persistence.
 
-## Limitations
+## 🚧 Limitations
 
 These are deliberately not implemented — the project does not claim full SQL coverage:
 
-- No subqueries, `UNION`, CTEs, window functions, `ALTER TABLE`, `VIEW`, or triggers
-- No multi-column `GROUP BY` with `ROLLUP` / `CUBE`, no `FULL OUTER JOIN`
-- Indexes are only used for `column = value`; ranges, `IN`, `OR`, and joins are full scans
-- A single-column `PRIMARY KEY`; `DEFAULT` is constant-only
-- No WAL, no MVCC, no concurrent multi-process writes; every transaction is a full snapshot
-- Numbers use `f64`, so precision above 2^53 is not guaranteed; no `DECIMAL`
-- No authentication, encryption, or access control
-- Row position is used as the index identity, so `DELETE` needs position shifting (no stable row id)
-- Saving rewrites the whole file; not suitable for large datasets
+- ❌ No subqueries, `UNION`, CTEs, window functions, `ALTER TABLE`, `VIEW`, or triggers
+- ❌ No multi-column `GROUP BY` with `ROLLUP` / `CUBE`, no `FULL OUTER JOIN`
+- ❌ Indexes are only used for `column = value`; ranges, `IN`, `OR`, and joins are full scans
+- ❌ A single-column `PRIMARY KEY`; `DEFAULT` is constant-only
+- ❌ No WAL, no MVCC, no concurrent multi-process writes; every transaction is a full snapshot
+- ❌ Numbers use `f64`, so precision above 2^53 is not guaranteed; no `DECIMAL`
+- ❌ No authentication, encryption, or access control
+- ❌ Row position is used as the index identity, so `DELETE` needs position shifting (no stable row id)
+- ❌ Saving rewrites the whole file; not suitable for large datasets
 
-## Design Decisions
+## 🧠 Design Decisions
 
 - **No dependencies:** only `std`. No SQLite wrapper, no parser library.
 - **No unsafe:** `#![forbid(unsafe_code)]`.
@@ -200,14 +229,35 @@ These are deliberately not implemented — the project does not claim full SQL c
 - **Incremental DML:** `append_rows`, `apply_updates`, and `remove_rows` instead of rebuilding the whole table — this alone took single-row `UPDATE` from ~20 ms to ~5 µs.
 - **Correctness before mutation:** constraints are checked before any mutation, so an error never leaves a table half-changed.
 
-## Roadmap
+## 🗺️ Roadmap
 
-- Remove string allocation when building `Scope` (intern table/column names with `Rc<str>`) to speed up full scans
-- Stable row ids so `DELETE` no longer needs index position shifting
-- Index use for ranges and `IN`
-- Avoid re-evaluating `WHERE` on the index path (residual filter)
-- Incremental file writes (a journal) instead of full rewrites
+- [ ] Remove string allocation when building `Scope` (intern table/column names with `Rc<str>`) to speed up full scans
+- [ ] Stable row ids so `DELETE` no longer needs index position shifting
+- [ ] Index use for ranges and `IN`
+- [ ] Avoid re-evaluating `WHERE` on the index path (residual filter)
+- [ ] Incremental file writes (a journal) instead of full rewrites
 
-## License
+## 🤝 Contributing & Support
+
+> **ruSQL is actively being built — and you can help finish it.** 🚧
+
+This project is still growing: stable row ids, index support for ranges and `IN`, and incremental file writes are all on the [roadmap](#-roadmap). If you like the idea of a small, readable SQL engine written from scratch in Rust, you can help:
+
+- ⭐ Star the repo to show your support
+- 🐛 Open an [issue](https://github.com/TheHamiX/RUSQL/issues) if you find a bug or have an idea
+- 🔧 Send a pull request — new SQL features, tests, benchmarks, and docs are all welcome
+- 💖 [Sponsor the project](https://github.com/sponsors/TheHamiX) to support its continued development
+
+Every contribution — code, docs, or just feedback — helps ruSQL become complete.
+
+## 📄 License
 
 GNU General Public License v3.0 — see the `LICENSE` file.
+
+---
+
+<div align="center">
+
+*Built with 🦀 in Rust — from zero, for learning, for real.*
+
+</div>
