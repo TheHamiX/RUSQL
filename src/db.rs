@@ -52,11 +52,12 @@ use crate::exec::{self, QueryResult};
 use crate::params::{self, Bindings};
 use crate::parser;
 use crate::statement_cache::StatementCache;
-use crate::{PreparedStatement, Value};
+use crate::{PreparedStatement, QueryLimits, Value};
 
 pub struct Database {
     catalog: Arc<Catalog>,
     limits: Limits,
+    query_limits: QueryLimits,
     lock: Option<std::fs::File>,
     path: Option<PathBuf>,
     tx: Option<Arc<Catalog>>,
@@ -80,6 +81,7 @@ impl Database {
         Database {
             catalog: Arc::new(Catalog::default()),
             limits,
+            query_limits: QueryLimits::default(),
             lock: None,
             path: None,
             tx: None,
@@ -103,12 +105,18 @@ impl Database {
         Ok(Database {
             catalog: Arc::new(catalog),
             limits,
+            query_limits: QueryLimits::default(),
             lock: Some(lock),
             path: Some(p),
             tx: None,
             tx_dirty: false,
             statement_cache: StatementCache::default(),
         })
+    }
+
+    /// Set bounds for subsequent SELECT executions, including prepared handles.
+    pub fn set_query_limits(&mut self, limits: QueryLimits) {
+        self.query_limits = limits;
     }
 
     /// Parse one statement without borrowing this database or resolving its schema.
@@ -234,7 +242,12 @@ impl Database {
         let mut staged = self.tx.as_ref().unwrap_or(&self.catalog).clone();
         let mut results = Vec::with_capacity(statements.len());
         for statement in statements {
-            results.push(exec::execute_stmt(Arc::make_mut(&mut staged), statement)?);
+            results.push(exec::execute_stmt_bound(
+                Arc::make_mut(&mut staged),
+                &statement,
+                &Bindings::empty(),
+                self.query_limits,
+            )?);
         }
         if self.tx.is_some() {
             self.tx = Some(staged);
@@ -298,8 +311,11 @@ impl Database {
     }
     fn execute_bound(&mut self, stmt: &Statement, bindings: &Bindings<'_>) -> Result<QueryResult> {
         params::preflight(stmt, bindings)?;
+        let query_limits = self.query_limits;
         match stmt {
-            Statement::Select(select) => exec::select_rows(self.current(), select, bindings),
+            Statement::Select(select) => {
+                exec::select_rows(self.current(), select, bindings, query_limits)
+            }
             Statement::Begin => {
                 self.begin()?;
                 Ok(QueryResult::command("BEGIN"))
@@ -319,14 +335,19 @@ impl Database {
                 if writes && self.tx.is_none() {
                     if let Some(path) = &self.path {
                         let mut staged = self.catalog.clone();
-                        let result =
-                            exec::execute_stmt_bound(Arc::make_mut(&mut staged), other, bindings)?;
+                        let result = exec::execute_stmt_bound(
+                            Arc::make_mut(&mut staged),
+                            other,
+                            bindings,
+                            query_limits,
+                        )?;
                         staged.save_to(path)?;
                         self.catalog = staged;
                         return Ok(result);
                     }
                 }
-                let result = exec::execute_stmt_bound(self.current_mut(), other, bindings)?;
+                let result =
+                    exec::execute_stmt_bound(self.current_mut(), other, bindings, query_limits)?;
                 if writes && self.tx.is_some() {
                     self.tx_dirty = true;
                 }

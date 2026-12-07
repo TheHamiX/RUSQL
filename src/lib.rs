@@ -30,14 +30,17 @@ pub mod exec;
 pub mod lexer;
 mod params;
 pub mod parser;
+mod query_limits;
 mod schema;
 pub mod statement;
 mod statement_cache;
+mod topk;
 mod validate;
 pub mod value;
 
 pub use db::{Database, Limits};
 pub use error::{Error, Result};
 pub use exec::QueryResult;
+pub use query_limits::QueryLimits;
 pub use statement::PreparedStatement;
 pub use value::{DataType, Row, Value};

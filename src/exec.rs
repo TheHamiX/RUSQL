@@ -9,6 +9,8 @@ use crate::catalog::{resolve_columns, Catalog, IndexDef, Table};
 use crate::error::{Error, Result};
 use crate::eval::{contains_aggregate, eval_const_int_bound, eval_expr_bound, sql_truthy, Scope};
 use crate::params::Bindings;
+use crate::query_limits::{QueryBudget, QueryLimits};
+use crate::topk::ordered_limit;
 use crate::validate;
 use crate::value::{Row, Value};
 
@@ -34,12 +36,13 @@ impl QueryResult {
 }
 
 pub fn execute_stmt(cat: &mut Catalog, stmt: Statement) -> Result<QueryResult> {
-    execute_stmt_bound(cat, &stmt, &Bindings::empty())
+    execute_stmt_bound(cat, &stmt, &Bindings::empty(), QueryLimits::default())
 }
 pub(crate) fn execute_stmt_bound(
     cat: &mut Catalog,
     stmt: &Statement,
     bindings: &Bindings<'_>,
+    query_limits: QueryLimits,
 ) -> Result<QueryResult> {
     crate::params::preflight(stmt, bindings)?;
     match stmt {
@@ -85,7 +88,7 @@ pub(crate) fn execute_stmt_bound(
             table,
             where_clause,
         } => delete_rows(cat, table, where_clause, bindings),
-        Statement::Select(select) => select_rows(cat, select, bindings),
+        Statement::Select(select) => select_rows(cat, select, bindings, query_limits),
         Statement::Begin | Statement::Commit | Statement::Rollback => {
             Err(Error::new("transaction statement handled by the database"))
         }
@@ -380,6 +383,7 @@ pub(crate) fn select_rows(
     cat: &Catalog,
     sel: &Select,
     bindings: &Bindings<'_>,
+    query_limits: QueryLimits,
 ) -> Result<QueryResult> {
     let binding = validate::source_scope(cat, &sel.from, bindings)?;
     validate::select_clauses(sel, &binding, bindings)?;
@@ -432,7 +436,9 @@ pub(crate) fn select_rows(
             validate::grouped(order_expr, &binding, &sel.group_by)?;
         }
     }
-    let (scopes, _) = build_initial_source(cat, &sel.from, &sel.where_clause, bindings)?;
+    let mut budget = QueryBudget::new(query_limits);
+    let (scopes, _) =
+        build_initial_source(cat, &sel.from, &sel.where_clause, bindings, &mut budget)?;
 
     let mut filtered = Vec::new();
     for s in scopes {
@@ -498,43 +504,53 @@ pub(crate) fn select_rows(
         out.retain(|r| seen.insert(r.values.clone()));
     }
 
-    if !sel.order_by.is_empty() {
-        let mut keyed: Vec<(Vec<Value>, OutRow)> = Vec::with_capacity(out.len());
-        for r in out {
-            let mut keys = Vec::with_capacity(sel.order_by.len());
-            for ob in &sel.order_by {
-                keys.push(order_value(&ob.expr, &r, &names, bindings)?);
-            }
-            keyed.push((keys, r));
-        }
-        keyed.sort_by(|a, b| {
-            for (i, ob) in sel.order_by.iter().enumerate() {
-                let mut ord = a.0[i].cmp(&b.0[i]);
-                if ob.desc {
-                    ord = ord.reverse();
-                }
-                if ord != Ordering::Equal {
-                    return ord;
-                }
-            }
-            Ordering::Equal
-        });
-        out = keyed.into_iter().map(|(_, r)| r).collect();
-    }
-
     let offset = match &sel.offset {
         Some(e) => eval_const_int_bound(e, bindings)?,
         None => 0,
     };
-    let total = out.len();
-    let start = offset.min(total);
-    let end = match &sel.limit {
-        Some(e) => start
-            .saturating_add(eval_const_int_bound(e, bindings)?)
-            .min(total),
-        None => total,
-    };
-    let rows = out[start..end].iter().map(|r| r.values.clone()).collect();
+    let limit = sel
+        .limit
+        .as_ref()
+        .map(|e| eval_const_int_bound(e, bindings))
+        .transpose()?;
+
+    if !sel.order_by.is_empty() {
+        // Full sorting avoids heap overhead when the entire output fits.
+        let retain = limit
+            .map(|limit| offset.saturating_add(limit))
+            .filter(|&retain| retain < out.len());
+        let keyed = out.into_iter().map(|r| -> Result<_> {
+            let mut keys = Vec::with_capacity(sel.order_by.len());
+            for ob in &sel.order_by {
+                keys.push(order_value(&ob.expr, &r, &names, bindings)?);
+            }
+            Ok((keys, r))
+        });
+        let ordered = ordered_limit(
+            keyed,
+            |a, b| {
+                for (i, ob) in sel.order_by.iter().enumerate() {
+                    let mut ord = a.0[i].cmp(&b.0[i]);
+                    if ob.desc {
+                        ord = ord.reverse();
+                    }
+                    if ord != Ordering::Equal {
+                        return ord;
+                    }
+                }
+                Ordering::Equal
+            },
+            retain,
+        )?;
+        out = ordered.into_iter().map(|(_, r)| r).collect();
+    }
+
+    let rows = out
+        .into_iter()
+        .skip(offset)
+        .take(limit.unwrap_or(usize::MAX))
+        .map(|r| r.values)
+        .collect();
 
     Ok(QueryResult::Select {
         columns: names,
@@ -650,17 +666,18 @@ fn build_initial_source(
     from: &Option<TableRef>,
     where_clause: &Option<Expr>,
     bindings: &Bindings<'_>,
+    budget: &mut QueryBudget,
 ) -> Result<Source> {
     if let Some(tr) = from {
         if tr.joins.is_empty() {
             let table = cat.get_table(&tr.name)?;
             let label = tr.alias.clone().unwrap_or_else(|| tr.name.clone());
             if let Some(positions) = lookup_index(table, &label, where_clause, bindings) {
-                return build_source(cat, from, Some(&positions), bindings);
+                return build_source(cat, from, Some(&positions), bindings, budget);
             }
         }
     }
-    build_source(cat, from, None, bindings)
+    build_source(cat, from, None, bindings, budget)
 }
 
 /// Candidate lookup only: callers always evaluate the complete predicate.
@@ -776,12 +793,20 @@ fn build_source(
     from: &Option<TableRef>,
     positions: Option<&[usize]>,
     bindings: &Bindings<'_>,
+    budget: &mut QueryBudget,
 ) -> Result<Source> {
     let tr = match from {
         Some(tr) => tr,
-        None => return Ok((vec![Scope::default()], Vec::new())),
+        None => {
+            budget.check_rows(1)?;
+            return Ok((vec![Scope::default()], Vec::new()));
+        }
     };
     let base = cat.get_table(&tr.name)?;
+    let candidate_count = positions.map_or(base.rows.len(), |positions| {
+        positions.iter().filter(|&&i| i < base.rows.len()).count()
+    });
+    budget.check_rows(candidate_count)?;
     let base_label = tr.alias.clone().unwrap_or_else(|| tr.name.clone());
     let mut layout: Vec<(String, String)> = base
         .columns
@@ -811,6 +836,7 @@ fn build_source(
         for left in &scopes {
             let mut matched = false;
             for rrow in &right.rows {
+                budget.take_join_pair()?;
                 let mut combined = left.clone();
                 for (c, v) in right.columns.iter().zip(rrow.iter()) {
                     combined
@@ -822,11 +848,13 @@ fn build_source(
                     None => true,
                 };
                 if keep {
+                    budget.check_row_push(next.len())?;
                     next.push(combined);
                     matched = true;
                 }
             }
             if !matched && join.kind == JoinKind::Left {
+                budget.check_row_push(next.len())?;
                 let mut combined = left.clone();
                 for c in &right.columns {
                     combined
