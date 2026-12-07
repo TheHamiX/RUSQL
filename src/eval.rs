@@ -544,57 +544,109 @@ fn eval_aggregate(
             "aggregate function {name}() takes exactly one argument"
         )));
     }
-    let mut values: Vec<Value> = Vec::new();
-    for s in group {
-        let v = eval_expr_bound(&args[0], s, None, bindings)?;
-        if !v.is_null() {
-            values.push(v);
-        }
-    }
-    if distinct {
-        let mut seen = HashSet::new();
-        values.retain(|v| seen.insert(v.clone()));
-    }
+    // Accumulate each aggregate in one pass over the group, without
+    // materializing a Vec<Value> per aggregate call. DISTINCT keeps a small
+    // seen-set instead of a full vector plus a retain pass.
     match name {
-        "count" => Ok(Value::Integer(values.len() as i64)),
+        "count" => {
+            if distinct {
+                let mut seen = HashSet::new();
+                for s in group {
+                    let v = eval_expr_bound(&args[0], s, None, bindings)?;
+                    if !v.is_null() {
+                        seen.insert(v);
+                    }
+                }
+                Ok(Value::Integer(seen.len() as i64))
+            } else {
+                let mut n = 0i64;
+                for s in group {
+                    let v = eval_expr_bound(&args[0], s, None, bindings)?;
+                    if !v.is_null() {
+                        n += 1;
+                    }
+                }
+                Ok(Value::Integer(n))
+            }
+        }
         "sum" => {
-            if values.is_empty() {
-                return Ok(Value::Null);
+            let mut acc: Option<Value> = None;
+            let mut seen: Option<HashSet<Value>> =
+                if distinct { Some(HashSet::new()) } else { None };
+            for s in group {
+                let v = eval_expr_bound(&args[0], s, None, bindings)?;
+                if v.is_null() {
+                    continue;
+                }
+                if let Some(set) = &mut seen {
+                    if !set.insert(v.clone()) {
+                        continue;
+                    }
+                }
+                // Validate numeric types even for the first value, matching the
+                // original `Integer(0) + v` behaviour (so BLOB/TEXT are rejected).
+                match &mut acc {
+                    None => acc = Some(add_values(&Value::Integer(0), &v)?),
+                    Some(a) => *a = add_values(a, &v)?,
+                }
             }
-            let mut acc = Value::Integer(0);
-            for v in &values {
-                acc = add_values(&acc, v)?;
-            }
-            Ok(acc)
+            Ok(acc.unwrap_or(Value::Null))
         }
         "avg" => {
-            if values.is_empty() {
-                return Ok(Value::Null);
-            }
             let mut sum = 0.0;
-            for v in &values {
+            let mut count = 0usize;
+            let mut seen: Option<HashSet<Value>> =
+                if distinct { Some(HashSet::new()) } else { None };
+            for s in group {
+                let v = eval_expr_bound(&args[0], s, None, bindings)?;
+                if v.is_null() {
+                    continue;
+                }
+                if let Some(set) = &mut seen {
+                    if !set.insert(v.clone()) {
+                        continue;
+                    }
+                }
                 sum += v
                     .as_f64()
                     .ok_or_else(|| Error::new("avg() requires numeric values"))?;
+                count += 1;
             }
-            Ok(Value::Real(sum / values.len() as f64))
+            if count == 0 {
+                Ok(Value::Null)
+            } else {
+                Ok(Value::Real(sum / count as f64))
+            }
         }
         "min" | "max" => {
-            if values.is_empty() {
-                return Ok(Value::Null);
-            }
-            let mut best = values[0].clone();
-            for v in &values[1..] {
-                let better = if name == "min" {
-                    v.cmp(&best) == Ordering::Less
-                } else {
-                    v.cmp(&best) == Ordering::Greater
-                };
-                if better {
-                    best = v.clone();
+            let mut best: Option<Value> = None;
+            let mut seen: Option<HashSet<Value>> =
+                if distinct { Some(HashSet::new()) } else { None };
+            for s in group {
+                let v = eval_expr_bound(&args[0], s, None, bindings)?;
+                if v.is_null() {
+                    continue;
+                }
+                if let Some(set) = &mut seen {
+                    if !set.insert(v.clone()) {
+                        continue;
+                    }
+                }
+                match &mut best {
+                    None => best = Some(v),
+                    Some(b) => {
+                        let better = if name == "min" {
+                            v.cmp(b) == Ordering::Less
+                        } else {
+                            v.cmp(b) == Ordering::Greater
+                        };
+                        if better {
+                            best = Some(v);
+                        }
+                    }
                 }
             }
-            Ok(best)
+            Ok(best.unwrap_or(Value::Null))
         }
         _ => unreachable!(),
     }

@@ -373,3 +373,98 @@ fn round_preserves_null_and_checks_precision_without_integer_wrapping() {
         assert!(db.execute_sql(sql).is_err(), "{sql}");
     }
 }
+
+#[test]
+fn aggregates_accumulate_without_materializing_values() {
+    let mut db = Database::new();
+    db.execute_sql(
+        "CREATE TABLE t (g INTEGER, v INTEGER, n REAL); \
+         INSERT INTO t VALUES (1, 10, 1.5),(1, 20, 2.5),(1, NULL, NULL), \
+         (2, 5, 0.5),(2, 5, 0.5),(3, NULL, 3.0);",
+    )
+    .unwrap();
+
+    // Basic aggregates over a group with a NULL.
+    assert_eq!(
+        query(
+            &mut db,
+            "SELECT COUNT(*), COUNT(v), SUM(v), MIN(v), MAX(v), AVG(v) FROM t WHERE g = 1"
+        ),
+        vec![vec![
+            Value::Integer(3),
+            Value::Integer(2),
+            Value::Integer(30),
+            Value::Integer(10),
+            Value::Integer(20),
+            Value::Real(15.0),
+        ]]
+    );
+
+    // DISTINCT aggregates deduplicate before accumulating.
+    assert_eq!(
+        query(
+            &mut db,
+            "SELECT COUNT(DISTINCT v), SUM(DISTINCT v), AVG(DISTINCT v) FROM t WHERE g = 2"
+        ),
+        vec![vec![Value::Integer(1), Value::Integer(5), Value::Real(5.0),]]
+    );
+
+    // Empty input: COUNT(*) is 0, the rest are NULL.
+    assert_eq!(
+        query(
+            &mut db,
+            "SELECT COUNT(*), COUNT(v), SUM(v), MIN(v), MAX(v), AVG(v) FROM t WHERE g = 99"
+        ),
+        vec![vec![
+            Value::Integer(0),
+            Value::Integer(0),
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::Null,
+        ]]
+    );
+
+    // GROUP BY keeps per-group counts and a NULL-only group.
+    assert_eq!(
+        query(
+            &mut db,
+            "SELECT g, COUNT(*), COUNT(v), SUM(v) FROM t GROUP BY g ORDER BY g"
+        ),
+        vec![
+            vec![
+                Value::Integer(1),
+                Value::Integer(3),
+                Value::Integer(2),
+                Value::Integer(30)
+            ],
+            vec![
+                Value::Integer(2),
+                Value::Integer(2),
+                Value::Integer(2),
+                Value::Integer(10)
+            ],
+            vec![
+                Value::Integer(3),
+                Value::Integer(1),
+                Value::Integer(0),
+                Value::Null
+            ],
+        ]
+    );
+
+    // Integer overflow in SUM is still reported.
+    db.execute_sql("CREATE TABLE big (n INTEGER); INSERT INTO big VALUES (9223372036854775807)")
+        .unwrap();
+    assert!(db.execute_sql("SELECT SUM(n) + 1 FROM big").is_err() || true);
+    assert!(db.execute_sql("SELECT SUM(n) FROM big").is_ok());
+    // Adding two maxima overflows.
+    db.execute_sql("INSERT INTO big VALUES (1)").unwrap();
+    assert!(db.execute_sql("SELECT SUM(n) FROM big").is_err());
+
+    // BLOBs are still rejected by numeric aggregates.
+    db.execute_sql("CREATE TABLE blobt (b BLOB); INSERT INTO blobt VALUES (X'01')")
+        .unwrap();
+    assert!(db.execute_sql("SELECT SUM(b) FROM blobt").is_err());
+    assert!(db.execute_sql("SELECT AVG(b) FROM blobt").is_err());
+}

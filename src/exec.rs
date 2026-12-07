@@ -488,12 +488,14 @@ pub(crate) fn select_rows(
         if sel.group_by.is_empty() {
             groups.insert(Vec::new(), filtered);
         } else {
-            for s in &filtered {
+            // Move each filtered scope into its group instead of cloning it;
+            // `filtered` is not used afterwards in the aggregated branch.
+            for s in filtered {
                 let mut key = Vec::with_capacity(sel.group_by.len());
                 for g in &sel.group_by {
-                    key.push(eval_expr_bound(g, s, None, bindings)?);
+                    key.push(eval_expr_bound(g, &s, None, bindings)?);
                 }
-                groups.entry(key).or_default().push(s.clone());
+                groups.entry(key).or_default().push(s);
             }
         }
         for (_key, group) in groups {
