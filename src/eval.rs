@@ -1,0 +1,802 @@
+//! Expression evaluation, scalar functions and aggregates.
+
+use std::cmp::Ordering;
+use std::collections::HashSet;
+
+use crate::ast::{BinaryOp, Expr, UnaryOp};
+use crate::error::{Error, Result};
+use crate::value::Value;
+
+/// A flat namespace for one joined row: (table, column, value).
+#[derive(Clone, Debug, Default)]
+pub struct Scope {
+    pub entries: Vec<(String, String, Value)>,
+}
+
+impl Scope {
+    pub fn get(&self, table: Option<&str>, column: &str) -> Result<Value> {
+        let mut found: Option<&Value> = None;
+        for (t, c, v) in &self.entries {
+            if c.eq_ignore_ascii_case(column)
+                && table.is_none_or(|wanted| t.eq_ignore_ascii_case(wanted))
+            {
+                if found.is_some() && table.is_none() {
+                    return Err(Error::new(format!("ambiguous column: {column}")));
+                }
+                found = Some(v);
+            }
+        }
+        found.cloned().ok_or_else(|| {
+            let full = match table {
+                Some(t) => format!("{t}.{column}"),
+                None => column.to_string(),
+            };
+            Error::new(format!("no such column: {full}"))
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Num {
+    Int(i64),
+    Real(f64),
+}
+
+impl Num {
+    fn f(self) -> f64 {
+        match self {
+            Num::Int(i) => i as f64,
+            Num::Real(f) => f,
+        }
+    }
+}
+
+fn to_num(v: &Value) -> Option<Num> {
+    match v {
+        Value::Integer(i) => Some(Num::Int(*i)),
+        Value::Real(f) => Some(Num::Real(*f)),
+        Value::Boolean(b) => Some(Num::Int(if *b { 1 } else { 0 })),
+        _ => None,
+    }
+}
+
+/// SQL truthiness. NULL counts as false in a boolean context.
+pub fn truthy(v: &Value) -> bool {
+    match v {
+        Value::Null => false,
+        Value::Boolean(b) => *b,
+        Value::Integer(i) => *i != 0,
+        Value::Real(f) => *f != 0.0,
+        Value::Text(s) => !s.is_empty(),
+    }
+}
+
+fn sql_not(value: Value) -> Value {
+    if value.is_null() {
+        Value::Null
+    } else {
+        Value::Boolean(!truthy(&value))
+    }
+}
+
+fn sql_and(left: &Value, right: &Value) -> Value {
+    if (!left.is_null() && !truthy(left)) || (!right.is_null() && !truthy(right)) {
+        Value::Boolean(false)
+    } else if left.is_null() || right.is_null() {
+        Value::Null
+    } else {
+        Value::Boolean(true)
+    }
+}
+
+fn sql_or(left: &Value, right: &Value) -> Value {
+    if truthy(left) || truthy(right) {
+        Value::Boolean(true)
+    } else if left.is_null() || right.is_null() {
+        Value::Null
+    } else {
+        Value::Boolean(false)
+    }
+}
+
+pub fn is_aggregate_name(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "count" | "sum" | "avg" | "min" | "max"
+    )
+}
+
+/// Validate function syntax without evaluating any argument. The binder calls
+/// this even for empty inputs or expressions skipped by lazy evaluation.
+pub(crate) fn validate_function(
+    name: &str,
+    arity: usize,
+    distinct: bool,
+    star: bool,
+) -> Result<()> {
+    let lower = name.to_ascii_lowercase();
+    let aggregate = is_aggregate_name(&lower);
+    if distinct && !aggregate {
+        return Err(Error::new("DISTINCT is only valid in aggregate functions"));
+    }
+    if star && (lower != "count" || arity != 1 || distinct) {
+        return Err(Error::new("'*' is only valid in COUNT(*)"));
+    }
+    let valid_arity = match lower.as_str() {
+        "count" | "sum" | "avg" | "min" | "max" | "typeof" | "lower" | "upper" | "length"
+        | "char_length" | "len" | "trim" | "ltrim" | "rtrim" | "abs" | "floor" | "ceil"
+        | "ceiling" | "sqrt" => arity == 1,
+        "ifnull" | "nullif" | "power" | "pow" => arity == 2,
+        "replace" => arity == 3,
+        "substr" | "substring" => arity == 2 || arity == 3,
+        "round" => arity == 1 || arity == 2,
+        "coalesce" => arity >= 1,
+        "concat" => true,
+        _ => return Err(Error::new(format!("unknown function: {name}"))),
+    };
+    if valid_arity {
+        Ok(())
+    } else {
+        Err(Error::new(format!(
+            "invalid argument count for {lower}(): {arity}"
+        )))
+    }
+}
+
+pub fn contains_aggregate(expr: &Expr) -> bool {
+    match expr {
+        Expr::Function { name, args, .. } => {
+            is_aggregate_name(name) || args.iter().any(contains_aggregate)
+        }
+        Expr::Unary { expr, .. } => contains_aggregate(expr),
+        Expr::Binary { left, right, .. } => contains_aggregate(left) || contains_aggregate(right),
+        Expr::IsNull { expr, .. } => contains_aggregate(expr),
+        Expr::Between {
+            expr, low, high, ..
+        } => contains_aggregate(expr) || contains_aggregate(low) || contains_aggregate(high),
+        Expr::InList { expr, list, .. } => {
+            contains_aggregate(expr) || list.iter().any(contains_aggregate)
+        }
+        Expr::Like { expr, pattern, .. } => contains_aggregate(expr) || contains_aggregate(pattern),
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            operand.as_deref().is_some_and(contains_aggregate)
+                || branches
+                    .iter()
+                    .any(|(a, b)| contains_aggregate(a) || contains_aggregate(b))
+                || else_expr.as_deref().is_some_and(contains_aggregate)
+        }
+        Expr::Cast { expr, .. } => contains_aggregate(expr),
+        _ => false,
+    }
+}
+
+pub fn eval_const_int(expr: &Expr) -> Result<usize> {
+    let v = eval_expr(expr, &Scope::default(), None)?;
+    match v {
+        Value::Integer(i) if i >= 0 => usize::try_from(i)
+            .map_err(|_| Error::new("LIMIT/OFFSET is too large for this platform")),
+        _ => Err(Error::new("LIMIT/OFFSET must be a non-negative integer")),
+    }
+}
+
+pub fn eval_expr(expr: &Expr, scope: &Scope, group: Option<&[Scope]>) -> Result<Value> {
+    match expr {
+        Expr::Literal(v) => Ok(v.clone()),
+        Expr::Column { table, name } => scope.get(table.as_deref(), name),
+        Expr::Star => Err(Error::new("'*' is not allowed here")),
+        Expr::Unary { op, expr } => {
+            let v = eval_expr(expr, scope, group)?;
+            match op {
+                UnaryOp::Neg => negate(&v),
+                UnaryOp::Not => Ok(sql_not(v)),
+            }
+        }
+        Expr::Binary { left, op, right } => {
+            let l = eval_expr(left, scope, group)?;
+            // A decisive left operand avoids evaluating a potentially invalid
+            // or expensive right operand. UNKNOWN still needs the right side.
+            if *op == BinaryOp::And && !l.is_null() && !truthy(&l) {
+                return Ok(Value::Boolean(false));
+            }
+            if *op == BinaryOp::Or && truthy(&l) {
+                return Ok(Value::Boolean(true));
+            }
+            let r = eval_expr(right, scope, group)?;
+            eval_binary(op, &l, &r)
+        }
+        Expr::Function {
+            name,
+            args,
+            distinct,
+        } => eval_function(name, args, *distinct, scope, group),
+        Expr::IsNull { expr, negated } => {
+            let v = eval_expr(expr, scope, group)?;
+            Ok(Value::Boolean(v.is_null() != *negated))
+        }
+        Expr::Between {
+            expr,
+            low,
+            high,
+            negated,
+        } => {
+            let v = eval_expr(expr, scope, group)?;
+            let lo = eval_expr(low, scope, group)?;
+            let hi = eval_expr(high, scope, group)?;
+            let lower = eval_binary(&BinaryOp::GtEq, &v, &lo)?;
+            let upper = eval_binary(&BinaryOp::LtEq, &v, &hi)?;
+            let inside = sql_and(&lower, &upper);
+            Ok(if *negated { sql_not(inside) } else { inside })
+        }
+        Expr::InList {
+            expr,
+            list,
+            negated,
+        } => {
+            let v = eval_expr(expr, scope, group)?;
+            if list.is_empty() {
+                return Ok(Value::Boolean(*negated));
+            }
+            if v.is_null() {
+                return Ok(Value::Null);
+            }
+            let mut unknown = false;
+            for item in list {
+                let iv = eval_expr(item, scope, group)?;
+                if iv.is_null() {
+                    unknown = true;
+                } else if v.cmp(&iv) == Ordering::Equal {
+                    return Ok(Value::Boolean(!*negated));
+                }
+            }
+            Ok(if unknown {
+                Value::Null
+            } else {
+                Value::Boolean(*negated)
+            })
+        }
+        Expr::Like {
+            expr,
+            pattern,
+            negated,
+        } => {
+            let v = eval_expr(expr, scope, group)?;
+            let p = eval_expr(pattern, scope, group)?;
+            if v.is_null() || p.is_null() {
+                return Ok(Value::Null);
+            }
+            let matched = like_match(&v.to_text(), &p.to_text());
+            Ok(Value::Boolean(if *negated { !matched } else { matched }))
+        }
+        Expr::Case {
+            operand,
+            branches,
+            else_expr,
+        } => eval_case(
+            operand.as_deref(),
+            branches,
+            else_expr.as_deref(),
+            scope,
+            group,
+        ),
+        Expr::Cast { expr, to } => {
+            let v = eval_expr(expr, scope, group)?;
+            v.coerce_to(*to)
+        }
+    }
+}
+
+fn eval_case(
+    operand: Option<&Expr>,
+    branches: &[(Expr, Expr)],
+    else_expr: Option<&Expr>,
+    scope: &Scope,
+    group: Option<&[Scope]>,
+) -> Result<Value> {
+    if let Some(op_expr) = operand {
+        let op = eval_expr(op_expr, scope, group)?;
+        for (when, then) in branches {
+            let wv = eval_expr(when, scope, group)?;
+            if !op.is_null() && !wv.is_null() && op.cmp(&wv) == Ordering::Equal {
+                return eval_expr(then, scope, group);
+            }
+        }
+    } else {
+        for (when, then) in branches {
+            let wv = eval_expr(when, scope, group)?;
+            if truthy(&wv) {
+                return eval_expr(then, scope, group);
+            }
+        }
+    }
+    match else_expr {
+        Some(e) => eval_expr(e, scope, group),
+        None => Ok(Value::Null),
+    }
+}
+
+fn negate(v: &Value) -> Result<Value> {
+    match v {
+        Value::Null => Ok(Value::Null),
+        Value::Integer(i) => i
+            .checked_neg()
+            .map(Value::Integer)
+            .ok_or_else(|| Error::new("integer overflow")),
+        Value::Real(f) => Ok(Value::Real(-f)),
+        Value::Boolean(b) => Ok(Value::Integer(if *b { -1 } else { 0 })),
+        Value::Text(_) => Err(Error::new("cannot negate TEXT")),
+    }
+}
+
+fn add_values(a: &Value, b: &Value) -> Result<Value> {
+    match (to_num(a), to_num(b)) {
+        (Some(Num::Int(x)), Some(Num::Int(y))) => x
+            .checked_add(y)
+            .map(Value::Integer)
+            .ok_or_else(|| Error::new("integer overflow")),
+        (Some(x), Some(y)) => Ok(Value::Real(x.f() + y.f())),
+        _ => Err(Error::new("cannot sum a non-numeric value")),
+    }
+}
+
+fn zero_divisor_message(op: &BinaryOp) -> Error {
+    Error::new(if *op == BinaryOp::Div {
+        "division by zero"
+    } else {
+        "modulo by zero"
+    })
+}
+
+fn eval_arith(op: &BinaryOp, a: &Value, b: &Value) -> Result<Value> {
+    let (na, nb) = match (to_num(a), to_num(b)) {
+        (Some(x), Some(y)) => (x, y),
+        _ => {
+            return Err(Error::new(format!(
+                "cannot apply arithmetic to {} and {}",
+                a.type_name(),
+                b.type_name()
+            )))
+        }
+    };
+
+    if let (Num::Int(x), Num::Int(y)) = (na, nb) {
+        if y == 0 && matches!(op, BinaryOp::Div | BinaryOp::Mod) {
+            return Err(zero_divisor_message(op));
+        }
+        let result = match op {
+            BinaryOp::Add => x.checked_add(y),
+            BinaryOp::Sub => x.checked_sub(y),
+            BinaryOp::Mul => x.checked_mul(y),
+            BinaryOp::Div => x.checked_div(y),
+            BinaryOp::Mod => x.checked_rem(y),
+            _ => unreachable!(),
+        };
+        return result
+            .map(Value::Integer)
+            .ok_or_else(|| Error::new("integer overflow"));
+    }
+
+    let (x, y) = (na.f(), nb.f());
+    let value = match op {
+        BinaryOp::Add => x + y,
+        BinaryOp::Sub => x - y,
+        BinaryOp::Mul => x * y,
+        BinaryOp::Div | BinaryOp::Mod => {
+            if y == 0.0 {
+                return Err(zero_divisor_message(op));
+            }
+            if *op == BinaryOp::Div {
+                x / y
+            } else {
+                x % y
+            }
+        }
+        _ => unreachable!(),
+    };
+    Ok(Value::Real(value))
+}
+
+fn eval_binary(op: &BinaryOp, l: &Value, r: &Value) -> Result<Value> {
+    match op {
+        BinaryOp::And => Ok(sql_and(l, r)),
+        BinaryOp::Or => Ok(sql_or(l, r)),
+        BinaryOp::Eq
+        | BinaryOp::Neq
+        | BinaryOp::Lt
+        | BinaryOp::LtEq
+        | BinaryOp::Gt
+        | BinaryOp::GtEq => {
+            if l.is_null() || r.is_null() {
+                return Ok(Value::Null);
+            }
+            let ord = l.cmp(r);
+            let b = match op {
+                BinaryOp::Eq => ord == Ordering::Equal,
+                BinaryOp::Neq => ord != Ordering::Equal,
+                BinaryOp::Lt => ord == Ordering::Less,
+                BinaryOp::LtEq => ord != Ordering::Greater,
+                BinaryOp::Gt => ord == Ordering::Greater,
+                BinaryOp::GtEq => ord != Ordering::Less,
+                _ => false,
+            };
+            Ok(Value::Boolean(b))
+        }
+        BinaryOp::Concat => {
+            if l.is_null() || r.is_null() {
+                Ok(Value::Null)
+            } else {
+                Ok(Value::Text(format!("{}{}", l.to_text(), r.to_text())))
+            }
+        }
+        BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
+            if l.is_null() || r.is_null() {
+                return Ok(Value::Null);
+            }
+            eval_arith(op, l, r)
+        }
+    }
+}
+
+fn eval_function(
+    name: &str,
+    args: &[Expr],
+    distinct: bool,
+    scope: &Scope,
+    group: Option<&[Scope]>,
+) -> Result<Value> {
+    let lower = name.to_ascii_lowercase();
+    validate_function(
+        &lower,
+        args.len(),
+        distinct,
+        args.iter().any(|arg| matches!(arg, Expr::Star)),
+    )?;
+    if is_aggregate_name(&lower) {
+        let g = group.ok_or_else(|| {
+            Error::new(format!("aggregate function {lower}() is not allowed here"))
+        })?;
+        return eval_aggregate(&lower, args, distinct, g);
+    }
+    if distinct {
+        return Err(Error::new("DISTINCT is only valid in aggregate functions"));
+    }
+    // Null selection functions are lazy, like CASE. Do not evaluate arguments
+    // that cannot contribute to the result (e.g. COALESCE(1, 1 / 0)).
+    if lower == "coalesce" || lower == "ifnull" {
+        if (lower == "ifnull" && args.len() != 2) || args.is_empty() {
+            return Err(Error::new(if lower == "ifnull" {
+                "function ifnull() expects 2 arguments"
+            } else {
+                "function coalesce() expects at least 1 argument"
+            }));
+        }
+        for arg in args {
+            let value = eval_expr(arg, scope, group)?;
+            if !value.is_null() {
+                return Ok(value);
+            }
+        }
+        return Ok(Value::Null);
+    }
+    let mut argv = Vec::with_capacity(args.len());
+    for a in args {
+        argv.push(eval_expr(a, scope, group)?);
+    }
+    eval_scalar(&lower, &argv)
+}
+
+fn eval_aggregate(name: &str, args: &[Expr], distinct: bool, group: &[Scope]) -> Result<Value> {
+    if args.len() == 1 && matches!(args[0], Expr::Star) {
+        if distinct {
+            return Err(Error::new("DISTINCT cannot be used with '*'"));
+        }
+        if name == "count" {
+            return Ok(Value::Integer(group.len() as i64));
+        }
+        return Err(Error::new(format!("{name}(*) is not valid")));
+    }
+    if args.len() != 1 {
+        return Err(Error::new(format!(
+            "aggregate function {name}() takes exactly one argument"
+        )));
+    }
+    let mut values: Vec<Value> = Vec::new();
+    for s in group {
+        let v = eval_expr(&args[0], s, None)?;
+        if !v.is_null() {
+            values.push(v);
+        }
+    }
+    if distinct {
+        let mut seen = HashSet::new();
+        values.retain(|v| seen.insert(v.clone()));
+    }
+    match name {
+        "count" => Ok(Value::Integer(values.len() as i64)),
+        "sum" => {
+            if values.is_empty() {
+                return Ok(Value::Null);
+            }
+            let mut acc = Value::Integer(0);
+            for v in &values {
+                acc = add_values(&acc, v)?;
+            }
+            Ok(acc)
+        }
+        "avg" => {
+            if values.is_empty() {
+                return Ok(Value::Null);
+            }
+            let mut sum = 0.0;
+            for v in &values {
+                sum += v
+                    .as_f64()
+                    .ok_or_else(|| Error::new("avg() requires numeric values"))?;
+            }
+            Ok(Value::Real(sum / values.len() as f64))
+        }
+        "min" | "max" => {
+            if values.is_empty() {
+                return Ok(Value::Null);
+            }
+            let mut best = values[0].clone();
+            for v in &values[1..] {
+                let better = if name == "min" {
+                    v.cmp(&best) == Ordering::Less
+                } else {
+                    v.cmp(&best) == Ordering::Greater
+                };
+                if better {
+                    best = v.clone();
+                }
+            }
+            Ok(best)
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn expect_arity(args: &[Value], n: usize, name: &str) -> Result<()> {
+    if args.len() != n {
+        Err(Error::new(format!(
+            "function {name}() expects {n} argument(s), got {}",
+            args.len()
+        )))
+    } else {
+        Ok(())
+    }
+}
+
+fn eval_scalar(name: &str, args: &[Value]) -> Result<Value> {
+    match name {
+        "coalesce" => {
+            for v in args {
+                if !v.is_null() {
+                    return Ok(v.clone());
+                }
+            }
+            Ok(Value::Null)
+        }
+        "ifnull" => {
+            expect_arity(args, 2, name)?;
+            if args[0].is_null() {
+                Ok(args[1].clone())
+            } else {
+                Ok(args[0].clone())
+            }
+        }
+        "nullif" => {
+            expect_arity(args, 2, name)?;
+            if !args[0].is_null() && !args[1].is_null() && args[0].cmp(&args[1]) == Ordering::Equal
+            {
+                Ok(Value::Null)
+            } else {
+                Ok(args[0].clone())
+            }
+        }
+        "typeof" => {
+            expect_arity(args, 1, name)?;
+            Ok(Value::Text(args[0].type_name().to_ascii_lowercase()))
+        }
+        "lower" => {
+            expect_arity(args, 1, name)?;
+            if args[0].is_null() {
+                Ok(Value::Null)
+            } else {
+                Ok(Value::Text(args[0].to_text().to_lowercase()))
+            }
+        }
+        "upper" => {
+            expect_arity(args, 1, name)?;
+            if args[0].is_null() {
+                Ok(Value::Null)
+            } else {
+                Ok(Value::Text(args[0].to_text().to_uppercase()))
+            }
+        }
+        "length" | "char_length" | "len" => {
+            expect_arity(args, 1, name)?;
+            if args[0].is_null() {
+                Ok(Value::Null)
+            } else {
+                Ok(Value::Integer(args[0].to_text().chars().count() as i64))
+            }
+        }
+        "trim" | "ltrim" | "rtrim" => {
+            expect_arity(args, 1, name)?;
+            if args[0].is_null() {
+                return Ok(Value::Null);
+            }
+            let s = args[0].to_text();
+            let out = match name {
+                "ltrim" => s.trim_start().to_string(),
+                "rtrim" => s.trim_end().to_string(),
+                _ => s.trim().to_string(),
+            };
+            Ok(Value::Text(out))
+        }
+        "substr" | "substring" => {
+            if args.len() != 2 && args.len() != 3 {
+                return Err(Error::new(format!("{name}() expects 2 or 3 arguments")));
+            }
+            if args.iter().any(|v| v.is_null()) {
+                return Ok(Value::Null);
+            }
+            let chars: Vec<char> = args[0].to_text().chars().collect();
+            let start = args[1]
+                .as_i64()
+                .ok_or_else(|| Error::new(format!("{name}() requires an integer start")))?;
+            let begin = if start > 0 {
+                (start - 1) as usize
+            } else if start < 0 {
+                let n = chars.len() as i64 + start;
+                n.max(0) as usize
+            } else {
+                0
+            };
+            let end = if args.len() == 3 {
+                let len = args[2]
+                    .as_i64()
+                    .ok_or_else(|| Error::new(format!("{name}() requires an integer length")))?;
+                let len = len.max(0) as usize;
+                begin.saturating_add(len).min(chars.len())
+            } else {
+                chars.len()
+            };
+            let begin = begin.min(chars.len());
+            Ok(Value::Text(chars[begin..end.max(begin)].iter().collect()))
+        }
+        "replace" => {
+            expect_arity(args, 3, name)?;
+            if args.iter().any(|v| v.is_null()) {
+                return Ok(Value::Null);
+            }
+            Ok(Value::Text(
+                args[0]
+                    .to_text()
+                    .replace(&args[1].to_text(), &args[2].to_text()),
+            ))
+        }
+        "abs" => {
+            expect_arity(args, 1, name)?;
+            match &args[0] {
+                Value::Null => Ok(Value::Null),
+                Value::Integer(i) => i
+                    .checked_abs()
+                    .map(Value::Integer)
+                    .ok_or_else(|| Error::new("integer overflow")),
+                Value::Real(f) => Ok(Value::Real(f.abs())),
+                other => Ok(Value::Real(
+                    other
+                        .as_f64()
+                        .ok_or_else(|| Error::new("abs() requires a number"))?
+                        .abs(),
+                )),
+            }
+        }
+        "floor" | "ceil" | "ceiling" => {
+            expect_arity(args, 1, name)?;
+            if args[0].is_null() {
+                return Ok(Value::Null);
+            }
+            if let Value::Integer(_) = args[0] {
+                return Ok(args[0].clone());
+            }
+            match args[0].as_f64() {
+                None => Err(Error::new(format!("{name}() requires a number"))),
+                Some(f) => Value::Real(if name == "floor" { f.floor() } else { f.ceil() })
+                    .coerce_to(crate::value::DataType::Integer),
+            }
+        }
+        "round" => {
+            if args.len() != 1 && args.len() != 2 {
+                return Err(Error::new("round() expects 1 or 2 arguments"));
+            }
+            if args.iter().any(Value::is_null) {
+                return Ok(Value::Null);
+            }
+            let places = if args.len() == 2 {
+                args[1]
+                    .as_i64()
+                    .ok_or_else(|| Error::new("round() requires an integer precision"))?
+            } else {
+                0
+            };
+            let places = i32::try_from(places)
+                .ok()
+                .filter(|precision| (-308..=308).contains(precision))
+                .ok_or_else(|| Error::new("round() precision must be between -308 and 308"))?;
+            match args[0].as_f64() {
+                None => Err(Error::new("round() requires a number")),
+                Some(f) => {
+                    if !f.is_finite() {
+                        return Ok(Value::Real(f));
+                    }
+                    let factor = 10f64.powi(places);
+                    if !(f * factor).is_finite() {
+                        return Ok(Value::Real(f));
+                    }
+                    Ok(Value::Real((f * factor).round() / factor))
+                }
+            }
+        }
+        "sqrt" => {
+            expect_arity(args, 1, name)?;
+            if args[0].is_null() {
+                return Ok(Value::Null);
+            }
+            match args[0].as_f64() {
+                None => Err(Error::new("sqrt() requires a number")),
+                Some(f) if f < 0.0 => Err(Error::new("sqrt() of a negative number")),
+                Some(f) => Ok(Value::Real(f.sqrt())),
+            }
+        }
+        "power" | "pow" => {
+            expect_arity(args, 2, name)?;
+            if args.iter().any(Value::is_null) {
+                return Ok(Value::Null);
+            }
+            match (args[0].as_f64(), args[1].as_f64()) {
+                (Some(a), Some(b)) => Ok(Value::Real(a.powf(b))),
+                _ => Err(Error::new(format!("{name}() requires numbers"))),
+            }
+        }
+        "concat" => {
+            let mut out = String::new();
+            for v in args {
+                if v.is_null() {
+                    return Ok(Value::Null);
+                }
+                out.push_str(&v.to_text());
+            }
+            Ok(Value::Text(out))
+        }
+        _ => Err(Error::new(format!("unknown function: {name}"))),
+    }
+}
+
+/// `%`/`_` LIKE matcher with one DP row, so memory scales with text length
+/// rather than the product of text length and pattern length. Wildcards match
+/// Unicode characters, not UTF-8 bytes.
+fn like_match(text: &str, pattern: &str) -> bool {
+    let t: Vec<char> = text.chars().collect();
+    let mut dp = vec![false; t.len() + 1];
+    dp[0] = true;
+    for character in pattern.chars() {
+        let mut diagonal = dp[0];
+        dp[0] = character == '%' && dp[0];
+        for j in 1..=t.len() {
+            let previous = dp[j];
+            dp[j] = match character {
+                '%' => dp[j] || dp[j - 1],
+                '_' => diagonal,
+                c => diagonal && t[j - 1] == c,
+            };
+            diagonal = previous;
+        }
+    }
+    dp[t.len()]
+}

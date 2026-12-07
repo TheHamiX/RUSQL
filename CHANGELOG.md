@@ -1,0 +1,24 @@
+# Changelog
+
+## 0.2.0 — 2026-12-07
+
+- Publish the engine sources, regression tests, examples and CI to GitHub; align package metadata with the repository's existing GPLv3 license and document the remaining roadmap.
+- Add ALTER TABLE RENAME TO, RENAME COLUMN, ADD COLUMN and DROP COLUMN with atomic validation, typed defaults and existing-row backfill.
+- Add DROP INDEX IF EXISTS, optional ON table disambiguation and protection for indexes backing column constraints.
+- Preserve indexed column references and custom index names across schema changes; migrate canonical constraint index names with renames.
+- Make schema exports replay the exact index definitions even after replacement or reuse of generated index names.
+- Add parser, schema, persistence and rollback regression coverage plus a schema migration example; retain exactly RUSQL as the file header.
+
+## 0.1.0
+
+- Use **rusql** consistently for the package, crate, binary, shell, examples and generated graph. Use exactly `RUSQL` as the storage header.
+- Preserve transaction snapshots after failed commits, stage file-backed autocommit writes, skip persistence for SELECT/read-only transactions, and add `Database::execute_atomic`.
+- Add SQL three-valued NULL logic, lazy boolean/null functions, exact mixed integer/float comparison, consistent signed-zero/NaN collection keys and checked numeric casts.
+- Validate columns/functions/aggregate grouping before scanning; reject invalid queries even over empty tables.
+- Use compound/composite equality index candidates and residual predicate checks across SELECT, UPDATE and DELETE.
+- Replace unsafe temporary-path collisions with exclusively created temporary files, validate malformed storage, and encode quoted identifiers in the RUSQL format.
+- Validate table mutation inputs and preserve row/index state on failed constraints.
+- Require statement separators, reject malformed comments/literals/unsupported type parameters, support the full signed integer literal range, and improve shell statement splitting; bound expression nesting to prevent stack exhaustion.
+- Add CLI execution/file/stdin modes, reliable failure exit codes, version output and unfinished-transaction detection for scripts.
+- Export quoted schema/default/index definitions; normalize typed DEFAULT values.
+- Add regression coverage, README, architecture notes, demo SQL, a license file, Cargo artifact ignores and cross-platform CI.

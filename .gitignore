@@ -1,0 +1,5 @@
+/target/
+/graphify-out/
+/.freebuff/
+*.db
+*.db.*.tmp
