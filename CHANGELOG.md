@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Add an opt-in v2 SQL facade and `rusql-v2` script tool with stable table/column/row identities, private write batches, immutable snapshots, bounded scalar cursor batches, explicit transaction outcomes, checksummed WAL recovery/checkpoint, bounded metadata, and offline legacy import/export. The legacy `RUSQL` format and CLI remain available.
+- Add a portable storage I/O/fault harness, reference 4 KiB copy-on-write pager, bounded Rayon/AVX-512 comparison companion, concurrent immutable-delta index experiment, Linux io_uring adapter and fixed-page O_DIRECT experiment, bounded HLC replication profile, and three checked finite TLA+ models. These optional components retain separate persistence/integration and release gates described in `docs/NEXTGEN_IMPLEMENTATION.fa.md`.
+- Resolve CREATE INDEX collisions against loaded mixed-case index names using the same ASCII case-insensitive rules as storage and schema changes. Ordinary collisions leave the database unchanged; IF NOT EXISTS preserves the original index definition. Add file-reopen, direct-AST, transaction and atomic-batch regressions.
+- Cover equality joins against general ON evaluation with hand-checked numeric-boundary, NULL, duplicate, composite BLOB, boolean and pair-budget regressions; document current hash joins, range planning and remaining embedded readiness gates.
 - Account for materialized value bytes in `QueryLimits` (`max_intermediate_bytes`, default 64 MiB per source/join stage) alongside the row and join-pair budgets, and add a nested-loop join benchmark. The new public field breaks existing `QueryLimits` struct literals; add it or finish the literal with `..Default::default()`.
 - Accumulate aggregates in one pass without materializing a value vector per aggregate or cloning scopes into groups, cutting GROUP BY time and per-group allocation (~40% faster here).
 - Restrict `<`, `<=`, `>` and `>=` predicates to a single-column index key range in SELECT, UPDATE and DELETE candidate lookup; the full predicate still decides every row.

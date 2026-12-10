@@ -250,7 +250,7 @@ Parser recursion is limited to 64 levels and expression trees to depth 128; larg
 
 Names are ASCII case-insensitive, including quoted names; double quotes and backticks quote identifiers. Strings use single quotes, with doubled quotes for escaping (`'it''s'`). SQL NULL propagates through comparisons; WHERE keeps only true results. Boolean contexts also accept numeric/text truthiness. AND/OR, CASE, COALESCE and IFNULL evaluate only necessary branches. Unknown columns, invalid functions, nested aggregates and ungrouped aggregate projections fail even when input tables are empty.
 
-Indexes accelerate equality predicates, including conjunctions and full composite keys. Single-column indexes also restrict `<`, `<=`, `>` and `>=` predicates (either operand order, literals or bound parameters) to their key range. OR can use index candidates when both branches are indexable; complete predicates are still checked. ORDER BY with LIMIT selects a stable best subset before sorting it, retaining at most OFFSET + LIMIT sort entries. Join indexes and a cost-based optimizer are not implemented. Results have no guaranteed ordering without ORDER BY. NULL sorts first ascending, last descending. Numeric equality avoids rounding large INTEGER values to REAL; signed zero compares equal, and NaN values form one stable collection key.
+Indexes accelerate equality predicates, including conjunctions and full composite keys. Single-column indexes also restrict `<`, `<=`, `>` and `>=` predicates (either operand order, literals or bound parameters) to their key range. OR can use index candidates when both branches are indexable; complete predicates are still checked. Eligible INNER/LEFT joins whose entire ON clause is a conjunction of equalities between base-table and right-table columns can use a hash join; other joins use nested loops. Hash keys preserve exact numeric comparison and duplicate rows; NULL keys never match. ORDER BY with LIMIT selects a stable best subset before sorting it, retaining at most OFFSET + LIMIT sort entries. Join indexes and a cost-based optimizer are not implemented. Results have no guaranteed ordering without ORDER BY. NULL sorts first ascending, last descending. Numeric equality avoids rounding large INTEGER values to REAL; signed zero compares equal, and NaN values form one stable collection key.
 
 Unsupported syntax returns an error: subqueries, UNION, CTEs, foreign keys, CHECK, table-level/composite PRIMARY KEY, autoincrement, type lengths/precision (such as VARCHAR(20)), window functions, ORDER BY ordinal positions, GROUP BY aliases and ORDER BY expressions outside a DISTINCT select list. This is a deliberately bounded dialect, not a SQLite/PostgreSQL replacement or a claim of Turso parity.
 
@@ -346,7 +346,7 @@ The file header is exactly `RUSQL`, followed by text records with encoded values
 
 Saves create an exclusive temporary file in the same directory, sync its contents and rename it over the target. New Unix files have mode `0600`; existing file permissions are retained. Parent-directory syncing is best effort after rename. `Database::open` holds an exclusive OS lock on a persistent `.lock` sidecar; competing opens fail immediately. Locks release when the connection drops or its process exits. Do not delete live lock sidecars. There is no pager, WAL or MVCC.
 
-The database and query intermediates fit in memory. BEGIN shares a snapshot until the first write; atomic write batches use copy-on-write catalogs; file-backed autocommit stages a clone and rewrites the entire file for each write. Batch writes in a transaction for better throughput. Joins are nested loops. ORDER BY with LIMIT uses a bounded heap, while source and projected rows remain materialized and all expressions still run. These limits are described further in [the architecture notes](docs/ARCHITECTURE.md).
+The database and query intermediates fit in memory. BEGIN shares a snapshot until the first write; atomic write batches use copy-on-write catalogs; file-backed autocommit stages a clone and rewrites the entire file for each write. Batch writes in a transaction for better throughput. Eligible equality joins use a hash table; other joins use nested loops. ORDER BY with LIMIT uses a bounded heap, while source and projected rows remain materialized and all expressions still run. These limits are described further in [the architecture notes](docs/ARCHITECTURE.md).
 
 ## Security and concurrency
 
@@ -442,8 +442,16 @@ CI runs formatting, Clippy and these tests on Linux, macOS and Windows.
 
 ## Roadmap and contributions
 
-See the [roadmap](docs/ROADMAP.md) for planned work and current boundaries, and
+See the [embedded database readiness criteria](docs/READINESS.md) for the proposed
+completion target and remaining acceptance gates, the [roadmap](docs/ROADMAP.md)
+for delivery order and current boundaries, and
 [CHANGELOG.md](CHANGELOG.md) for changes already delivered.
+
+The next-generation experiment is additive: use `rusql-v2` for the checksummed
+WAL format, explicit migration, checkpointing and bounded cursor API. Its detailed
+current behavior and experimental component limits are in the [implementation
+report](docs/NEXTGEN_IMPLEMENTATION.fa.md), with the original [architecture
+proposal](docs/NEXTGEN_ARCHITECTURE.fa.md) and [delivery plan](docs/NEXTGEN_ROADMAP.fa.md).
 
 Bug reports, regression tests, SQL improvements, benchmarks and documentation
 contributions are welcome through [issues](https://github.com/TheHamiX/RUSQL/issues)

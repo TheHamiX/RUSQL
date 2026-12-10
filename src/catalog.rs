@@ -1,17 +1,14 @@
 //! Catalog: tables, indexes, constraint validation and durable storage.
 
 use std::collections::{BTreeMap, HashSet};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::ast::ColumnDef;
 use crate::error::{Error, Result};
 use crate::value::{DataType, Row, Value};
 
 const MAGIC: &str = "RUSQL";
-static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// `(index name, [(row offset, key)])` for rows waiting to be appended.
 type PendingKeys = (String, Vec<(usize, Vec<Value>)>);
@@ -552,54 +549,8 @@ impl Catalog {
     /// untouched if writing, syncing or renaming fails. No cross-process lock
     /// is provided; independent writers must be coordinated by the caller.
     pub fn save_to(&self, path: &Path) -> Result<()> {
-        let name = path
-            .file_name()
-            .ok_or_else(|| Error::new("database path needs a file name"))?;
-        let dir = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let data = self.to_storage_string();
-        let (tmp, mut f) = loop {
-            let seq = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-            let mut temp_name = std::ffi::OsString::from(".");
-            temp_name.push(name);
-            temp_name.push(format!(".{}.{}.tmp", std::process::id(), seq));
-            let tmp = dir.join(temp_name);
-            let mut options = OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            match options.open(&tmp) {
-                Ok(f) => break (tmp, f),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(e.into()),
-            }
-        };
-        let result = (|| -> std::io::Result<()> {
-            // Preserve existing permissions when replacing an existing file.
-            if let Ok(meta) = fs::metadata(path) {
-                f.set_permissions(meta.permissions())?;
-            }
-            f.write_all(data.as_bytes())?;
-            f.sync_all()?;
-            drop(f);
-            fs::rename(&tmp, path)?;
-            Ok(())
-        })();
-        if let Err(e) = result {
-            let _ = fs::remove_file(&tmp);
-            return Err(e.into());
-        }
-        // The rename has already committed: a directory sync error cannot be
-        // rolled back. Best effort here matches the original durability policy.
-        if let Ok(d) = fs::File::open(dir) {
-            let _ = d.sync_all();
-        }
-        Ok(())
+        crate::storage::io::save_atomic(path, self.to_storage_string().as_bytes())
+            .map_err(|e| e.source.into())
     }
 
     pub fn load_from(path: &Path) -> Result<Catalog> {

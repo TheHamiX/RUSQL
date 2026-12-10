@@ -1,0 +1,13 @@
+[package]
+name = "rusql-uring"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+license = "GPL-3.0-only"
+description = "Experimental optional Linux io_uring WAL adapter for RUSQL"
+
+[dependencies]
+rusql = { path = "../.." }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+io-uring = "=0.7.10"

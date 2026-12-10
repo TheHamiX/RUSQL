@@ -1,0 +1,15 @@
+[package]
+name = "rusql-accelerated"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+license = "GPL-3.0-only"
+description = "Experimental bounded read-only batch scheduling and integer SIMD for RUSQL"
+
+[dependencies]
+rusql = { path = "../.." }
+rayon = "=1.11.0"
+
+[[bench]]
+name = "pipeline"
+harness = false

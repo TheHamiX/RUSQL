@@ -30,11 +30,14 @@ pub mod exec;
 pub mod lexer;
 mod params;
 pub mod parser;
+pub mod query;
 mod query_limits;
 mod schema;
 pub mod statement;
 mod statement_cache;
+pub mod storage;
 mod topk;
+pub mod v2;
 mod validate;
 pub mod value;
 

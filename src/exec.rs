@@ -6,8 +6,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Bound;
 use std::rc::Rc;
 
-use crate::ast::*;
 use crate::ast::ColumnDef;
+use crate::ast::*;
 use crate::catalog::{resolve_columns, Catalog, IndexDef, Table};
 use crate::error::{Error, Result};
 use crate::eval::{contains_aggregate, eval_const_int_bound, eval_expr_bound, sql_truthy, Scope};
@@ -184,7 +184,10 @@ fn create_index(
     if iname.is_empty() {
         return Err(Error::new("index name cannot be empty"));
     }
-    if t.indexes.contains_key(&iname) {
+    if t.indexes
+        .keys()
+        .any(|existing| existing.eq_ignore_ascii_case(&iname))
+    {
         if if_not_exists {
             return Ok(QueryResult::command("CREATE INDEX"));
         }
@@ -822,14 +825,14 @@ fn resolve_left_join_col(
             count += 1;
         }
     }
-    if count == 1 { idx } else { None }
+    if count == 1 {
+        idx
+    } else {
+        None
+    }
 }
 
-fn resolve_right_join_col(
-    expr: &Expr,
-    label: &str,
-    columns: &[ColumnDef],
-) -> Option<usize> {
+fn resolve_right_join_col(expr: &Expr, label: &str, columns: &[ColumnDef]) -> Option<usize> {
     let Expr::Column { table, name } = expr else {
         return None;
     };
@@ -846,7 +849,11 @@ fn resolve_right_join_col(
             count += 1;
         }
     }
-    if count == 1 { idx } else { None }
+    if count == 1 {
+        idx
+    } else {
+        None
+    }
 }
 
 fn scope_from_row(names: &[(Rc<str>, Rc<str>)], row: &Row) -> Scope {
@@ -891,7 +898,7 @@ fn build_initial_source(
 /// Candidate lookup only: callers always evaluate the complete predicate.
 /// Conjunctions can use composite equality indexes or any usable sub-index;
 /// disjunctions use an index only when both branches provide candidates.
-fn lookup_index(
+pub(crate) fn lookup_index(
     table: &Table,
     label: &str,
     where_clause: &Option<Expr>,
@@ -1143,7 +1150,13 @@ fn build_source(
             .collect();
         let right_bytes: Vec<usize> = right.rows.iter().map(row_bytes).collect();
         let left_label = tr.alias.clone().unwrap_or_else(|| tr.name.clone());
-        let equi = equi_join_keys(join.on.as_ref(), &left_label, &rlabel, &base_names, &right.columns);
+        let equi = equi_join_keys(
+            join.on.as_ref(),
+            &left_label,
+            &rlabel,
+            &base_names,
+            &right.columns,
+        );
         let mut next = Vec::new();
         let mut next_bytes = Vec::new();
         let mut used = 0usize;

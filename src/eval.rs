@@ -85,7 +85,7 @@ pub(crate) fn sql_truthy(value: &Value) -> Result<bool> {
     }
 }
 
-fn sql_not(value: Value) -> Result<Value> {
+pub(crate) fn sql_not(value: Value) -> Result<Value> {
     let truth = sql_truthy(&value)?;
     Ok(if value.is_null() {
         Value::Null
@@ -350,7 +350,7 @@ fn eval_case(
     }
 }
 
-fn negate(v: &Value) -> Result<Value> {
+pub(crate) fn negate(v: &Value) -> Result<Value> {
     match v {
         Value::Null => Ok(Value::Null),
         Value::Integer(i) => i
@@ -432,7 +432,7 @@ fn eval_arith(op: &BinaryOp, a: &Value, b: &Value) -> Result<Value> {
     Ok(Value::Real(value))
 }
 
-fn eval_binary(op: &BinaryOp, l: &Value, r: &Value) -> Result<Value> {
+pub(crate) fn eval_binary(op: &BinaryOp, l: &Value, r: &Value) -> Result<Value> {
     match op {
         BinaryOp::And => sql_and(l, r),
         BinaryOp::Or => sql_or(l, r),

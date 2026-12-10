@@ -20,3 +20,27 @@ jobs:
       - run: cargo test --all-targets
       - run: cargo test --doc
       - run: cargo test --release --all-targets
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.89.0
+      - run: rustc +1.89.0 --version --verbose
+      - run: cargo +1.89.0 check --all-targets
+  experimental:
+    strategy:
+      matrix:
+        include:
+          - manifest: experimental/rusql-bwtree/Cargo.toml
+            os: ubuntu-latest
+          - manifest: experimental/rusql-accelerated/Cargo.toml
+            os: ubuntu-latest
+          - manifest: experimental/rusql-replication/Cargo.toml
+            os: ubuntu-latest
+          - manifest: experimental/rusql-uring/Cargo.toml
+            os: ubuntu-latest
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.89.0
+      - run: cargo +1.89.0 test --manifest-path ${{ matrix.manifest }} --all-targets

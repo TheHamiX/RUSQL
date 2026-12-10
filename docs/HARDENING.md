@@ -46,8 +46,10 @@ controls. Data is not encrypted and the engine provides no authentication.
 `QueryLimits` separately controls SELECT source construction. Defaults allow at
 most **100,000 source/intermediate rows** and **64 MiB of value payload** at
 each source/join stage, plus **1,000,000 attempted nested-loop join pairs**
-across a SELECT. A rejected `ON` predicate still consumes a pair attempt. A LEFT
-JOIN's unmatched NULL row consumes a row slot and no bytes. Base/index candidate
+across a SELECT. A rejected `ON` predicate still consumes a pair attempt. Eligible
+equality joins use hashing but charge the full potential pair count. A LEFT
+JOIN's unmatched output consumes a row slot and retains the left-side payload;
+the added NULL values contribute zero bytes. Base/index candidate
 rows are counted before scopes are constructed and charged bytes as each scope
 is built; each join output is checked before growing the next stage.
 
@@ -72,11 +74,12 @@ active transaction. Zero limits are valid; a SELECT without FROM needs one sourc
 row. Raise limits explicitly when a trusted workload needs larger sources.
 
 These budgets count source rows, join pairs and the payload bytes of the values
-held in each stage, not elapsed time. Text and blob contents count fully, scalars
-count 8 bytes and NULL counts zero, so wide values hit the byte limit even under
+held in each stage, not elapsed time. Text and blob contents count fully,
+integers/reals count 8 bytes, booleans count 1 and NULL counts zero, so wide values
+hit the byte limit even under
 the row limit. Shared table/column names and per-value overhead are not counted,
 making the byte figure a lower bound on real memory use. Projected results,
-grouping, functions, sort keys and index candidate construction can consume
+grouping, functions, sort keys, right-side hash-join key copies and index candidate construction can consume
 additional memory or work. COUNT and LIMIT do not bypass source
 limits. ORDER BY with LIMIT keeps at most OFFSET + LIMIT sort entries (capped by
 the actual row count), but the executor still materializes source and projected

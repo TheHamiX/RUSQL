@@ -30,7 +30,7 @@ flowchart LR
 - `src/statement_cache.rs`: per-database exact-SQL LRU (32 entries by default, fixed 1 MiB SQL-text budget).
 - `src/validate.rs`: binds column names against schema before scanning, checks aggregate placement and GROUP BY coverage, and rejects ambiguous sources.
 - `src/exec.rs`: DDL/DML dispatch, index candidate selection, row scopes and the SELECT pipeline.
-- `src/query_limits.rs`: per-SELECT source row and attempted join-pair budgets.
+- `src/query_limits.rs`: per-SELECT source row, value payload and attempted join-pair budgets.
 - `src/topk.rs`: stable fallible ordering with bounded retention for LIMIT.
 - `src/schema.rs`: staged ALTER TABLE and DROP INDEX, index dependency protection, default backfill and schema rename propagation.
 - `src/eval.rs`: expression evaluation, three-valued SQL logic, lazy branches, functions and aggregates. LIKE uses dynamic programming with linear working memory.
@@ -89,11 +89,23 @@ Source construction checks the executing database's `QueryLimits` before base
 scope allocation and each joined output. Every nested-loop pair consumes the
 shared statement pair budget before building/evaluating its combined scope,
 including pairs rejected by ON. Each stage is also charged the payload bytes of
-its values (scalars 8, text/blob contents, NULL zero), so wide values hit the
+its values (integer/real 8, boolean 1, text/blob contents, NULL zero), so wide values hit the
 byte budget without growing the row count. Each SELECT gets fresh budgets; an
 atomic batch uses the same configured limits without publishing changes when a
 later SELECT exhausts its budget. These limits do not bound elapsed time or
 total process memory.
+
+An ON clause made entirely of equalities between columns of the base table and
+the current right table can use a hash join, including composite and reversed
+keys. The right-side map retains all row positions for each key, so duplicates
+multiply matching rows. NULL keys are excluded. Value hashing and comparison
+share the same exact integer/real semantics. Unrecognized predicates, residual
+conditions, CROSS joins and joins keyed on an earlier joined table use the
+nested-loop path. The hash path charges the potential left-row/right-row product
+to the pair budget even when no keys match. It also allocates right-side key
+copies and a hash table; those allocations are not covered by the source-stage
+payload budget. Hash construction currently visits the right side even when
+the left source is empty.
 
 For ORDER BY with LIMIT, a worst-first heap retains the best OFFSET + LIMIT
 entries and sorts only that subset. Encounter sequence breaks ties, preserving
@@ -106,7 +118,7 @@ sort to avoid heap overhead; unbounded ORDER BY also retains that path. Source
 and projection materialization remains; only ordering retention and comparison
 work are reduced.
 
-`BTreeMap<Vec<Value>, Vec<usize>>` indexes map keys to row positions. Equality terms from conjunctions can fill complete composite keys. Candidate selection can also use one indexed branch of AND, or union indexed OR branches. Every candidate is checked against the original predicate before projection/update/delete. Deleting rows compacts the vector and remaps positions. Updates validate all new unique keys together so swapping unique values in one statement works.
+`BTreeMap<Vec<Value>, Vec<usize>>` indexes map keys to row positions. Equality terms from conjunctions can fill complete composite keys. Single-column indexes also restrict comparisons using `<`, `<=`, `>` and `>=` to a key range, including reversed operands and bound parameters. Candidate selection can also use one indexed branch of AND, or union indexed OR branches. Every candidate is checked against the original predicate before projection/update/delete. Deleting rows compacts the vector and remaps positions. Updates validate all new unique keys together so swapping unique values in one statement works.
 
 ## Storage format
 
@@ -126,4 +138,4 @@ Saving uses `create_new` on a unique same-directory temporary path, writes/syncs
 
 ## Scope for future development
 
-Further work would require explicit design for a pager, WAL/crash recovery, multi-writer locks, streaming execution, joins using indexes, range planning, richer diagnostics and a broader SQL grammar. Subqueries, CTEs and complete Turso parity remain unimplemented. These features are not implied by the current test suite. Benchmarks report elapsed time on the running host; no cross-machine speed guarantee is made.
+Further work would require explicit design for a pager, journal/WAL and crash recovery, reader/writer coordination, streaming execution, joins using indexes, IN candidate planning, richer diagnostics and a broader SQL grammar. Subqueries, CTEs and complete Turso parity remain unimplemented. The [readiness criteria](READINESS.md) distinguish delivered behavior from proposed completion gates. These features are not implied by the current test suite. Benchmarks report elapsed time on the running host; no cross-machine speed guarantee is made.

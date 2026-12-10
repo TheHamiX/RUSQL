@@ -84,6 +84,17 @@ pub struct Database {
     statement_cache: StatementCache,
 }
 
+impl Drop for Database {
+    fn drop(&mut self) {
+        // A child between fork and exec (or a duplicated OS descriptor) can
+        // retain the same open-file description after our File is dropped.
+        // Release the connection's lock explicitly before closing its handle.
+        if let Some(lock) = &self.lock {
+            let _ = lock.unlock();
+        }
+    }
+}
+
 impl Default for Database {
     fn default() -> Self {
         Database::new()
@@ -506,6 +517,23 @@ fn sql_literal(value: &crate::value::Value) -> String {
 #[cfg(test)]
 mod snapshot_tests {
     use super::*;
+    #[test]
+    fn dropping_connection_unlocks_even_if_an_os_handle_was_duplicated() {
+        let dir = std::env::temp_dir().join(format!("rusql-inherited-lock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("test.db");
+        let db = Database::open(&path).unwrap();
+        let inherited = db.lock.as_ref().unwrap().try_clone().unwrap();
+        drop(db);
+        let reopened = Database::open(&path);
+        assert!(
+            reopened.is_ok(),
+            "a duplicated descriptor retained the connection lock"
+        );
+        drop(reopened);
+        drop(inherited);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
     #[test]
     fn begin_shares_snapshot_until_first_write() {
         let mut db = Database::new();
