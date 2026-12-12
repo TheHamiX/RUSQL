@@ -87,14 +87,26 @@ fixtures now explicitly construct `rusql::db::Database` and
 
 The 12-row memory control imports, verifies complete BLOB values, exports and
 reimports under `prlimit --as=134217728:134217728`; an initial debug run reported
-`VmHWM: 8976 kB`. The corrected 512-MiB release run is still pending:
-`cargo test --release --offline --locked --test disk_migration
-streaming_migration_exceeds_process_memory -- --ignored --exact --nocapture`.
-It imports 8192 64-KiB BLOB rows, checks every byte and the ID count/sum, exports,
-reimports, and checks COUNT(*) under the same hard address-space ceiling. All
-three QueryLimits and all execution limits are explicit unlimited settings so
-the OS memory ceiling is the independent resource bound. No successful large-run
-acceptance claim is made before completion.
+`VmHWM: 8976 kB`.
+
+The corrected large acceptance completed successfully on 2026-12-12. It imported
+8,192 old-v2 rows containing 65,536-byte BLOBs (536,870,912 live payload bytes),
+verified every byte and the ID count/sum, exported an exact portable snapshot,
+reimported it to a fresh destination and checked COUNT(*). Both soft and hard
+RLIMIT_AS were 134,217,728 bytes. The pinned child exited 0 in 2,420.6 seconds;
+peak sampled VmHWM was 6,688 KiB. The source stayed byte-identical at SHA-256
+`a5a219ecb4886c18e976d3dd999f2f53c3262620330a47c8a4a7dc9d2230249d`. Exact
+status/result, source-before/after hashes, files and process limits are under
+`.freebuff/orchestration/disk-migration/monitor-resume/`.
+
+This acceptance uses pinned executable SHA-256
+`b1bb0041c0ca011514e8f1e15a27fc6d8d626c913daadf54c923521103a42caf`, whose
+source manifest is preserved alongside it. Final-tree migration differs at the
+legacy schema-record bound and entry-cancellation/provenance controls; the large
+chain exercises valid old-v2 and portable inputs without cancellation. Those
+paths and later changes are distinguished in
+[the source delta review](disk-release-delta-review.md); this result is not
+represented as an exhaustive rerun of every final facade change.
 
 Corrected release migration source SHA256:
 `48a30e0a4c8e4c44142a1e63d87f8c1e22af2cb5014df1c312adbac9a722a42b`.

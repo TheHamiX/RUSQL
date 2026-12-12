@@ -28,13 +28,14 @@ preserves its 0700 mode. Local Linux and Windows-target denied-warning Clippy,
 successor GitHub matrix is authoritative for completed platform jobs; see
 [release CI](orchestration/release-ci.md). No operator/storage algorithm changed.
 
-The expanded 512 MiB / 128 MiB hard-address-limit evidence has completed wide
-reads, external operators and all-row writes/indexes/delete. Constraints,
-recovery and the separate import/export/reimport chain remain in progress;
-only completed receipts count. These runs use pinned executables; worker
-reports distinguish their source manifests from later API/control changes.
-See [memory acceptance](orchestration/disk-memory-next.md) and
-[migration acceptance](orchestration/disk-migration.md).
+The expanded 512 MiB / 128 MiB hard-address-limit suite has completed wide
+reads, external operators, all-row writes/indexes/delete and a separate
+old-v2 import, exact export, portable reimport and count chain. The migration
+child stayed below 7 MiB peak RSS and preserved its source bytes. The final
+constraint/cascade/crash/recovery memory phase is still running. These large
+runs use pinned executables; worker reports distinguish their source manifests
+from later API/control changes. See [memory acceptance](orchestration/disk-memory-next.md)
+and [migration acceptance](orchestration/disk-migration.md).
 
 Fresh companion checks: acceleration 13 tests, replication 19 tests plus one
 compile-fail doc test, BwTree 12 tests; the Linux WAL adapter has seven default

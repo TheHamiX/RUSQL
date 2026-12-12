@@ -15,8 +15,10 @@ Independent correctness/facade reviews and their regressions are in disk worker
 reports. Optional adapters now use primary disk snapshots/storage.
 
 Hard-memory evidence uses real 512MiB rows under a 128MiB hard address-space cap.
-Wide reads/operators and full writes/index/delete have passed; constraints and
-recovery remain running. A separate large import/export/reimport run is pending.
+Wide reads/operators and full writes/index/delete have passed. The separate large
+old-v2 import/export/reimport chain passed at 512 MiB live payload under a 128 MiB
+address-space limit; see the pinned-source caveat in its report. Final full-width
+constraint/cascade/crash/recovery evidence is still running.
 Passing small controls or earlier build snapshots do not close those gates.
 Root unchanged-source gates passed: 561 tests each debug/release, 3 docs,
 fmt/Clippy/MSRV and Windows GNU compilation. See docs/VALIDATION.md, DISK-PLAN.md
