@@ -38,3 +38,26 @@ now has `#[cfg(unix)]`; the synthetic `DiskRead` spill/operator cases in the sam
 target continue to run everywhere. Local disk-query (8), denied-warning Linux
 and Windows-target Clippy and Rust 1.89 checks pass after the adjustment. The
 next full GitHub run is pending.
+
+## Follow-up on commit 5387356
+
+The Unix guard passed on Windows: the `disk_query` integration target completed,
+including its portable synthetic query/spill cases. Windows denied-warning
+Clippy and the Rust 1.89 plus four optional jobs also passed. The Windows test
+suite next failed at `tests/prepared.rs:105` in
+`bound_file_save_failure_preserves_autocommit_and_active_commit`: Windows
+returns `PermissionDenied` when the test renames the parent directory while
+its database file is still open. This is filesystem-specific fault-injection
+setup; the other three prepared tests passed. Gate that rename scenario on Unix
+and rerun. Linux/macOS were cancelled by fail-fast; no complete matrix success
+is recorded yet.
+
+## Follow-up on commit 5387356
+
+Windows then reached a filesystem-failure test that renames the directory
+containing an open `.lock` handle. Windows denies renaming a directory with
+that live handle, while this injection is intentionally testing Unix file
+replacement behavior. The corresponding one prepared-engine, five transaction
+and one schema-migration fault-injection tests are now Unix-gated. Their other
+memory semantics tests and all synthetic SQL cases remain cross-platform. This
+is test-platform scope; persistent runtime support remains explicitly Unix-only.

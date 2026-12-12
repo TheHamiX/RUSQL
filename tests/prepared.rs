@@ -92,6 +92,7 @@ fn binding_failure_does_not_mutate_transaction() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn bound_file_save_failure_preserves_autocommit_and_active_commit() {
     let dir = std::env::temp_dir().join(format!("rusql_prepared_save_{}", std::process::id()));

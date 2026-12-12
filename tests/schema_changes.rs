@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rusql::{MemoryDatabase as Database, QueryResult, Value};
@@ -21,7 +21,8 @@ impl Scratch {
         self.0.join("schema.db")
     }
 
-    fn path(&self) -> &Path {
+    #[cfg(unix)]
+    fn path(&self) -> &std::path::Path {
         &self.0
     }
 }
@@ -416,6 +417,7 @@ fn schema_changes_commit_and_reopen_with_exact_rusql_header() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn failed_migration_persistence_does_not_publish_schema_or_data() {
     let temp = Scratch::new();

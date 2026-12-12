@@ -1,8 +1,12 @@
 use rusql::{MemoryDatabase as Database, QueryResult, Value};
+#[cfg(unix)]
 use std::path::PathBuf;
+#[cfg(unix)]
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[cfg(unix)]
 struct Temp(PathBuf);
+#[cfg(unix)]
 impl Temp {
     fn new() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -24,6 +28,7 @@ impl Temp {
         std::fs::rename(self.0.with_extension("offline"), &self.0).unwrap();
     }
 }
+#[cfg(unix)]
 impl Drop for Temp {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
@@ -37,6 +42,7 @@ fn rows(db: &mut Database, sql: &str) -> Vec<Vec<Value>> {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn select_and_read_only_commit_do_not_write() {
     let tmp = Temp::new();
@@ -60,6 +66,7 @@ fn select_and_read_only_commit_do_not_write() {
     assert_eq!(std::fs::read(tmp.file()).unwrap(), original);
 }
 
+#[cfg(unix)]
 #[test]
 fn failed_commit_can_be_retried_without_losing_changes() {
     let tmp = Temp::new();
@@ -80,6 +87,7 @@ fn failed_commit_can_be_retried_without_losing_changes() {
     assert_eq!(disk_rows(&tmp.file()), vec![vec![Value::Integer(7)]]);
 }
 
+#[cfg(unix)]
 #[test]
 fn failed_commit_can_be_rolled_back() {
     let tmp = Temp::new();
@@ -94,6 +102,7 @@ fn failed_commit_can_be_rolled_back() {
     tmp.reconnect();
 }
 
+#[cfg(unix)]
 #[test]
 fn failed_autocommit_preserves_memory_and_disk() {
     let tmp = Temp::new();
@@ -165,6 +174,7 @@ fn atomic_batch_inside_transaction_preserves_prior_work_on_failure() {
     assert!(rows(&mut db, "SELECT n FROM t").is_empty());
 }
 
+#[cfg(unix)]
 #[test]
 fn failed_atomic_batch_save_does_not_publish_memory() {
     let tmp = Temp::new();
@@ -201,6 +211,7 @@ fn schema_export_roundtrips_quoted_names_defaults_and_indexes() {
     );
 }
 
+#[cfg(unix)]
 fn disk_rows(path: &std::path::Path) -> Vec<Vec<Value>> {
     let mut catalog = rusql::catalog::Catalog::load_from(path).unwrap();
     let stmt = rusql::parser::parse_statements("SELECT n FROM t")
