@@ -12,11 +12,29 @@ Observed terminal result: **failure**, 2026-12-12.
 | Linux / macOS root matrix | cancelled by fail-fast while testing |
 | Opt-in large disk-memory job | skipped (push event) |
 
-The sole failed step reports `unused_mut` at `src/v2/spill.rs:74`:
-`DirBuilder` is mutable only for the Unix `mode(0o700)` configuration. On
-Windows that block is absent, so `-D warnings` rejects the binding. Preserve
-Unix permissions while shadowing a mutable builder only inside `#[cfg(unix)]`,
-then rerun Clippy for the Windows target and the GitHub matrix. This is a
-platform compilation/lint defect; the cancelled jobs provide no completed
-root-test evidence. No production source or Git changes were made by this
-observer. The coordinator owns the fix and successor-run verification.
+The first run failed at `src/v2/spill.rs:74` with `unused_mut` on Windows:
+the builder is mutable only for Unix `mode(0o700)`. The fix preserved Unix
+permissions and passed a successor Clippy job, but exposed the next issue.
+
+Run [48940269709](https://github.com/TheHamiX/RUSQL/actions/runs/48940269709)
+for `95110f0642b56ceed1357bb7fd85aff30201e393` also failed. MSRV and all four
+optional jobs succeeded. Linux/macOS cancelled after Windows fail-fast. Windows
+Clippy passed; Windows `cargo test --all-targets` then failed in
+`tests/disk_query.rs::with_insert_select_keeps_disk_lexical_definitions`:
+the test opens a persistent disk DB, but the implementation intentionally
+reports `NotCommitted` on Windows because it lacks directory-sync support.
+The `disk_query` test binary had already passed 7 of 8 cases. Gate just the
+persistent-database case on Unix to retain its synthetic in-memory spill and
+query coverage on Windows, then rerun the root workflow. No production source
+or Git changes were made by this observer. The coordinator owns the guard and
+successor verification.
+
+## Follow-up on commit 95110f0
+
+The Windows Clippy fix passed. The next all-target Windows run then reached a
+Unix-only persistent-database integration in `tests/disk_query.rs` and failed
+with the intentional `NotCommitted` unsupported-platform error. That single test
+now has `#[cfg(unix)]`; the synthetic `DiskRead` spill/operator cases in the same
+target continue to run everywhere. Local disk-query (8), denied-warning Linux
+and Windows-target Clippy and Rust 1.89 checks pass after the adjustment. The
+next full GitHub run is pending.

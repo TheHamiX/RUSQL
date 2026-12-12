@@ -182,6 +182,7 @@ fn synthetic_large_source_aggregates_and_sorts_with_small_spill_runs() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn with_insert_select_keeps_disk_lexical_definitions() {
     let path = std::env::temp_dir().join(format!(
