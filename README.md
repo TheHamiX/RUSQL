@@ -4,6 +4,32 @@ A relational SQL database built from scratch in safe Rust, with **zero core depe
 
 `rusql::Database` and the default `rusql` CLI execute directly from disk pages. Rows, indexes, transaction changes and blocking query results do not need to fit in RAM. Immutable roots provide snapshot readers; bounded caches and external operators handle larger datasets. See [disk architecture and operational bounds](docs/DISK.md).
 
+## Install
+
+The [0.3.0 GitHub release](https://github.com/TheHamiX/RUSQL/releases/tag/v0.3.0)
+provides a prebuilt archive for **Linux x86_64 GNU**. Download the archive and
+`SHA256SUMS` from that release, then verify and unpack it:
+
+```sh
+gh release download v0.3.0 --repo TheHamiX/RUSQL \
+  --pattern 'rusql-v0.3.0-x86_64-unknown-linux-gnu.tar.gz' \
+  --pattern SHA256SUMS
+sha256sum -c SHA256SUMS
+tar -xzf rusql-v0.3.0-x86_64-unknown-linux-gnu.tar.gz
+./rusql-v0.3.0-x86_64-unknown-linux-gnu/rusql --help
+```
+
+To build and install from the tagged source on another target, use Rust 1.89 or
+newer:
+
+```sh
+cargo install --git https://github.com/TheHamiX/RUSQL.git --tag v0.3.0 --bin rusql
+```
+
+The prebuilt archive is Linux-only. The source and tests also build on Windows,
+but persistent database execution requires Unix directory sync and is currently
+unsupported on Windows.
+
 ```sh
 cargo run --release -- app.db --atomic -f examples/embedded.sql
 cargo run --release -- app.db -e "SELECT COUNT(*) FROM projects"
@@ -30,6 +56,11 @@ target/release/rusql app.db --cache-pages 32 --sort-bytes 1048576 -f workload.sq
 The runner buffers one bounded statement at a time and streams SELECT output. A script can exceed the statement byte limit. It stops on the first error and returns a nonzero status. Prior committed statements remain committed. `--atomic` stages the entire script in one disk transaction and withholds output in a disk spool until commit; transaction-control statements are rejected in that mode. An unclosed explicit transaction rolls back at EOF.
 
 `rusql-disk` and `rusql-v2` select the same disk engine. The explicitly named `rusql-memory` and `rusql-memory-v2` runners exercise resident reference implementations.
+
+`examples/disk.rs` demonstrates the persistent disk engine. `examples/embedded.rs`
+and `examples/prepared.rs` deliberately use `MemoryDatabase` as resident reference
+examples; they are not the persistence path. `examples/v2.rs` demonstrates the
+separate WAL-backed resident reference engine and its optional page view.
 
 ## Embedded library
 
@@ -58,11 +89,45 @@ fn main() -> DatabaseResult<()> {
 
 `Database`, `DiskDatabase` and `v2::Database` name the same disk engine. `DatabaseOptions`, `DatabaseError` and `DatabaseResult` expose its configuration and error types. `MemoryDatabase` and `v2::MemoryDatabase` are explicit resident reference engines used by SQL equivalence and format tests; disk execution never falls back to them.
 
+`Database::default_options()` returns `DatabaseOptions`. Use
+`Database::open_with_options(path, options)` to tune page-cache capacity and
+maximum page-value size (`options.pager_options`), SQL/storage/value bounds
+(`options.limits`), intermediate-row/byte and join-work limits
+(`options.query_limits`), output/work/cancellation limits
+(`options.execution_limits`), and WAL/metadata/snapshot-retention limits.
+These are separate controls: a SQL work ceiling is not a wall-clock deadline,
+and an intermediate/output ceiling does not cap total process RSS. Disk defaults
+remove aggregate intermediate-result quotas while retaining other limits; set
+smaller explicit quotas when the workload needs a deterministic logical ceiling.
+
+```rust,no_run
+use rusql::Database;
+
+let mut options = Database::default_options();
+options.pager_options.cache_pages = 128;
+options.query_limits.max_join_pairs = 500_000;
+options.execution_limits.max_work_steps = 20_000_000;
+let mut db = Database::open_with_options("app.db", options)?;
+db.execute_sql("CREATE TABLE events(id INT PRIMARY KEY, name TEXT)")?;
+# Ok::<(), rusql::DatabaseError>(())
+```
+
 `connect()` shares the coordinator with another connection. One writer operates on a private copy-on-write root while immutable snapshots keep their earlier roots. `begin`, `commit`, `rollback` and `execute_atomic` use root savepoints instead of copying table rows. `bulk_insert` consumes a fallible row iterator. Table, column and row identities survive updates, schema changes, checkpoint and reopen.
 
 `query`, `query_params`, `query_named`, `query_prepared` and `query_prepared_named` return owned fallible row iterators. A blocking query can spool before its first row, while keeping RAM bounded. `Snapshot::query_cursor` adapts these rows to the bounded column-batch interface. Cancellation remains shared during execution and cursor consumption.
 
 `execute_sql`, `execute_prepared`, `execute_atomic` and `row_ids` deliberately collect their **returned output**. Use cursors when output itself is large. SQL source tables and intermediate relations still stay on disk.
+
+The separate `v2::MemoryDatabase` exposes an optional page projection through
+`snapshot().paged_snapshot()`. `PagedSqlSnapshot::scan_table` reads that view by
+stable row identity; `execute_sql(sql, PagedReadLimits)` is a read-only adapter
+that first materializes every live table into a bounded catalog, then runs the
+full dialect. Its default materialization ceiling is 100,000 rows and 64 MiB of
+row payload; unrelated large tables can therefore make this adapter fail. This
+path is for explicit comparison and page-view use, not for the primary
+disk-backed SQL API and not a beyond-RAM query guarantee. The WAL remains
+authoritative; projection failures are reported by `paged_snapshot()` and do
+not change an acknowledged WAL commit or disable ordinary reference-engine SQL.
 
 ## Parameters
 
