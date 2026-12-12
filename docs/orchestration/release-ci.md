@@ -61,3 +61,10 @@ replacement behavior. The corresponding one prepared-engine, five transaction
 and one schema-migration fault-injection tests are now Unix-gated. Their other
 memory semantics tests and all synthetic SQL cases remain cross-platform. This
 is test-platform scope; persistent runtime support remains explicitly Unix-only.
+
+## Follow-up on commit 74eb2f2
+
+Run [48941945408](https://github.com/TheHamiX/RUSQL/actions/runs/48941945408)
+completed successfully. Windows, Ubuntu and macOS root matrices all passed;
+MSRV and acceleration, BwTree, io_uring and replication optional jobs passed.
+The opt-in `disk-memory` workflow is intentionally skipped on ordinary pushes.

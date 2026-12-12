@@ -17,15 +17,16 @@ reports. Optional adapters now use primary disk snapshots/storage.
 Hard-memory evidence uses real 512MiB rows under a 128MiB hard address-space cap.
 Wide reads/operators and full writes/index/delete have passed. The separate large
 old-v2 import/export/reimport chain passed at 512 MiB live payload under a 128 MiB
-address-space limit; see the pinned-source caveat in its report. Final full-width
-constraint/cascade/crash/recovery evidence is still running.
-Passing small controls or earlier build snapshots do not close those gates.
+address-space limit; see the pinned-source caveat in its report. The final full-width constraint/cascade/crash/recovery memory run also passed all
+ten phases, including expected crash exit 77 and successful recovery, rollback,
+mutation and reopen. Passing small controls or earlier build snapshots do not
+close those gates.
 Root unchanged-source gates passed: 561 tests each debug/release, 3 docs,
 fmt/Clippy/MSRV and Windows GNU compilation. See docs/VALIDATION.md, DISK-PLAN.md
-and [the acceptance contract](disk-acceptance.md). No final acceptance completion
-is claimed. The user has now authorized owner-attributed commits, GitHub
-publication and the 0.3.0 release; the coordinator
-performs those actions after checking the corresponding evidence.
+and [the acceptance contract](disk-acceptance.md). Acceptance evidence is complete for the selected disk/v2 scope, subject to the
+operational limits documented in DISK.md. The user authorized owner-attributed
+commits, GitHub publication and the 0.3.0 release; the coordinator is completing
+those actions.
 
 ---
 

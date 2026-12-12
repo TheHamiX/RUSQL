@@ -31,10 +31,12 @@ successor GitHub matrix is authoritative for completed platform jobs; see
 The expanded 512 MiB / 128 MiB hard-address-limit suite has completed wide
 reads, external operators, all-row writes/indexes/delete and a separate
 old-v2 import, exact export, portable reimport and count chain. The migration
-child stayed below 7 MiB peak RSS and preserved its source bytes. The final
-constraint/cascade/crash/recovery memory phase is still running. These large
-runs use pinned executables; worker reports distinguish their source manifests
-from later API/control changes. See [memory acceptance](orchestration/disk-memory-next.md)
+child stayed below 7 MiB peak RSS and preserved its source bytes. The final full-width constraint/cascade/crash/recovery memory run also passed:
+all ten phases completed under the same hard limit, including expected crash
+exit 77 followed by recovery, rollback, mutation and reopen. The constraints
+phase cascaded 8,192 rows and rejected three invalid writes. These large runs use
+pinned executables; worker reports distinguish their source manifests from later
+API/control changes. See [memory acceptance](orchestration/disk-memory-next.md)
 and [migration acceptance](orchestration/disk-migration.md).
 
 Fresh companion checks: acceleration 13 tests, replication 19 tests plus one

@@ -156,4 +156,9 @@ completion. The binary SHA256 remains `b1bb0041c0ca011514e8f1e15a27fc6d8d626c913
 The recorded partial source manifest is retained exactly; newer legacy-schema
 budget and entry-cancellation guards are not in this binary. Current runtime
 paths in this acceptance use valid old-v2 and portable data with no cancellation.
-This independent rerun is pending; it is not yet successful acceptance evidence.
+The independent rerun completed successfully. `result.json` records exit 0,
+`passed: true`, 2,420.6 seconds, sampled peak VmHWM 6,688 KiB, identical
+source-before/after SHA-256, and the complete export/reimport/count file set.
+The pinned-binary caveat remains: valid old-v2/portable paths were exercised,
+while later cancellation and legacy-schema budget controls are covered by the
+current focused suites.

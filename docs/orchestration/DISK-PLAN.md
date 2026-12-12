@@ -34,5 +34,5 @@ Resident engines have explicit MemoryDatabase names. Independent root/facade/
 cascade review regressions passed. Optional acceleration/replication/io_uring
 adapters now use disk primary routes. Wide 512MiB read and five operator outputs
 pass under 128MiB; all-row writes/index/delete also pass. Constraints/recovery
-and large streamed migration remain running. Unchanged-source final root gates
-pass: 561 tests each debug/release, 3 docs, fmt/Clippy/MSRV and Windows compilation.
+and large streamed migration all pass. Unchanged-source final root gates pass:
+561 tests each debug/release, 3 docs, fmt/Clippy/MSRV and Windows compilation.
