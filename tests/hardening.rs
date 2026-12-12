@@ -1,4 +1,4 @@
-use rusql::{Database, Limits};
+use rusql::{Limits, MemoryDatabase as Database};
 
 #[test]
 fn sql_limit_is_checked_before_execution() {
@@ -46,7 +46,7 @@ fn lock_blocks_another_process() {
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("test.db");
     let db = Database::open(&path).unwrap();
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_rusql"))
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_rusql-memory"))
         .arg(&path)
         .args(["-e", "SELECT 1"])
         .output()
@@ -54,7 +54,7 @@ fn lock_blocks_another_process() {
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("lock"));
     drop(db);
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_rusql"))
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_rusql-memory"))
         .arg(&path)
         .args(["-e", "SELECT 1"])
         .output()

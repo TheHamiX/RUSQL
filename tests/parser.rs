@@ -92,7 +92,7 @@ fn incomplete_constraints_cases_and_duplicate_assignments_are_rejected() {
 
 #[test]
 fn the_entire_signed_integer_range_is_parseable() {
-    use rusql::{Database, QueryResult, Value};
+    use rusql::{MemoryDatabase as Database, QueryResult, Value};
     let results = Database::new()
         .execute_sql("SELECT -9223372036854775808, 9223372036854775807")
         .unwrap();

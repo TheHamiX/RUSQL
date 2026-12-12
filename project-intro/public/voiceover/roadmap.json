@@ -1,0 +1,371 @@
+{
+  "voice": "fa-IR-DilaraNeural",
+  "rate": "+0%",
+  "signature": "1ca661c982970ec8b93e878d5348aff143740ae91829129dd9857fd00b3ca6b4",
+  "captions": [
+    {
+      "text": "نقشهٔ راه قابلیت‌های آینده را از امکاناتی که امروز پیاده‌سازی شده‌اند",
+      "startMs": 150.0,
+      "endMs": 4562.5,
+      "timestampMs": null,
+      "confidence": null
+    },
+    {
+      "text": "به‌روشنی جدا می‌کند قدم‌های پیشنهادی شامل UNION ورود و خروج",
+      "startMs": 4600.0,
+      "endMs": 9825.0,
+      "timestampMs": null,
+      "confidence": null
+    },
+    {
+      "text": "داده قیدهای رابطه‌ای و سپس گسترش زبان پرس‌وجو هستند برای ذخیره‌سازی",
+      "startMs": 9862.5,
+      "endMs": 15550.0,
+      "timestampMs": null,
+      "confidence": null
+    },
+    {
+      "text": "هم بازیابی پس از خرابی کنترل صحت فایل و هماهنگی خواننده",
+      "startMs": 15562.5,
+      "endMs": 19537.5,
+      "timestampMs": null,
+      "confidence": null
+    },
+    {
+      "text": "و نویسنده مطرح‌اند این‌ها تعهد انتشار یا قابلیت آماده نیستند؛",
+      "startMs": 19562.5,
+      "endMs": 24837.5,
+      "timestampMs": null,
+      "confidence": null
+    },
+    {
+      "text": "هر مرحله به طراحی آزمون و مستندسازی رفتار خودش نیاز دارد",
+      "startMs": 24875.0,
+      "endMs": 28762.5,
+      "timestampMs": null,
+      "confidence": null
+    }
+  ],
+  "boundaries": [
+    {
+      "text": "نقشهٔ",
+      "offset": 1500000,
+      "duration": 3875000
+    },
+    {
+      "text": "راه",
+      "offset": 6000000,
+      "duration": 2625000
+    },
+    {
+      "text": "قابلیت‌های",
+      "offset": 8750000,
+      "duration": 6875000
+    },
+    {
+      "text": "آینده",
+      "offset": 15875000,
+      "duration": 4375000
+    },
+    {
+      "text": "را",
+      "offset": 20250000,
+      "duration": 1000000
+    },
+    {
+      "text": "از",
+      "offset": 21375000,
+      "duration": 1750000
+    },
+    {
+      "text": "امکاناتی",
+      "offset": 23500000,
+      "duration": 5625000
+    },
+    {
+      "text": "که",
+      "offset": 29250000,
+      "duration": 1125000
+    },
+    {
+      "text": "امروز",
+      "offset": 30500000,
+      "duration": 3500000
+    },
+    {
+      "text": "پیاده‌سازی",
+      "offset": 34250000,
+      "duration": 6625000
+    },
+    {
+      "text": "شده‌اند",
+      "offset": 40875000,
+      "duration": 4750000
+    },
+    {
+      "text": "به‌روشنی",
+      "offset": 46000000,
+      "duration": 5875000
+    },
+    {
+      "text": "جدا",
+      "offset": 52125000,
+      "duration": 2625000
+    },
+    {
+      "text": "می‌کند",
+      "offset": 54875000,
+      "duration": 4625000
+    },
+    {
+      "text": "قدم‌های",
+      "offset": 68500000,
+      "duration": 5125000
+    },
+    {
+      "text": "پیشنهادی",
+      "offset": 74000000,
+      "duration": 6500000
+    },
+    {
+      "text": "شامل",
+      "offset": 80875000,
+      "duration": 4375000
+    },
+    {
+      "text": "UNION",
+      "offset": 85375000,
+      "duration": 4750000
+    },
+    {
+      "text": "ورود",
+      "offset": 90250000,
+      "duration": 3125000
+    },
+    {
+      "text": "و",
+      "offset": 93750000,
+      "duration": 375000
+    },
+    {
+      "text": "خروج",
+      "offset": 94500000,
+      "duration": 3750000
+    },
+    {
+      "text": "داده",
+      "offset": 98625000,
+      "duration": 2750000
+    },
+    {
+      "text": "قیدهای",
+      "offset": 101875000,
+      "duration": 4875000
+    },
+    {
+      "text": "رابطه‌ای",
+      "offset": 106875000,
+      "duration": 5375000
+    },
+    {
+      "text": "و",
+      "offset": 112500000,
+      "duration": 500000
+    },
+    {
+      "text": "سپس",
+      "offset": 113625000,
+      "duration": 3500000
+    },
+    {
+      "text": "گسترش",
+      "offset": 117500000,
+      "duration": 5125000
+    },
+    {
+      "text": "زبان",
+      "offset": 122625000,
+      "duration": 3375000
+    },
+    {
+      "text": "پرس‌وجو",
+      "offset": 126125000,
+      "duration": 4875000
+    },
+    {
+      "text": "هستند",
+      "offset": 131125000,
+      "duration": 4875000
+    },
+    {
+      "text": "برای",
+      "offset": 145000000,
+      "duration": 2875000
+    },
+    {
+      "text": "ذخیره‌سازی",
+      "offset": 148125000,
+      "duration": 7375000
+    },
+    {
+      "text": "هم",
+      "offset": 155625000,
+      "duration": 1500000
+    },
+    {
+      "text": "بازیابی",
+      "offset": 157375000,
+      "duration": 5500000
+    },
+    {
+      "text": "پس",
+      "offset": 163250000,
+      "duration": 1875000
+    },
+    {
+      "text": "از",
+      "offset": 165375000,
+      "duration": 1000000
+    },
+    {
+      "text": "خرابی",
+      "offset": 166375000,
+      "duration": 3875000
+    },
+    {
+      "text": "کنترل",
+      "offset": 170625000,
+      "duration": 5125000
+    },
+    {
+      "text": "صحت",
+      "offset": 175750000,
+      "duration": 3750000
+    },
+    {
+      "text": "فایل",
+      "offset": 179625000,
+      "duration": 3625000
+    },
+    {
+      "text": "و",
+      "offset": 183500000,
+      "duration": 500000
+    },
+    {
+      "text": "هماهنگی",
+      "offset": 184500000,
+      "duration": 6125000
+    },
+    {
+      "text": "خواننده",
+      "offset": 190750000,
+      "duration": 4625000
+    },
+    {
+      "text": "و",
+      "offset": 195625000,
+      "duration": 500000
+    },
+    {
+      "text": "نویسنده",
+      "offset": 196625000,
+      "duration": 6000000
+    },
+    {
+      "text": "مطرح‌اند",
+      "offset": 202750000,
+      "duration": 6625000
+    },
+    {
+      "text": "این‌ها",
+      "offset": 218625000,
+      "duration": 2125000
+    },
+    {
+      "text": "تعهد",
+      "offset": 221500000,
+      "duration": 5000000
+    },
+    {
+      "text": "انتشار",
+      "offset": 226875000,
+      "duration": 4750000
+    },
+    {
+      "text": "یا",
+      "offset": 231750000,
+      "duration": 1375000
+    },
+    {
+      "text": "قابلیت",
+      "offset": 233250000,
+      "duration": 5625000
+    },
+    {
+      "text": "آماده",
+      "offset": 239250000,
+      "duration": 4375000
+    },
+    {
+      "text": "نیستند؛",
+      "offset": 243625000,
+      "duration": 4750000
+    },
+    {
+      "text": "هر",
+      "offset": 248750000,
+      "duration": 2125000
+    },
+    {
+      "text": "مرحله",
+      "offset": 251125000,
+      "duration": 4125000
+    },
+    {
+      "text": "به",
+      "offset": 255375000,
+      "duration": 875000
+    },
+    {
+      "text": "طراحی",
+      "offset": 256375000,
+      "duration": 4375000
+    },
+    {
+      "text": "آزمون",
+      "offset": 261250000,
+      "duration": 4000000
+    },
+    {
+      "text": "و",
+      "offset": 265250000,
+      "duration": 625000
+    },
+    {
+      "text": "مستندسازی",
+      "offset": 266250000,
+      "duration": 7125000
+    },
+    {
+      "text": "رفتار",
+      "offset": 273500000,
+      "duration": 4125000
+    },
+    {
+      "text": "خودش",
+      "offset": 277625000,
+      "duration": 3375000
+    },
+    {
+      "text": "نیاز",
+      "offset": 281250000,
+      "duration": 2875000
+    },
+    {
+      "text": "دارد",
+      "offset": 284375000,
+      "duration": 3250000
+    }
+  ]
+}

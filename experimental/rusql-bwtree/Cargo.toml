@@ -1,0 +1,12 @@
+[package]
+name = "rusql-bwtree"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+license = "GPL-3.0-only"
+description = "Experimental epoch-protected immutable delta index for RUSQL"
+
+[dependencies]
+crossbeam-epoch = "=0.9.18"
+crossbeam-utils = "=0.8.21"
+rusql = { path = "../.." }

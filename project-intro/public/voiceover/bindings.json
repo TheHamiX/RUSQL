@@ -1,0 +1,371 @@
+{
+  "voice": "fa-IR-DilaraNeural",
+  "rate": "+0%",
+  "signature": "7366b4d02f99188f1503f54dad6c876b5ba22d01dd00c4ceeb1c04c3f02da014",
+  "captions": [
+    {
+      "text": "به جای چسباندن مقدارها به متن SQL می‌توانید آن‌ها را با",
+      "startMs": 125.0,
+      "endMs": 3662.5,
+      "timestampMs": null,
+      "confidence": null
+    },
+    {
+      "text": "پارامترهای نام‌دار یا شماره‌دار ارسال کنید دستور آماده ساختار تجزیه‌شده",
+      "startMs": 3687.5,
+      "endMs": 9387.5,
+      "timestampMs": null,
+      "confidence": null
+    },
+    {
+      "text": "را نگه می‌دارد تا برای مقدارهای مختلف دوباره از آن استفاده",
+      "startMs": 9400.0,
+      "endMs": 13025.0,
+      "timestampMs": null,
+      "confidence": null
+    },
+    {
+      "text": "شود کش داخلی فقط نحو و مشخصات پارامترها را ذخیره می‌کند؛",
+      "startMs": 13025.0,
+      "endMs": 17975.0,
+      "timestampMs": null,
+      "confidence": null
+    },
+    {
+      "text": "نتیجهٔ پرس‌وجو در آن کش نمی‌شود نوع BLOB هم بایت‌های خام",
+      "startMs": 18000.0,
+      "endMs": 22700.0,
+      "timestampMs": null,
+      "confidence": null
+    },
+    {
+      "text": "را دقیق نگه می‌دارد حتی اگر داده متن معتبر نباشد",
+      "startMs": 22712.5,
+      "endMs": 26262.5,
+      "timestampMs": null,
+      "confidence": null
+    }
+  ],
+  "boundaries": [
+    {
+      "text": "به",
+      "offset": 1250000,
+      "duration": 625000
+    },
+    {
+      "text": "جای",
+      "offset": 2250000,
+      "duration": 2375000
+    },
+    {
+      "text": "چسباندن",
+      "offset": 4750000,
+      "duration": 6375000
+    },
+    {
+      "text": "مقدارها",
+      "offset": 11250000,
+      "duration": 5500000
+    },
+    {
+      "text": "به",
+      "offset": 17000000,
+      "duration": 1000000
+    },
+    {
+      "text": "متن",
+      "offset": 18125000,
+      "duration": 3625000
+    },
+    {
+      "text": "SQL",
+      "offset": 21875000,
+      "duration": 3250000
+    },
+    {
+      "text": "می‌توانید",
+      "offset": 25375000,
+      "duration": 5625000
+    },
+    {
+      "text": "آن‌ها",
+      "offset": 31375000,
+      "duration": 3125000
+    },
+    {
+      "text": "را",
+      "offset": 34500000,
+      "duration": 875000
+    },
+    {
+      "text": "با",
+      "offset": 35500000,
+      "duration": 1125000
+    },
+    {
+      "text": "پارامترهای",
+      "offset": 36875000,
+      "duration": 7125000
+    },
+    {
+      "text": "نام‌دار",
+      "offset": 44125000,
+      "duration": 4875000
+    },
+    {
+      "text": "یا",
+      "offset": 49125000,
+      "duration": 1125000
+    },
+    {
+      "text": "شماره‌دار",
+      "offset": 50250000,
+      "duration": 5875000
+    },
+    {
+      "text": "ارسال",
+      "offset": 56250000,
+      "duration": 3875000
+    },
+    {
+      "text": "کنید",
+      "offset": 60375000,
+      "duration": 3500000
+    },
+    {
+      "text": "دستور",
+      "offset": 72750000,
+      "duration": 3750000
+    },
+    {
+      "text": "آماده",
+      "offset": 76875000,
+      "duration": 4250000
+    },
+    {
+      "text": "ساختار",
+      "offset": 81250000,
+      "duration": 5125000
+    },
+    {
+      "text": "تجزیه‌شده",
+      "offset": 86500000,
+      "duration": 7375000
+    },
+    {
+      "text": "را",
+      "offset": 94000000,
+      "duration": 875000
+    },
+    {
+      "text": "نگه",
+      "offset": 95000000,
+      "duration": 3000000
+    },
+    {
+      "text": "می‌دارد",
+      "offset": 98125000,
+      "duration": 4375000
+    },
+    {
+      "text": "تا",
+      "offset": 102750000,
+      "duration": 1125000
+    },
+    {
+      "text": "برای",
+      "offset": 104125000,
+      "duration": 2875000
+    },
+    {
+      "text": "مقدارهای",
+      "offset": 107000000,
+      "duration": 5750000
+    },
+    {
+      "text": "مختلف",
+      "offset": 112750000,
+      "duration": 4875000
+    },
+    {
+      "text": "دوباره",
+      "offset": 117875000,
+      "duration": 3500000
+    },
+    {
+      "text": "از",
+      "offset": 121500000,
+      "duration": 1750000
+    },
+    {
+      "text": "آن",
+      "offset": 123625000,
+      "duration": 1500000
+    },
+    {
+      "text": "استفاده",
+      "offset": 125375000,
+      "duration": 4875000
+    },
+    {
+      "text": "شود",
+      "offset": 130250000,
+      "duration": 3625000
+    },
+    {
+      "text": "کش",
+      "offset": 142625000,
+      "duration": 2125000
+    },
+    {
+      "text": "داخلی",
+      "offset": 145125000,
+      "duration": 4500000
+    },
+    {
+      "text": "فقط",
+      "offset": 149750000,
+      "duration": 3375000
+    },
+    {
+      "text": "نحو",
+      "offset": 153250000,
+      "duration": 3000000
+    },
+    {
+      "text": "و",
+      "offset": 156375000,
+      "duration": 500000
+    },
+    {
+      "text": "مشخصات",
+      "offset": 157375000,
+      "duration": 6625000
+    },
+    {
+      "text": "پارامترها",
+      "offset": 164125000,
+      "duration": 6375000
+    },
+    {
+      "text": "را",
+      "offset": 170500000,
+      "duration": 750000
+    },
+    {
+      "text": "ذخیره",
+      "offset": 171250000,
+      "duration": 4000000
+    },
+    {
+      "text": "می‌کند؛",
+      "offset": 175250000,
+      "duration": 4500000
+    },
+    {
+      "text": "نتیجهٔ",
+      "offset": 180000000,
+      "duration": 4750000
+    },
+    {
+      "text": "پرس‌وجو",
+      "offset": 184875000,
+      "duration": 5000000
+    },
+    {
+      "text": "در",
+      "offset": 190125000,
+      "duration": 1625000
+    },
+    {
+      "text": "آن",
+      "offset": 192125000,
+      "duration": 1375000
+    },
+    {
+      "text": "کش",
+      "offset": 193750000,
+      "duration": 2000000
+    },
+    {
+      "text": "نمی‌شود",
+      "offset": 196125000,
+      "duration": 6000000
+    },
+    {
+      "text": "نوع",
+      "offset": 211000000,
+      "duration": 2250000
+    },
+    {
+      "text": "BLOB",
+      "offset": 213750000,
+      "duration": 3375000
+    },
+    {
+      "text": "هم",
+      "offset": 217125000,
+      "duration": 1750000
+    },
+    {
+      "text": "بایت‌های",
+      "offset": 219125000,
+      "duration": 5250000
+    },
+    {
+      "text": "خام",
+      "offset": 224500000,
+      "duration": 2500000
+    },
+    {
+      "text": "را",
+      "offset": 227125000,
+      "duration": 1000000
+    },
+    {
+      "text": "دقیق",
+      "offset": 228375000,
+      "duration": 3625000
+    },
+    {
+      "text": "نگه",
+      "offset": 232125000,
+      "duration": 3000000
+    },
+    {
+      "text": "می‌دارد",
+      "offset": 235250000,
+      "duration": 4500000
+    },
+    {
+      "text": "حتی",
+      "offset": 240125000,
+      "duration": 2500000
+    },
+    {
+      "text": "اگر",
+      "offset": 242875000,
+      "duration": 3000000
+    },
+    {
+      "text": "داده",
+      "offset": 246125000,
+      "duration": 2750000
+    },
+    {
+      "text": "متن",
+      "offset": 249125000,
+      "duration": 3375000
+    },
+    {
+      "text": "معتبر",
+      "offset": 252625000,
+      "duration": 4875000
+    },
+    {
+      "text": "نباشد",
+      "offset": 257625000,
+      "duration": 5000000
+    }
+  ]
+}

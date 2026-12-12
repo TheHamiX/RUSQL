@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rusql::catalog::{Catalog, Table};
-use rusql::{Database, QueryResult, Value};
+use rusql::{MemoryDatabase as Database, QueryResult, Value};
 
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 

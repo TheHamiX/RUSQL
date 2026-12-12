@@ -1,129 +1,135 @@
 # rusql architecture
 
-rusql is a single-process, in-memory SQL engine with optional whole-file persistence. No external crates or unsafe Rust are used.
+The [disk-authoritative profile](DISK.md) is the persistent execution path for
+databases larger than RAM. `v2/disk_store` publishes immutable page roots with
+a descriptor WAL; `v2/disk` stores only schema/frontiers in RAM;
+`v2/disk_query` reads rows lazily and `v2/spill` implements external operators.
+`v2/disk_migration` streams legacy and v2 formats into fresh destinations.
+The public `rusql::Database`, `v2::Database`, `rusql` and `rusql-v2` names all
+select this disk engine. The following sections describe the explicitly named
+`MemoryDatabase` reference architecture, not the primary persistent path.
+
+RUSQL 0.3 is an embedded Rust engine with an in-memory catalog and recoverable
+whole-file persistence. It uses safe Rust and the standard library only.
 
 ```mermaid
 flowchart LR
-    CLI[CLI or Rust caller] --> DB[Database facade]
-    DB --> Parser[Parser]
-    Parser --> Lexer[Lexer]
-    Parser --> AST[Statement and Expr]
-    DB --> Exec[Executor]
-    Exec --> Bind[Schema and aggregate validation]
-    Exec --> Eval[Expression evaluator]
-    Exec --> Catalog[Tables and indexes]
-    DB --> Catalog
-    Catalog --> Disk[RUSQL file]
-    Eval --> Value[Values and types]
-    Catalog --> Value
+    Caller["Library or CLI"] --> DB["Database: locks, snapshots, transactions"]
+    DB --> Parser["Lexer / parser / parameter slots"]
+    Parser --> AST["Owned immutable AST"]
+    DB --> Query["Lexical query contexts and binding"]
+    Query --> Exec["SELECT / compound / DML execution"]
+    Exec --> Eval["Expressions and aggregates"]
+    Exec --> Integrity["Constraints and schema evolution"]
+    Exec --> Catalog["Catalog: rows and indexes"]
+    DB --> Cursor["Snapshot cursor"]
+    Cursor --> Exec
+    DB --> Storage["Checksummed snapshots and redo recovery"]
+    Storage --> Pager["Bounded page I/O"]
 ```
 
-## Files and responsibilities
+## Source map
 
-- `src/lib.rs`: public library exports and the unsafe-code prohibition.
-- `src/main.rs`: interactive shell, argument parsing, files/stdin, result printing and exit status.
-- `src/lexer.rs`: tokens, comments, quoted names and literal range checks.
-- `src/parser.rs`: recursive descent and operator precedence, bounded to 64 recursive parsing levels and 128 expression-tree depth to reject stack-exhausting input. `Statement::Select` boxes its larger payload.
-- `src/ast.rs`: statements, expressions and query clause structures.
-- `src/statement.rs`: owned, cloneable `PreparedStatement` sharing immutable syntax and parameter metadata through Arc.
-- `src/params.rs`: bounded slot allocation, exact named/positional binding validation and preflight of all parameter expressions.
-- `src/statement_cache.rs`: per-database exact-SQL LRU (32 entries by default, fixed 1 MiB SQL-text budget).
-- `src/validate.rs`: binds column names against schema before scanning, checks aggregate placement and GROUP BY coverage, and rejects ambiguous sources.
-- `src/exec.rs`: DDL/DML dispatch, index candidate selection, row scopes and the SELECT pipeline.
-- `src/query_limits.rs`: per-SELECT source row and attempted join-pair budgets.
-- `src/topk.rs`: stable fallible ordering with bounded retention for LIMIT.
-- `src/schema.rs`: staged ALTER TABLE and DROP INDEX, index dependency protection, default backfill and schema rename propagation.
-- `src/eval.rs`: expression evaluation, three-valued SQL logic, lazy branches, functions and aggregates. LIKE uses dynamic programming with linear working memory.
-- `src/value.rs`: typed values, coercion, exact integer/float comparison, consistent ordering/hashing and tagged encoding.
-- `src/catalog.rs`: row/index mutations, constraint plans, strict file loading and file replacement.
-- `src/db.rs`: transaction routing, staged persistence, atomic batches and replayable schema output.
-- `src/error.rs`: shared `Error`/`Result`.
+| Module | Responsibility |
+| --- | --- |
+| main | Interactive SQL, scripts, connection options, bounded input and protected CSV/dump output |
+| lexer / parser / ast | Tokens, precedence, query/constraint grammar, bounded nesting |
+| statement / statement_cache / params | Shared immutable prepared syntax, exact SQL LRU, canonical parameter slots and per-execution bindings |
+| query | Borrowed catalog contexts, lexical outer scopes, CTE/derived table materialization, nested schema checks and DML snapshot contexts |
+| validate | Names, function arity, aggregate placement, grouping and correlated group references |
+| exec / compound / topk | DML staging, indexed candidates, source/join pipeline, UNION and stable bounded sorting |
+| eval / value | SQL NULL logic, lazy branches, scalar/aggregate functions, exact typed ordering/hash and storage encoding |
+| constraints / schema | Composite keys, CHECK, references/actions, catalog validation and dependency-aware schema changes |
+| catalog | Typed row/index maintenance and strict raw catalog serialization/deserialization |
+| execution / query_limits | Shared statement work/cancellation and independent source/output/key payload bounds |
+| cursor | Owned snapshot iterator, simple SELECT streaming and materialized complex-read fallback |
+| db | Public API, transaction/atomic routing, connection health and schema replay |
+| storage / pager | Snapshot envelopes, journal publication/recovery, page checksums and bounded file page cache |
 
-## Execution and atomicity
+## Mutation and transaction boundaries
 
-`execute_sql` parses the whole input first, then executes statements one at a time. A syntax error or any unbound parameter prevents the whole batch from executing. A runtime error stops the batch; earlier statements remain applied. Use `execute_atomic` or explicit transaction control for all-or-nothing writes.
+`execute_sql` parses and preflights every parameter before beginning its
+sequential batch. Runtime failure retains earlier successful statements.
+`execute_atomic` stages the entire batch and rejects transaction controls.
+Read-only batches avoid copying and saving. File-backed autocommit publishes
+memory only after persistence succeeds. Pre-journal failures preserve old state;
+post-journal errors require recovery or explicit indeterminate-commit poisoning.
+See [STORAGE.md](STORAGE.md) for the exact durable boundary.
 
-Each DML statement collects/validates its row and index changes before publishing them. File-backed autocommit stages a cloned catalog, executes into it, saves it, and only then replaces the committed in-memory state. Failed saves leave the prior memory/file state intact. Memory-only autocommit avoids the clone.
+Committed and transaction catalogs are Arc snapshots. BEGIN shares the catalog;
+the first mutation clones shared state. Rollback discards it. Ordinary failed
+statements leave a transaction usable; there are no implicit nested transactions.
+`save`/`save_as` save committed state, excluding pending transaction writes.
+Constraints stage the candidate catalog and validate local/check constraints and
+references before publication. Atomic batches defer NO ACTION reference checks
+to their final state; explicit transaction statements remain immediate.
 
-BEGIN shares the committed catalog through an Arc snapshot; the first write clones shared data. All statements see that snapshot. A successful commit saves it if dirty, then publishes it. A failed save keeps the snapshot active; rollback discards it. Read-only commits skip saving. Explicit save/save_as operate on committed data only. The Rust atomic-batch API stages a clone and saves once; within a transaction it replaces only the snapshot after success. Read-only atomic batches skip cloning and saving.
+UPDATE evaluates all assignments against original rows before applying updates.
+DML containing queries reads a borrowed immutable statement-start catalog while
+mutating a separate candidate. This gives stable correlated reads and permits
+self INSERT SELECT. Cascades use before/after row changes and are bounded.
+Schema changes preserve CHECK/reference dependencies; replay emits foreign keys
+after tables and custom indexes so cyclic references and index-backed keys work.
 
-There are no implicit nested transactions. A failed ordinary statement leaves a transaction usable, unlike PostgreSQL's aborted-transaction model. `execute_atomic` prohibits transaction-control statements.
+## Query composition and execution
 
-## Prepared execution and bindings
+Binding precedes scanning, including unused CTEs and empty tables. Contexts borrow
+base catalog tables and retain owned materialized CTE/derived tables. Child
+queries resolve local columns, then nearest enclosing row scope. A local table
+alias hides an outer alias even when the requested local column is absent.
+CTEs shadow base names and cannot see themselves or forward definitions. Derived
+tables are nonlateral; scalar/EXISTS/IN expressions may correlate. Grouping checks
+also inspect references inside nested queries. Aggregate functions inside a
+subquery do not make its enclosing query an aggregate.
 
-`prepare` parses exactly one nonempty statement; it resolves no schema and owns
-no connection borrow. `prepare_cached`, `execute_params` and `execute_named`
-reuse syntax through an exact-text LRU. Setting capacity to zero disables it;
-shrinking or clearing evicts entries without invalidating existing handles.
-Statements exceeding the fixed SQL-text budget bypass caching. Neither values,
-results nor schema-bound plans are cached. Binding/schema failures are execution
-errors, not successful cached plans. Handles also obey the executing database's
-SQL input limit.
+The eager SELECT pipeline constructs sources, filters WHERE, forms groups,
+evaluates HAVING, projects, deduplicates, orders and applies OFFSET/LIMIT.
+Ungrouped aggregates over no rows have one group; COUNT=0 and other aggregates
+are NULL. Complete predicates always filter indexed candidates. Equality and
+single-column range indexes map Value keys to row positions; deletes compact
+rows and remap positions. Eligible complete equality ON conjunctions use a
+right-side hash map; residual/general joins use nested loops. Hash keys preserve
+duplicates and exact numeric/BLOB equality; NULL never matches. Empty left
+sources skip right hash construction after schema binding.
 
-The parser allocates 1-based canonical parameter slots with a maximum of 32,766;
-metadata retains original names and expressions retain spelling for labels.
-Positional binding requires the highest slot count including gaps. Named binding
-requires every used slot to be name-addressable, using prefix/case-exact names.
-See [the complete slot rules](../README.md#parameters-and-prepared-statements).
-Execution passes immutable bindings separately through preflight, validation,
-evaluation and index candidate planning. It never rewrites parameters as literal
-AST nodes: an integer parameter remains a value in ORDER BY, labels stay stable,
-and slot aliases compare equally during grouped-expression checks. Binding and
-schema validation run on every execution, including after DDL or rollback.
-Bound writes use the same staging, transaction and failed-save paths as other
-writes. Legacy batches preflight every statement before any mutation.
+Flat compound SELECT chains validate all arms, require equal width and apply
+UNION/UNION ALL left to right. Names come from the first arm. One final ordering
+and page follows combination; compound ordering uses unambiguous output names.
 
-## Schema evolution
+ORDER BY/LIMIT uses stable heap selection when OFFSET+LIMIT is smaller than the
+output, then sorts retained rows. Every key is evaluated even if discarded;
+LIMIT 0 cannot conceal errors. Source/output materialization is still bounded.
+Aggregates scan group scopes without building a second complete value vector;
+DISTINCT aggregates keep a bounded seen set.
 
-ALTER TABLE clones only its affected table, applies one action and calls `rebuild_indexes` to validate the entire candidate schema, rows and constraints before replacing the original. Table/column renames update canonical constraint index names and indexed column references; unrelated custom names are preserved. ADD coerces a constant default once and fills existing rows; a failed uniqueness/NOT NULL check publishes nothing. DROP COLUMN refuses the last column and columns used by constraints or indexes.
+## Cursors and controls
 
-DROP INDEX resolves table-local names; an unqualified name matching several tables is an error. Removing a constraint's only backing unique index fails validation; a redundant single-column unique index can continue enforcing it. All schema writes use the existing Database transaction/atomic-batch/file staging paths. The record structure and exact `RUSQL` header are retained; binary values add a type/tag as described below.
+A cursor owns an Arc catalog snapshot, cloned parameter values and its execution
+control. It remains valid after database mutation, rollback or drop. Simple
+SELECTs stream row evaluation; blocking query shapes materialize on construction.
+Index candidate position vectors may still allocate before iteration. Streaming
+LIMIT/OFFSET yields selected rows but continues validation when exhausted; a
+caller that drops early also stops unfinished work. An error is yielded once,
+then the iterator is fused.
 
-Schema export recreates column constraints and the original index definitions. If a generated index name was reused, the script temporarily creates collision-free unique backing indexes, replaces the conflicting generated indexes, then removes temporary/regenerated extras. This preserves both column constraints and exact index metadata on replay.
+QueryLimits bounds source payload/row stages and potential join pairs.
+ExecutionLimits bounds output/key structures and modeled work; nested queries
+share the statement work control. Cancellation is cooperative, not an I/O or
+wall-clock deadline. Value payload budgets exclude allocator overhead, cached
+indexes/catalog copies and all-process totals. See [HARDENING.md](HARDENING.md).
 
-## Query pipeline
+## Storage and platform scope
 
-Schema binding and function/group checks precede data scans, so empty results cannot hide invalid references. Then the executor builds sources and joined scopes, filters WHERE, groups and evaluates HAVING, projects values, applies DISTINCT, sorts ORDER BY, and slices OFFSET/LIMIT. An ungrouped aggregate over no input rows still has one group; COUNT returns zero and other aggregates return NULL.
+Plain RUSQL catalogs remain readable; new saves use a version 1 snapshot envelope
+and a synced redo journal. The page layer uses a bounded cache for byte-range
+reads and handles short writes. The catalog and serialized snapshots remain
+materialized; there is no disk B-tree, incremental dirty-page commit or MVCC.
+Shared read-only connections exclude writers for their lifetime; writers hold
+exclusive access. Linux validation and configured macOS/Windows CI are distinct
+records. No universal hardware power-loss claim follows from process-crash tests.
 
-Source construction checks the executing database's `QueryLimits` before base
-scope allocation and each joined output. Every nested-loop pair consumes the
-shared statement pair budget before building/evaluating its combined scope,
-including pairs rejected by ON. Each stage is also charged the payload bytes of
-its values (scalars 8, text/blob contents, NULL zero), so wide values hit the
-byte budget without growing the row count. Each SELECT gets fresh budgets; an
-atomic batch uses the same configured limits without publishing changes when a
-later SELECT exhausts its budget. These limits do not bound elapsed time or
-total process memory.
-
-For ORDER BY with LIMIT, a worst-first heap retains the best OFFSET + LIMIT
-entries and sorts only that subset. Encounter sequence breaks ties, preserving
-the previous stable-sort behavior. OFFSET + LIMIT uses saturating arithmetic and
-heap capacity grows from actual input, not the requested limit. The iterator
-still computes every row's order keys and propagates errors, including LIMIT 0
-and rows discarded from the heap. DISTINCT/grouping run before selection. When
-OFFSET + LIMIT covers the complete output, the executor uses the stable full
-sort to avoid heap overhead; unbounded ORDER BY also retains that path. Source
-and projection materialization remains; only ordering retention and comparison
-work are reduced.
-
-`BTreeMap<Vec<Value>, Vec<usize>>` indexes map keys to row positions. Equality terms from conjunctions can fill complete composite keys. Candidate selection can also use one indexed branch of AND, or union indexed OR branches. Every candidate is checked against the original predicate before projection/update/delete. Deleting rows compacts the vector and remaps positions. Updates validate all new unique keys together so swapping unique values in one statement works.
-
-## Storage format
-
-The writer uses exactly `RUSQL` as the header and TABLE/COL/IDX/ROW/ENDTABLE records, with tagged escaped identifiers and values. Other headers are rejected. It validates record boundaries, field arity, flags, duplicate names, row shape/types, defaults, constraints and index columns. Derived maps are rebuilt from rows and checked for uniqueness.
-
-BLOB adds the column type `BLOB` and an `x` value tag followed by validated hex
-(written lowercase), without changing the header or record structure. New readers
-retain old encodings; older readers reject the new type/tag. Binary bytes are
-never implicitly decoded. Shell/schema/diagnostic output uses uppercase
-`X'HEX'`, including replayable binary defaults. Binary comparison and hashing
-share lexicographic bytes and a type rank after TEXT. Assignment accepts BLOB or
-NULL only; explicit text/binary casts use UTF-8 validation. See
-[binary semantics](../README.md#binary-values). The additive public value/type,
-parameter AST and lexer variants can affect exhaustive downstream matches.
-
-Saving uses `create_new` on a unique same-directory temporary path, writes/syncs contents, and renames over the destination. Failures before rename clean up only the temporary file owned by that operation. On Unix new files are private and existing permissions are preserved. Directory syncing is best effort after rename; there is no universal power-loss guarantee. `Database` holds an exclusive OS sidecar lock for its connection lifetime. Low-level catalog saves still require caller coordination. See [hardening](HARDENING.md).
-
-## Scope for future development
-
-Further work would require explicit design for a pager, WAL/crash recovery, multi-writer locks, streaming execution, joins using indexes, range planning, richer diagnostics and a broader SQL grammar. Subqueries, CTEs and complete Turso parity remain unimplemented. These features are not implied by the current test suite. Benchmarks report elapsed time on the running host; no cross-machine speed guarantee is made.
+This section describes `rusql::MemoryDatabase`. The reference [v2 profile](V2.md)
+uses its own WAL, immutable snapshot readers and a COW page projection, exposed
+through `rusql::v2::MemoryDatabase`; it shares this SQL/constraint layer. The catalog remains
+in memory for both profiles. Separate companion crates provide optional
+acceleration, durable BwTree batches, Linux I/O and constrained replication.

@@ -1,5 +1,5 @@
 use rusql::ast::{AlterTableAction, ColumnDef, Statement};
-use rusql::{DataType, Database, QueryResult, Value};
+use rusql::{DataType, MemoryDatabase as Database, QueryResult, Value};
 
 fn alter(db: &mut Database, name: &str, action: AlterTableAction) -> rusql::Result<QueryResult> {
     db.execute(Statement::AlterTable {

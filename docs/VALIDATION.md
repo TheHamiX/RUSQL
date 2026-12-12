@@ -1,0 +1,221 @@
+# Current disk-engine verification (2026-12-12)
+
+Primary API and CLI names select disk SQL. The final root source tree passed
+all checks below without executable-source changes during the run.
+
+| Check | Measured result |
+| --- | --- |
+| `cargo fmt --all -- --check` | passed |
+| `cargo clippy --all-targets -- -D warnings` | passed |
+| `cargo test --all-targets --quiet` | 561 passed, 0 failed, 5 ignored drivers |
+| `cargo test --release --all-targets --quiet` | 561 passed, 0 failed, 5 ignored drivers |
+| `cargo test --doc --quiet` | 3 passed |
+| `cargo +1.89.0 check --all-targets` | passed |
+| `cargo check --target x86_64-pc-windows-gnu --all-targets` | passed; compile only |
+
+Exact receipts and before/after manifests are retained locally under
+`.freebuff/orchestration/2026-12-12-disk-final/stable/`. Combined source digest:
+`a759c1f501b142ffb359c4d0fcbd2aeb8c7c1fa16d5e04ee0d01fb7bfa335ea6`.
+This digest covers root Rust sources, tests, examples, manifests and lockfile;
+see the manifest for exact paths. The ignored tests are explicit subprocess or
+large acceptance drivers, not silently passing cases. Regular suites execute
+small hard-limit controls and parent-driven crash tests.
+
+The expanded 512 MiB / 128 MiB hard-address-limit evidence has completed wide
+reads, external operators and all-row writes/indexes/delete. Constraints,
+recovery and the separate import/export/reimport chain remain in progress;
+only completed receipts count. These runs use pinned executables; worker
+reports distinguish their source manifests from later API/control changes.
+See [memory acceptance](orchestration/disk-memory-next.md) and
+[migration acceptance](orchestration/disk-migration.md).
+
+Fresh companion checks: acceleration 13 tests, replication 19 tests plus one
+compile-fail doc test, BwTree 12 tests; the Linux WAL adapter has seven default
+tests and two explicitly executed native tests. Acceleration and replication
+Clippy and Rust 1.89 checks pass. The historical video project's ESLint and
+TypeScript checks pass; its narrative remains explicitly labeled version 0.2.
+Persistent runtime evidence is Linux-only. Cross-compilation does not establish
+Windows runtime support; persistent directory sync requires Unix.
+
+The older integrated-profile results below are historical, before authoritative
+disk SQL, and do not substitute for current evidence.
+
+---
+
+# Integrated 0.3 + v2 validation
+
+Date: 2026-12-11 (Asia/Tehran). Local host: x86_64 Linux, Rust 1.100.1;
+minimum-version checks use Rust 1.89.0. This record covers the user's current
+project folder, with the embedded candidate, v2 adaptation, SQL page adapter
+and optional companion crates integrated together. Changes are local and
+uncommitted; HEAD remains `742f5f3e32b4ed092f370e57de3e72151a0c41f0`.
+No remote publication or release is implied.
+
+## Combined gates
+
+| Command / scope | Result |
+| --- | --- |
+| `cargo fmt --all -- --check` | passed |
+| `cargo clippy --all-targets -- -D warnings` | passed |
+| `cargo test --all-targets --quiet` | 443 passed, 0 failed, 1 intentionally ignored helper |
+| `cargo test --doc --quiet` | 3 passed |
+| `cargo test --release --all-targets --quiet` | 443 passed, 0 failed, 1 intentionally ignored helper |
+| `cargo +1.89.0 check --all-targets` | passed |
+| `cargo check --target x86_64-pc-windows-gnu --all-targets` | passed; compile only |
+| Four optional crates: all-target tests, Clippy with denied warnings, Rust 1.89 | 49 default tests passed; all eight lint/MSRV commands passed |
+| Explicit native io_uring/direct-page acceptance | 2 passed, native Uring selected |
+| `git diff --check` | passed |
+
+The root suite's ignored test is a subprocess crash driver invoked explicitly
+by its parent tests. The optional io_uring suite's two native tests are ignored
+by default and were then run explicitly with `--ignored`; both passed.
+There are no observed failures. Persistent v2/pager tests require Unix directory
+sync; in-memory v2 tests remain portable. The added review tests now apply the
+same platform guards. Cross-compilation does not establish Windows runtime
+behavior. macOS and Windows CI remains configured but was not run here.
+
+Raw logs, exact command receipts, CLI output and source manifests live under
+`.freebuff/orchestration/2026-12-11-final/` (ignored local evidence). The initial
+core gate captured source hashes; the only subsequent test-source change added
+Unix guards to four persistent `orchestration_v2` cases and their helpers.
+The complete formatting/lint/debug/release/doc/MSRV gate was repeated after
+that change with identical passing counts and no source changes during the run.
+Optional verification recorded
+unchanged hashes for all 72 core/experiment Rust, manifest and lock files in its
+scope. The final 132-file executable-source/manifest/model digest is
+`a479e290ac0fda28d9b5572021637aed638e060432e29ab92b2460de3d50cdce`
+(sorted relative path, NUL, file bytes, NUL). Per-worker reports describe earlier
+red/green evidence separately.
+
+CI includes root MSRV, Linux/macOS/Windows root suites and examples, plus four
+Linux jobs for optional crate formatting, lint, tests and MSRV. Native tests
+need supported hosts and are deliberately not forced on generic hosted runners.
+
+## Executed behavior
+
+- Asserting examples: `prepared`, `embedded` and `v2`; SQL script
+  `examples/embedded.sql`. v2 checks actual SQL/page equality, immutable snapshots,
+  cascade row identities, checkpoint and reopen.
+- Twelve final CLI steps matched exact expected outputs: constrained SQL,
+  reopen, dump/restore into a fresh database, CSV export/delete/import, shared
+  read-only query and rejected write. Final integration suites also cover the
+  `rusql-v2` import/checkpoint/export/reopen workflow and preserved source bytes.
+- Legacy journal and v2 WAL/checkpoint tests exercise injected I/O failures,
+  bounded child-process exits, repeated recovery and indeterminate fencing.
+  Page tests cover interruption before, during and after auxiliary publication,
+  post-WAL page failure preserving success, explicit rebuild and concurrent
+  complete multirow snapshot views.
+- Eleven page integration cases prove reads decode real page values (corruption
+  fails explicit page SQL), retain snapshots/identities through DDL and deletion,
+  share cancellation/work limits, and clean normal generations after final use.
+- Independent SQL review fixes cover nonlateral derived binding, cyclic and
+  self-FK key swaps, exact REAL bits, schema/constraint recovery, malformed replay
+  frontiers and read-only atomic work. Independent cascade readback passed all
+  43 focused cases (16 new + 27 baseline) and the original delayed-deletion
+  NOT NULL/UNIQUE repros; surviving invalid rows still reject and roll back.
+- Optional default tests: acceleration 12, BwTree 12, replication 18, io_uring 7.
+  Two explicit native tests cover required direct pages and native short-read /
+  chunked-write / SQL-recovery paths on this host. Companion example runs from
+  the integration wave are documented in `orchestration/experiments.md`.
+
+## Bounded models and media
+
+All three protocol models were freshly run on 2026-12-10; model sources have not
+changed since. TLC jar provenance, checksum, tool version and exact command are
+recorded in `orchestration/experiments.md`. Generated/distinct states and depth:
+commit 64/33/11, checkpoint 297/120/14, directory 113/48/8. All completed without
+errors or queued states. These finite models do not prove the Rust implementation
+or arbitrary device failures. Fresh logs are `models/*/verification.txt`.
+
+The retained project-intro video describes the historical 0.2 baseline, labeled
+in its README. Its ESLint/TypeScript check passed and all 12 referenced media/font
+assets were present; no updated video was requested or represented as delivered.
+
+## Practical boundaries
+
+The embedded 0.3 contract is in [READINESS.md](READINESS.md); additive behavior is
+in [V2.md](V2.md). The existing v2 implementation and all four optional crates
+are integrated, and SQL commits now maintain an actual page projection. General
+SQL catalogs, indexes, staging and snapshots still reside in RAM. Explicit page
+SQL materializes all live tables within configured bounds. It is not beyond-RAM
+SQL planning. Each changed row currently syncs a pager root; no new throughput
+claim follows from correctness tests.
+
+WAL/checkpoint state is authoritative; auxiliary page failure cannot revoke a
+successful WAL receipt. Crash-orphaned page generations are ignored on reopen
+and need offline housekeeping. Persistent v2 is unsupported on Windows until a
+directory-sync durability profile exists. Replication is the specified bounded
+row-register protocol and SQL projection, not arbitrary schema/FK conflict
+resolution or a network service. BwTree/SIMD/direct I/O remain explicit opt-ins.
+
+No local suite certifies every filesystem/controller, hardware power loss,
+all-process memory/time isolation, full SQLite conformance or the entire
+aspirational NEXTGEN roadmap. These are explicit limits, not failed local gates.
+
+## Final-source workload observations (2026-12-11)
+
+Built optimized `bench_cursor` and `bench_topk` examples against the exact final
+source above. Commands, outputs and exits are in `bench-results.json` and
+`bench-*.log` under the final evidence directory. All exited successfully.
+
+The 50,000-row cursor workload verified 256-byte payloads and checksum
+1,262,775,000 in separate processes. Query time excludes construction; process
+peak RSS includes the full in-memory catalog and allocator behavior.
+
+| Mode | Query elapsed | Peak RSS |
+| --- | ---: | ---: |
+| Eager SELECT | 25.316 ms | 63,896 KiB |
+| Streaming cursor | 4.523 ms | 22,720 KiB |
+
+One sample per mode does not establish a performance guarantee or memory quota.
+The 20,000-row top-k workload used six warmup pairs and 21 alternating measured
+pairs with equal first-ten checksums 11,840,266,464,162,558,918.
+
+| Ordering | Median | Nearest-rank p95 |
+| --- | ---: | ---: |
+| Full sort + first ten | 10.056 ms | 11.308 ms |
+| SQL LIMIT 10 | 4.185 ms | 5.117 ms |
+
+These observations compare two paths within this engine on this host only.
+Reproduce with `cargo build --release --example bench_cursor --example bench_topk`,
+then `/usr/bin/time -f 'max_rss_kib=%M' target/release/examples/bench_cursor eager`
+(and `cursor`), and `target/release/examples/bench_topk`.
+
+## Historical workload observations (2026-12-07)
+
+Built with `cargo build --release --examples --bin rusql`. These are local
+observations, with no comparisons to another database or speed guarantees.
+
+`bench_cursor` generates 50,000 rows with one INTEGER and a 256-byte TEXT field.
+Each mode runs in a separate process, verifies all rows and the same checksum
+1,262,775,000, and consumes/discards the query rows. Query elapsed time excludes
+data generation; `/usr/bin/time` peak RSS includes the whole process and catalog.
+
+| Mode | Query elapsed | Peak RSS |
+| --- | ---: | ---: |
+| Eager SELECT | 31.316 ms | 64,068 KiB |
+| Streaming cursor | 6.864 ms | 22,760 KiB |
+
+One sample per mode; RSS includes allocator behavior and retained database memory.
+This does not establish a total-memory bound. Reproduce with:
+
+```sh
+cargo build --release --example bench_cursor
+/usr/bin/time -f 'max_rss_kib=%M' target/release/examples/bench_cursor eager
+/usr/bin/time -f 'max_rss_kib=%M' target/release/examples/bench_cursor cursor
+```
+
+`bench_topk`: 20,000 rows, k=10, six warmup pairs and 21 measured alternating
+pairs; both paths verified checksum 11,840,266,464,162,558,918.
+
+| Ordering | Median | Nearest-rank p95 |
+| --- | ---: | ---: |
+| Full sort + Rust first ten | 16.549 ms | 26.339 ms |
+| SQL LIMIT 10 | 6.837 ms | 10.589 ms |
+
+`bench` also completed indexed/scanned/prepared reads, DML, grouping, joins and
+file writes. Parse-included/prepared 2,000 PK queries had identical checksums.
+500 single-row autocommit inserts into a 1,000-row file took 921.45 ms, including
+whole-file journal/snapshot writes; reopen of the resulting 1,500 rows took
+1.08 ms. These measurements include final prepublication validation. Rerun after
+implementation or host changes.

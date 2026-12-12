@@ -7,7 +7,7 @@
 
 use std::time::{Duration, Instant};
 
-use rusql::{Database, QueryResult, Value};
+use rusql::{MemoryDatabase as Database, QueryResult, Value};
 
 const ROWS: usize = 20_000;
 const GROUPS: i64 = 100;

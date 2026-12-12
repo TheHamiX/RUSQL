@@ -2,9 +2,21 @@ name: CI
 on:
   push:
   pull_request:
+  workflow_dispatch:
+    inputs:
+      disk_memory:
+        description: Run 512MiB disk datasets under a 128MiB address-space limit
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.89.0
+      - run: cargo check --all-targets
   check:
     strategy:
       matrix:
@@ -20,3 +32,44 @@ jobs:
       - run: cargo test --all-targets
       - run: cargo test --doc
       - run: cargo test --release --all-targets
+      - run: cargo run --example prepared
+      - run: cargo run --example embedded
+      - run: cargo run --bin rusql-memory -- -f examples/embedded.sql
+      - if: runner.os != 'Windows'
+        run: cargo run --bin rusql -- ci.db --atomic -f examples/embedded.sql
+      - if: runner.os != 'Windows'
+        run: cargo run --example disk -- ci-example.db
+      - if: runner.os != 'Windows'
+        run: cargo run --example v2
+  optional:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        crate: [accelerated, bwtree, replication, uring]
+    env:
+      CARGO_TARGET_DIR: target/experimental/${{ matrix.crate }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - run: cargo fmt --manifest-path experimental/rusql-${{ matrix.crate }}/Cargo.toml -- --check
+      - run: cargo clippy --locked --manifest-path experimental/rusql-${{ matrix.crate }}/Cargo.toml --all-targets -- -D warnings
+      - run: cargo test --locked --manifest-path experimental/rusql-${{ matrix.crate }}/Cargo.toml --lib --tests --examples
+      - run: cargo check --locked --manifest-path experimental/rusql-${{ matrix.crate }}/Cargo.toml --benches
+      - run: cargo test --locked --manifest-path experimental/rusql-${{ matrix.crate }}/Cargo.toml --doc
+      - uses: dtolnay/rust-toolchain@1.89.0
+      - run: cargo check --locked --manifest-path experimental/rusql-${{ matrix.crate }}/Cargo.toml --all-targets
+
+  disk-memory:
+    if: github.event_name == 'workflow_dispatch' && inputs.disk_memory
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      RUSQL_TEMP_DIR: ${{ github.workspace }}/target/disk-scratch
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: mkdir -p "$RUSQL_TEMP_DIR"
+      - run: cargo test --release --test disk_memory disk_database_larger_than_process_memory -- --ignored --exact --nocapture
+      - run: cargo test --release --test disk_migration streaming_migration_exceeds_process_memory -- --ignored --exact --nocapture

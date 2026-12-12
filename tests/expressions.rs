@@ -2,7 +2,7 @@ use std::cmp::Ordering;
 use std::collections::{hash_map::DefaultHasher, BTreeSet, HashSet};
 use std::hash::{Hash, Hasher};
 
-use rusql::{DataType, Database, QueryResult, Value};
+use rusql::{DataType, MemoryDatabase as Database, QueryResult, Value};
 
 fn query(db: &mut Database, sql: &str) -> Vec<Vec<Value>> {
     match db.execute_sql(sql).unwrap().pop().unwrap() {

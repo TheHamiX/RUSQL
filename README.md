@@ -1,427 +1,153 @@
-<div align="center">
-
 # 🦀 rusql
 
-### A hand-built relational SQL engine, written from scratch in Rust
+A relational SQL database built from scratch in safe Rust, with **zero core dependencies**. Version **0.3.0**, Rust **1.89+**, GPL-3.0-only.
 
-*Zero dependencies. Safe Rust. Follow SQL from text to results.*
+`rusql::Database` and the default `rusql` CLI execute directly from disk pages. Rows, indexes, transaction changes and blocking query results do not need to fit in RAM. Immutable roots provide snapshot readers; bounded caches and external operators handle larger datasets. See [disk architecture and operational bounds](docs/DISK.md).
 
-[![Rust](https://img.shields.io/badge/Rust-1.89%2B-orange?logo=rust)](https://www.rust-lang.org/)
-[![License](https://img.shields.io/badge/license-GPL--3.0-blue)](LICENSE)
-[![Dependencies](https://img.shields.io/badge/dependencies-0-brightgreen)](Cargo.toml)
-[![Safe Rust](https://img.shields.io/badge/unsafe-forbidden-red)](src/lib.rs)
-
-**Lexer · Parser · AST · Catalog · Executor · Indexes · Transactions · Persistence**
-
-</div>
-
-[![CI](https://github.com/TheHamiX/RUSQL/actions/workflows/ci.yml/badge.svg)](https://github.com/TheHamiX/RUSQL/actions/workflows/ci.yml)
-
-Current version: **0.2.0**.
-
-A small SQL database engine built from scratch in safe Rust, with **no external dependencies**. Use it as an embedded library, an interactive shell, or a script runner. Tables live in memory and can be persisted to one local file.
-
-## ✨ Why rusql?
-
-A readable engine for exploring how SQL parsing, query execution, indexes and
-transactions fit together. The implementation uses only the Rust standard
-library, with `#![forbid(unsafe_code)]` enforced at compile time.
-
-| Principle | Implementation |
-| --- | --- |
-| 🧩 Built from scratch | A handwritten lexer, parser and execution engine |
-| 🔒 Safe by construction | No unsafe code or external dependencies |
-| 📖 Easy to explore | Separate parsing, evaluation, schema and storage modules |
-| ⚡ Indexed execution | Equality and range candidates plus incremental row/index mutations |
-| 💾 Durable file updates | Staged writes, file synchronization and atomic rename |
-| 🤝 Coordinated access | Exclusive connection locks and shared transaction snapshots |
-
-## 📑 Contents
-
-- [Build and run](#build-and-run)
-- [SQL example](#sql-example)
-- [Embedded library](#embedded-library)
-- [Parameters and prepared statements](#parameters-and-prepared-statements)
-- [Binary values](#binary-values)
-- [Supported dialect](#supported-dialect)
-- [Schema changes](#schema-changes)
-- [Interactive shell](#interactive-shell)
-- [Architecture](#architecture)
-- [Data model and indexes](#data-model-and-indexes)
-- [Persistence and limits](#persistence-and-limits)
-- [Security and concurrency](#security-and-concurrency)
-- [Benchmarks](#benchmarks)
-- [Development](#development)
-- [Roadmap and contributions](#roadmap-and-contributions)
-- [License](#license)
+```sh
+cargo run --release -- app.db --atomic -f examples/embedded.sql
+cargo run --release -- app.db -e "SELECT COUNT(*) FROM projects"
+cargo run --example disk -- example.db
+```
 
 ## Build and run
 
-Requires Rust 1.89 or newer and Cargo.
-
 ```sh
 cargo build --release
-cargo run --release -- --help
-cargo run --release -- app.db
+cargo run -- --help
+cargo install --path . --bin rusql
 ```
 
-The compiled program is `target/release/rusql`. Omitting the database path creates an in-memory database. Install locally with `cargo install --path .`.
+A database path is required. Persistent storage currently requires Unix directory sync. Windows builds retain parser, value, reference-engine and storage-format tests; persistent execution there is explicitly unsupported.
 
-Run SQL directly, from a file, or from stdin:
+Run UTF-8 SQL with `-e`, `-f FILE`, `-f -` or piped stdin:
 
 ```sh
-cargo run --release -- -e "SELECT 2 + 3 AS answer;"
-cargo run --release -- app.db -f examples/demo.sql
-printf 'SELECT COUNT(*) FROM users;\n' | target/release/rusql app.db
+printf 'SELECT 2 + 3 AS answer;\n' | target/release/rusql app.db
+target/release/rusql app.db --cache-pages 32 --sort-bytes 1048576 -f workload.sql
 ```
 
-`-f -` reads stdin. Scripts print results without prompts, stop on the first error, and return a nonzero exit code. Separate statements with `;`; the final semicolon is optional. A script that leaves a transaction open fails instead of reporting success. Prior committed statements remain committed; wrap writes in `BEGIN`/`COMMIT` for one transaction.
+The runner buffers one bounded statement at a time and streams SELECT output. A script can exceed the statement byte limit. It stops on the first error and returns a nonzero status. Prior committed statements remain committed. `--atomic` stages the entire script in one disk transaction and withholds output in a disk spool until commit; transaction-control statements are rejected in that mode. An unclosed explicit transaction rolls back at EOF.
 
-## SQL example
-
-```sql
-CREATE TABLE users (
-    id INTEGER PRIMARY KEY,
-    name TEXT NOT NULL,
-    active BOOLEAN DEFAULT TRUE
-);
-BEGIN;
-INSERT INTO users (id, name) VALUES (1, 'Ada'), (2, 'Linus');
-UPDATE users SET active = FALSE WHERE id = 2;
-COMMIT;
-SELECT name FROM users WHERE active = TRUE ORDER BY name;
-```
+`rusql-disk` and `rusql-v2` select the same disk engine. The explicitly named `rusql-memory` and `rusql-memory-v2` runners exercise resident reference implementations.
 
 ## Embedded library
 
-```rust
-use rusql::{Database, QueryResult, Value};
+```rust,no_run
+use rusql::{Database, DatabaseResult, Value};
 
-fn main() -> rusql::Result<()> {
-    let mut db = Database::new(); // or Database::open("app.db")?
-    let results = db.execute_atomic(
-        "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT);
-         INSERT INTO t VALUES (1, 'Ada');
-         SELECT name FROM t WHERE id = 1;"
+fn main() -> DatabaseResult<()> {
+    let mut db = Database::open("app.db")?;
+    db.execute_atomic(
+        "CREATE TABLE readings(id INT PRIMARY KEY, note TEXT);
+         INSERT INTO readings VALUES(1, 'Ada');"
     )?;
-    if let Some(QueryResult::Select { rows, .. }) = results.last() {
-        assert_eq!(rows[0][0], Value::Text("Ada".into()));
+    let insert = db.prepare("INSERT INTO readings VALUES(?,?)")?;
+    db.execute_prepared(&insert, &[Value::Integer(2), Value::Text("Linus".into())])?;
+    for row in db.query_params("SELECT note FROM readings WHERE id >= ? ORDER BY id", &[Value::Integer(1)])? {
+        println!("{:?}", row?);
     }
+    let before = db.snapshot()?;
+    db.execute_sql("UPDATE readings SET note='updated' WHERE id=1")?;
+    // This snapshot still reads the earlier committed root.
+    assert_eq!(before.resident_row_count(), 0);
+    db.checkpoint()?;
     Ok(())
 }
 ```
 
-`execute_sql` executes a parsed batch sequentially. `execute_atomic` either publishes the entire batch or leaves the prior state intact, writes the file once, and rejects transaction-control statements. Inside an existing transaction it restores the prior transaction state if the batch fails. `begin`, `commit`, and `rollback` are also available as Rust methods.
+`Database`, `DiskDatabase` and `v2::Database` name the same disk engine. `DatabaseOptions`, `DatabaseError` and `DatabaseResult` expose its configuration and error types. `MemoryDatabase` and `v2::MemoryDatabase` are explicit resident reference engines used by SQL equivalence and format tests; disk execution never falls back to them.
 
-A failed file-backed autocommit write leaves memory and the previous file unchanged. A failed commit keeps the transaction active for retry or rollback. `SELECT` and read-only commits perform no writes. Explicit `save` and `save_as` save the **committed** catalog; pending transaction changes require `commit`.
+`connect()` shares the coordinator with another connection. One writer operates on a private copy-on-write root while immutable snapshots keep their earlier roots. `begin`, `commit`, `rollback` and `execute_atomic` use root savepoints instead of copying table rows. `bulk_insert` consumes a fallible row iterator. Table, column and row identities survive updates, schema changes, checkpoint and reopen.
 
-## Parameters and prepared statements
+`query`, `query_params`, `query_named`, `query_prepared` and `query_prepared_named` return owned fallible row iterators. A blocking query can spool before its first row, while keeping RAM bounded. `Snapshot::query_cursor` adapts these rows to the bounded column-batch interface. Cancellation remains shared during execution and cursor consumption.
 
-Bind Rust `Value`s without interpolating them into SQL. A prepared handle owns
-shared, immutable syntax; it does not borrow a database and can be cloned or used
-with another database. Schema names and constraints are resolved on every
-execution, including after DDL and rollback. Preparation accepts exactly one
-nonempty statement (a trailing semicolon is allowed); it does not validate schema.
+`execute_sql`, `execute_prepared`, `execute_atomic` and `row_ids` deliberately collect their **returned output**. Use cursors when output itself is large. SQL source tables and intermediate relations still stay on disk.
 
-```rust
-use rusql::{Database, QueryResult, Value};
+## Parameters
 
-fn main() -> rusql::Result<()> {
-    let mut db = Database::new();
-    db.execute_sql("CREATE TABLE files (id INTEGER PRIMARY KEY, payload BLOB);")?;
-    let insert = db.prepare("INSERT INTO files VALUES (?1, ?2)")?;
-    db.execute_prepared(&insert, &[Value::Integer(1), Value::Blob(vec![0, 255])])?;
-    let find = db.prepare_cached("SELECT payload FROM files WHERE id = :id")?;
-    assert_eq!(find.parameter_count(), 1);
-    assert_eq!(find.parameter_name(1), Some(":id"));
-    assert_eq!(find.parameter_index(":id"), Some(1));
-    let QueryResult::Select { rows, .. } =
-        db.execute_prepared_named(&find, &[(":id", Value::Integer(1))])?
-    else { panic!("expected SELECT") };
-    assert_eq!(rows, vec![vec![Value::Blob(vec![0, 255])]]);
-    Ok(())
-}
-```
+Prepare one statement, then supply Rust `Value`s without SQL interpolation. Handles own immutable syntax and can be reused across connections. Names and constraints bind against the current snapshot on every execution.
 
-For repeated INSERT and SELECT with changing positional/named values and binary
-data, run `cargo run --example prepared` ([source](examples/prepared.rs)).
-
-| Method | Behavior |
-| --- | --- |
-| `prepare(&self, sql)` | Parse one statement without populating the cache |
-| `prepare_cached(&mut self, sql)` | Reuse or cache parsed syntax for exact SQL text |
-| `execute_prepared(&mut self, &handle, &[Value])` | Execute using positional slots; returns one `QueryResult` |
-| `execute_prepared_named(&mut self, &handle, &[(&str, Value)])` | Execute using exact parameter names; returns one `QueryResult` |
-| `execute_params(&mut self, sql, &[Value])` / `execute_named(&mut self, sql, &[(&str, Value)])` | Cached preparation followed by bound execution of one statement |
-| `set_statement_cache_capacity(&mut self, usize)` | Change entry limit and immediately evict excess entries; zero disables caching |
-| `clear_statement_cache(&mut self)` | Remove all cached entries |
-
-Placeholder rules:
-
-- `?` allocates the next slot after the highest allocated index. `?NNN` selects
-  that explicit 1-based slot, with leading zeroes allowed. Indices must be
-  1 through 32,766; zero, overflow and larger indices are errors.
-- `:name`, `@name`, `$name` allocate the next slot; repeated identical names share
-  it. Names are case-sensitive and include the prefix: `:x`, `@x`, `$x` and `:X`
-  are distinct. A name starts with an alphabetic character or `_`, followed by
-  alphanumeric characters, `_` or `$` (Unicode letters/digits are accepted).
-- `parameter_count()` is the highest slot index, including unused sparse gaps.
-  Positional values must fill every slot through that index, including gaps
-  (use `Value::Null` for unused gaps). Named execution requires every **used**
-  slot to have a name; an anonymous/numbered-only slot requires positional use.
-- `parameter_name(index)` and `parameter_index(name)` are 1-based and return
-  `None` for invalid/unknown indices or names. Anonymous, numbered-only and gap
-  slots have no name. A later numbered alias preserves an existing name:
-  `:x, ?1` has count 1 and name `:x`; `?1, ?01` has count 1 and no name.
-  Name lookup includes exact prefix and case; numbered tokens are not names.
-- Missing, extra, unknown and duplicate bindings fail before execution or
-  mutation. Explicit NULL is a supplied value. Quoted text and comments do not
-  allocate slots. All parameters are checked, including skipped branches and
-  empty-table queries. Legacy `execute_sql`/`execute_atomic` reject unbound
-  parameters across the entire batch before running its first statement.
-- Parameters are value expressions, including predicates, projections,
-  arithmetic, JOIN ON, aggregate arguments, INSERT/UPDATE values and LIMIT/OFFSET.
-  They cannot replace identifiers, types or DDL defaults. Slot identity governs
-  expression equality (`?1` equals `?01`); projection labels retain their SQL
-  spelling across executions. An integer bound to `ORDER BY ?` stays a value
-  expression, rather than becoming an ordinal position.
-
-The per-database LRU cache defaults to **32 entries** and has a fixed **1 MiB
-aggregate SQL-text byte budget**, even if the entry capacity is raised. Larger
-valid statements execute uncached, subject to `Limits.max_sql_bytes`. SQL text is
-an exact key (including whitespace/case/comments). Only the AST and metadata are
-cached: no bound values, schema bindings, executable plans or results. Schema or
-binding errors are checked on execution, so a cached AST is no guarantee of a
-successful execution. Eviction/clearing does not invalidate live handles. The SQL
-byte budget does not bound all AST memory or handles retained by callers.
-
-## Binary values
-
-Declare `BLOB`, use `Value::Blob(Vec<u8>)`, or write an adjacent `X'...'`/`x'...'`
-hex literal. Hex digits are case-insensitive; odd-length and nonhex literals fail
-before execution. `X''`, NULL and empty TEXT are distinct.
-
-```sql
-CREATE TABLE assets (id INTEGER PRIMARY KEY, data BLOB DEFAULT X'00FF');
-INSERT INTO assets (id) VALUES (1);
-SELECT TYPEOF(data), LENGTH(data), SUBSTR(data, 2, 1) FROM assets;
--- blob, 2, X'FF'
-SELECT CAST('hello' AS BLOB), CAST(X'6869' AS TEXT);
-```
-
-BLOB column assignment accepts only BLOB or NULL; implicit text/numeric/boolean
-conversion is rejected. TEXT columns also reject BLOB without an explicit CAST.
-`CAST(TEXT AS BLOB)` encodes UTF-8; `CAST(BLOB AS TEXT)` validates UTF-8 and errors
-on invalid bytes. BLOB-to-numeric/boolean casts are errors. `TYPEOF` returns
-`blob`; `LENGTH` (and its aliases) counts bytes; `SUBSTR`/`SUBSTRING` slices bytes
-using the same 1-based/negative-start rules as text. Text transformations, LIKE,
-concatenation and arithmetic reject binary operands. Comparisons, grouping,
-DISTINCT, MIN/MAX, NULL-handling functions, defaults, constraints and indexes
-support binary values. Binary ordering is lexicographic by byte, with its own
-type rank after TEXT; equality, ordering and hashing agree.
-
-Shell/schema output and the infallible `Value::to_text()` render canonical
-uppercase `X'HEX'` diagnostic literals. This rendering is not an implicit SQL
-text cast. Storage retains the exact `RUSQL` header and existing records, adding
-an `x` value tag with validated hex (written lowercase). Existing files remain
-readable; binary data including zero bytes and invalid UTF-8 round trips exactly.
-Schema export emits replayable BLOB declarations and hex defaults. **Older readers
-cannot read files containing BLOB column types or `x` values** and reject them;
-this is not SQLite file compatibility. New `Value::Blob`, `DataType::Blob`,
-parameter AST/token and BLOB token variants may require downstream exhaustive
-matches to be updated.
+- `?` allocates the next slot; `?NNN` selects a 1-based slot through 32,766. Positional bindings fill sparse gaps with a supplied value, such as `Value::Null`.
+- `:name`, `@name` and `$name` use exact, case-sensitive prefixed names. Repeated identical names share a slot.
+- `execute_prepared_named` and `query_prepared_named` take `&[(&str, Value)]`. Missing, duplicate, unknown and extra parameters fail before mutation.
+- `parameter_count`, `parameter_name` and `parameter_index` describe slots. Parameters replace values, including LIMIT/OFFSET expressions; they cannot replace identifiers or DDL defaults.
+- `execute_sql` and `execute_atomic` preflight unbound parameters across the complete supplied batch before its first statement.
 
 ## Supported dialect
 
 | Area | Supported |
 | --- | --- |
-| Types | INTEGER (signed 64-bit), REAL (64-bit float), TEXT, BOOLEAN, BLOB, NULL |
-| Schema | CREATE/DROP TABLE, IF [NOT] EXISTS, ALTER TABLE RENAME / ADD COLUMN / DROP COLUMN, column PRIMARY KEY / UNIQUE / NOT NULL / constant DEFAULT |
-| Indexes | CREATE [UNIQUE] INDEX, DROP INDEX [IF EXISTS], multiple columns, automatic PK/UNIQUE indexes |
-| Writes | Multirow INSERT VALUES, UPDATE, DELETE; constraints checked before mutation |
-| Queries | SELECT, aliases, `*` / `table.*`, DISTINCT, WHERE, INNER/LEFT/CROSS JOIN, GROUP BY, HAVING, ORDER BY ASC/DESC, LIMIT/OFFSET |
-| Expressions | Arithmetic, comparison, AND/OR/NOT with three-valued NULL logic, concatenation `\|\|`, IS [NOT] NULL, [NOT] BETWEEN/IN/LIKE, CASE, CAST |
-| Aggregates | COUNT, SUM, AVG, MIN, MAX; DISTINCT arguments, COUNT(*) |
-| Functions | COALESCE, IFNULL, NULLIF, TYPEOF; LOWER/UPPER/LENGTH/CHAR_LENGTH/LEN, TRIM/LTRIM/RTRIM, SUBSTR/SUBSTRING, REPLACE, CONCAT; ABS, FLOOR/CEIL/CEILING, ROUND, SQRT, POWER/POW |
-| Comments | `--` line comments, nested `/* block comments */` |
+| Types | signed 64-bit INTEGER, 64-bit REAL, TEXT, BOOLEAN, BLOB, NULL |
+| Schema | CREATE/DROP TABLE, IF [NOT] EXISTS; ALTER RENAME, ADD/DROP COLUMN or named CONSTRAINT |
+| Constraints | column/composite PRIMARY KEY and UNIQUE; NOT NULL, constant DEFAULT, CHECK, FOREIGN KEY |
+| Indexes | CREATE [UNIQUE] INDEX, DROP INDEX [IF EXISTS], composite equality keys |
+| Writes | multirow INSERT VALUES, INSERT SELECT, UPDATE, DELETE; correlated subqueries and WITH |
+| Queries | SELECT, aliases, `*` / `table.*`, DISTINCT, WHERE, INNER/LEFT/CROSS JOIN, GROUP BY/HAVING, ORDER BY, LIMIT/OFFSET |
+| Composition | UNION / UNION ALL, nonrecursive CTEs, nonlateral derived sources, scalar / EXISTS / IN subqueries with correlation |
+| Expressions | arithmetic, comparison, three-valued AND/OR/NOT, concatenation, IS NULL, BETWEEN/IN/LIKE, CASE, CAST |
+| Aggregates | COUNT, SUM, AVG, MIN, MAX; DISTINCT arguments and COUNT(*) |
+| Functions | COALESCE/IFNULL/NULLIF/TYPEOF; text case/length/trim/substring/replace/concat; ABS/FLOOR/CEIL/ROUND/SQRT/POWER |
 | Transactions | BEGIN / START TRANSACTION, COMMIT / END, ROLLBACK |
+| Comments | line comments and nested block comments |
 
-Parser recursion is limited to 64 levels and expression trees to depth 128; larger expressions return an error. SQL batches default to a 16 MiB byte limit; row count is not limited by these depth guards.
-
-Names are ASCII case-insensitive, including quoted names; double quotes and backticks quote identifiers. Strings use single quotes, with doubled quotes for escaping (`'it''s'`). SQL NULL propagates through comparisons; WHERE keeps only true results. Boolean contexts also accept numeric/text truthiness. AND/OR, CASE, COALESCE and IFNULL evaluate only necessary branches. Unknown columns, invalid functions, nested aggregates and ungrouped aggregate projections fail even when input tables are empty.
-
-Indexes accelerate equality predicates, including conjunctions and full composite keys. Single-column indexes also restrict `<`, `<=`, `>` and `>=` predicates (either operand order, literals or bound parameters) to their key range. OR can use index candidates when both branches are indexable; complete predicates are still checked. ORDER BY with LIMIT selects a stable best subset before sorting it, retaining at most OFFSET + LIMIT sort entries. Join indexes and a cost-based optimizer are not implemented. Results have no guaranteed ordering without ORDER BY. NULL sorts first ascending, last descending. Numeric equality avoids rounding large INTEGER values to REAL; signed zero compares equal, and NaN values form one stable collection key.
-
-Unsupported syntax returns an error: subqueries, UNION, CTEs, foreign keys, CHECK, table-level/composite PRIMARY KEY, autoincrement, type lengths/precision (such as VARCHAR(20)), window functions, ORDER BY ordinal positions, GROUP BY aliases and ORDER BY expressions outside a DISTINCT select list. This is a deliberately bounded dialect, not a SQLite/PostgreSQL replacement or a claim of Turso parity.
-
-## Schema changes
+Names are ASCII case-insensitive, including quoted names. Strings use single quotes with doubled quotes for escaping; identifiers use double quotes or backticks. NULL comparisons remain unknown; WHERE keeps true values. Lazy boolean/CASE/NULL functions evaluate necessary branches. Binding errors still surface on empty inputs. Results require ORDER BY for a defined order. Numeric comparisons preserve large integers, signed-zero equality and consistent NaN collection keys.
 
 ```sql
-ALTER TABLE users ADD COLUMN email TEXT;
-CREATE UNIQUE INDEX users_email ON users (email);
-ALTER TABLE users RENAME COLUMN name TO full_name;
-ALTER TABLE users RENAME TO customers;
-DROP INDEX users_email ON customers;
-ALTER TABLE customers DROP COLUMN email;
+CREATE TABLE users(id INT PRIMARY KEY, name TEXT NOT NULL);
+CREATE TABLE notes(id INT PRIMARY KEY, user_id INT REFERENCES users(id) ON DELETE CASCADE);
+BEGIN;
+INSERT INTO users VALUES(1,'Ada');
+INSERT INTO notes VALUES(10,1);
+COMMIT;
+SELECT u.name,COUNT(n.id) FROM users u LEFT JOIN notes n ON u.id=n.user_id GROUP BY u.name;
 ```
 
-`COLUMN` is optional in ADD, DROP and RENAME COLUMN. Each ALTER statement performs one action. Names and typed constant defaults follow CREATE TABLE rules. Adding a column fills all existing rows with its default, or NULL if absent. A nonempty table needs a non-NULL default for a new NOT NULL column; UNIQUE/PRIMARY KEY backfills must satisfy uniqueness. Only one PRIMARY KEY column is supported.
+Foreign-key actions support NO ACTION, RESTRICT, CASCADE, SET NULL and SET DEFAULT. Cascades are bounded to 64 rounds. Atomic batches defer NO ACTION checking to the final batch state; RESTRICT stays immediate. Statement failures restore their private savepoint. Renames preserve constraint references and stable identities. Cyclic references roundtrip through SQL dump/restore.
 
-You cannot drop the last column, a PRIMARY KEY/UNIQUE column, or a column referenced by any index. Drop user indexes first; constraint removal and CASCADE are not supported. Renames update every indexed column reference. Canonical constraint index names (`table_column_uniq`) follow the renamed table/column; custom index names remain unchanged. A conflicting index name rejects the whole rename.
+Disk indexes use bounded hashed keys plus residual row comparison, including long TEXT/BLOB values. Equality predicates and complete composite keys can use them. General joins and foreign-key checks can perform repeated scans: bounded RAM does not imply constant runtime. The reference engine's range/hash-join/top-k optimizations are separate implementations.
 
-Index names are local to their table. Bare `DROP INDEX name` works when that name resolves to one table; use `ON table` to disambiguate duplicates. `IF EXISTS` tolerates a missing index, but ambiguity and an explicitly missing table remain errors. Dropping an index cannot remove the last single-column unique index backing a PRIMARY KEY/UNIQUE column; a redundant unique backing index permits the drop.
+Unsupported syntax returns an error: recursive CTEs, INTERSECT/EXCEPT, window functions, autoincrement, type precision/length, ORDER BY ordinals, GROUP BY aliases and DISTINCT ordering outside its select list. This is an independently developed dialect, API and file format.
 
-Schema changes participate in BEGIN/COMMIT/ROLLBACK and `execute_atomic`, and use the existing staged file-write guarantees. `schema_text` preserves custom index definitions on replay, including indexes that replace generated constraint indexes. Schema operations stage a copy of the affected table and rebuild its indexes; they are not constant-time on large tables. The file header remains exactly `RUSQL`, with the existing record layout.
+## Binary values and interchange
 
-## Interactive shell
-
-Statements can span lines; quoted/comment semicolons do not terminate them. Completed statements can be pasted together. Pending SQL is executed at EOF. Exiting with an active transaction warns and rolls it back.
-
-| Command | Action |
-| --- | --- |
-| `\help` | Show usage |
-| `\tables` | List tables |
-| `\schema` | Print replayable table/default/index definitions |
-| `\open path` | Open a different database; requires no active transaction |
-| `\save [path]` | Save the committed catalog, optionally change its file path |
-| `\reset` | Clear unfinished SQL |
-| `\q` | Quit |
-
-## Architecture
-
-The database facade coordinates transactions and persistence around the SQL
-execution pipeline:
-
-```mermaid
-flowchart LR
-    SQL["SQL text"] --> Lexer["Lexer"]
-    Lexer --> Parser["Parser"]
-    Parser --> AST["AST"]
-    AST --> Executor["Executor"]
-    Executor --> Results["Query results"]
-    Executor --> Eval["Expression evaluation"]
-    Executor --> Catalog["Catalog and indexes"]
-    Database["Database facade"] --> Executor
-    Database --> Storage["Persistence and file lock"]
-```
-
-### Source map
-
-| File | Responsibility |
-| --- | --- |
-| `src/lib.rs` | Public API and compile-time safety policy |
-| `src/main.rs` | CLI, scripts and interactive shell |
-| `src/lexer.rs` | Tokens, quoted text and comments |
-| `src/parser.rs` | SQL grammar and nesting guards |
-| `src/ast.rs` | Statements and expression nodes |
-| `src/statement.rs` | Owned prepared handles and 1-based parameter metadata |
-| `src/params.rs` | Binding validation and per-execution values |
-| `src/statement_cache.rs` | Exact-text bounded LRU of shared syntax |
-| `src/validate.rs` | Query binding and aggregate validation |
-| `src/exec.rs` | DDL, DML and SELECT execution |
-| `src/eval.rs` | Expressions, functions and SQL NULL semantics |
-| `src/catalog.rs` | Tables, indexes, constraints and file format |
-| `src/schema.rs` | Table migrations and index removal |
-| `src/value.rs` | Values, coercion, ordering and encoding |
-| `src/db.rs` | Transactions, atomic batches, input limits and locks |
-
-Read the [architecture notes](docs/ARCHITECTURE.md) for execution details and
-trade-offs.
-
-## Data model and indexes
-
-- A table stores rows in `Vec<Row>`, with each row a `Vec<Value>`.
-- Indexes map keys to row positions using `BTreeMap<Vec<Value>, Vec<usize>>`.
-- PRIMARY KEY and UNIQUE constraints have backing single-column unique indexes.
-- Unique indexes permit repeated NULL values; PRIMARY KEY also requires NOT NULL.
-- Index maps are derived from table rows and rebuilt when storage is loaded.
-- INSERT and UPDATE maintain changed index entries; DELETE must also maintain row
-  positions as rows are compacted.
-- Indexed candidates always pass through the full predicate, preserving query
-  correctness when only part of a condition is covered by an index.
-
-## Persistence and limits
-
-The file header is exactly `RUSQL`, followed by text records with encoded values and identifiers. Other file headers are rejected. Index maps are derived from rows and rebuilt on load. Invalid records, duplicate metadata and constraint violations are rejected. Files from earlier experimental formats need to be exported with their original executable before importing into this format.
-
-Saves create an exclusive temporary file in the same directory, sync its contents and rename it over the target. New Unix files have mode `0600`; existing file permissions are retained. Parent-directory syncing is best effort after rename. `Database::open` holds an exclusive OS lock on a persistent `.lock` sidecar; competing opens fail immediately. Locks release when the connection drops or its process exits. Do not delete live lock sidecars. There is no pager, WAL or MVCC.
-
-The database and query intermediates fit in memory. BEGIN shares a snapshot until the first write; atomic write batches use copy-on-write catalogs; file-backed autocommit stages a clone and rewrites the entire file for each write. Batch writes in a transaction for better throughput. Joins are nested loops. ORDER BY with LIMIT uses a bounded heap, while source and projected rows remain materialized and all expressions still run. These limits are described further in [the architecture notes](docs/ARCHITECTURE.md).
-
-## Security and concurrency
-
-File-backed connections acquire an exclusive OS sidecar lock before loading the
-catalog. A competing open returns an error; dropping the connection or exiting
-the process releases its lock. Keep database files in a trusted directory and
-never delete a sidecar while connections may be active.
-
-`Limits` configures SQL and storage input bounds. Defaults are **16 MiB per SQL
-batch** and **256 MiB per storage load**. These do not cap total query memory,
-execution time or row count. Files are not encrypted and there is no built-in
-authentication. Multiple concurrent writers and MVCC are not implemented.
-
-`QueryLimits` separately bounds SELECT source growth: defaults allow **100,000
-rows and 64 MiB of value payload per source/join stage**, plus **1,000,000
-attempted join pairs per SELECT**, including pairs rejected by ON. Set limits with
-`db.set_query_limits(QueryLimits { max_intermediate_bytes: 8 * 1024 * 1024, ..Default::default() })`.
-They apply to SQL, direct ASTs, prepared statements and atomic batches; exhaustion
-returns an error and preserves existing atomic-batch rollback. Each SELECT gets
-a fresh budget. Rows, join pairs and materialized value bytes are bounded;
-elapsed execution time and projected/grouped output are not. See the
-[precise budget contract](docs/HARDENING.md#query-source-budgets).
-
-For thread sharing, use one `Database` behind `Arc<Mutex<Database>>` and retain
-the guard for the complete transaction. See the [security, performance and
-concurrency guide](docs/HARDENING.md) for configuration and the locking contract.
-
-## Benchmarks
-
-Run the included workload on your own machine:
+Use `Value::Blob(Vec<u8>)` or `X'00FF'` literals. BLOB, TEXT, NULL and empty values remain distinct. Binary assignment requires BLOB or NULL; explicit text casts validate UTF-8. Comparisons, grouping, constraints and index candidates support blobs.
 
 ```sh
-cargo run --release --example bench
-cargo run --release --example bench_topk
+rusql app.db --export-csv users users.csv
+rusql app.db --import-csv users input.csv
+rusql app.db --dump backup.sql
+rusql restored.db --restore backup.sql
+rusql app.db --export exact.snapshot
+rusql copied.db --import exact.snapshot
 ```
 
-It exercises inserts, indexed and scanned point lookups, updates, deletes,
-aggregation, sorting, a nested-loop join and file-backed writes. It also compares 2,000 identical
-parameterized PK queries with caching disabled (parse included) against one
-reusable prepared handle on the same 22,000-row dataset. SQL/data generation and
-preparation are outside timing; both loops check every returned row and assert
-identical expected checksums. This is a single elapsed-time observation per path,
-not a distribution, a Turso comparison or a guaranteed prepared speedup. Timing
-depends on the machine, build and workload; historical numbers are not a promise
-of current performance. BEGIN and read-only transactions share catalog snapshots;
-the first write to shared data still copies the catalog. Group file-backed writes
-in one transaction or atomic batch to avoid saving the whole file per statement.
+CSV and SQL APIs accept `Read`/`Write`, process bounded records/statements and allow larger aggregate streams. CSV headers permit reordered/omitted columns; unquoted `\N` means NULL, quoted text preserves that spelling, and blobs use `X'HEX'`. Import and restore roll back on late data or I/O errors. `-` selects stdin/stdout. CLI exports create fresh files and propagate output failures.
 
-`bench_topk` checks the same first ten rows for full ORDER BY and ORDER BY LIMIT
-10 on 20,000 prebuilt rows. It warms both paths, alternates their execution order,
-reports 21 samples plus median/p95, and asserts identical checksums. Query result
-destruction is timed for both paths. This compares execution paths within rusql;
-it does not establish performance against other databases.
+Exact portable export preserves schema, identities, metadata, sequence and REAL bits. SQL/CSV are readable interchange formats with their documented value representation. The explicit streaming importer can also read the project's earlier development formats into a fresh destination. It preserves the source and marks interrupted destinations incomplete. See [formats and migration](docs/DISK.md#migration-and-export).
 
-Measured on **2026-12-07**, in memory, on Linux x86_64 with an **Intel Core
-i5-1145G7** (8 logical CPUs available), Rust **1.100.1**, and the release profile
-(`opt-level=3`, LTO, one codegen unit). Both builds ran the same benchmark with
-6 warmup pairs and 21 measured pairs; lower times are better.
+## Persistence and resource bounds
 
-| Query on 20,000 rows | Before median | Before p95 | After median | After p95 |
-| --- | ---: | ---: | ---: | ---: |
-| Full ORDER BY, control | 18.175 ms | 18.882 ms | 18.073 ms | 19.554 ms |
-| Same ORDER BY with LIMIT 10 | 16.074 ms | 17.229 ms | **9.160 ms** | **9.780 ms** |
+Private pages are synced before a fixed-size root journal record is appended and synced. Journal sync decides commit. A later redundant-manifest failure preserves the committed receipt and fences writes until reopen. Ambiguous journal failures report `OutcomeUnknown`; callers must reopen and reconcile instead of assuming rollback. Recovery streams descriptors without reconstructing all rows. Checkpoint rotates root metadata instead of serializing the database.
 
-For the **same LIMIT 10 query**, median latency fell **43.0%** in this run
-(before/after ratio **1.75×**). The baseline is `13d53bd`; the optimized engine is
-`b8773fc`. Both produced identical first-ten results and accumulated checksums
-(`11840266464162558918`). The baseline uses the same benchmark source as the
-optimized revision. These are single-host observations without CPU pinning;
-performance depends on the workload and environment.
+Keep the root journal, `.pages` and `.checkpoint` files together. Use export for a consistent backup. The page file is append-only; rollback, update and delete can leave unreachable pages. Online reclamation is future work; export/import copies live data to a fresh destination with bounded RAM.
 
-See the [benchmark record and raw samples](docs/benchmarks/2026-12-07-topk.md)
-for exact revisions, timing boundaries and reproduction instructions.
+RAM contains bounded schema/metadata, configured cache pages, sort runs/merge readers and individual decoded records. A single record must fit its record limit. Aggregate database size does not determine resident memory. `Database::default_options()` lifts total intermediate relation quotas for disk execution; explicitly lower logical quotas still apply. Work, output, SQL, metadata and per-value limits remain independent. Query collectors enforce output limits; streaming APIs permit larger output.
 
-## Development
+Set `RUSQL_TEMP_DIR` to an existing trusted directory on a disk filesystem if the host default is tmpfs. Scratch leases clean up on normal completion/error/drop; abrupt process exit may leave scratch for offline cleanup. Files are not encrypted; advisory locking assumes cooperating processes and trusted paths. Connected snapshots and writers share one coordinator; independent processes cannot concurrently open the same database for writing.
+
+## Source map and development
+
+| Module | Responsibility |
+| --- | --- |
+| `v2/disk` | primary SQL API, schema-only state, private roots, DML and constraints |
+| `v2/disk_store` | durable root descriptors, lazy reopen, checkpoint and commit outcomes |
+| `storage/pager` | immutable pages, overflow values, cache and range cursors |
+| `v2/disk_query`, `v2/spill` | disk relations, joins, grouping, sorting and deduplication |
+| `v2/disk_migration`, `v2/disk_interchange` | streamed portable/format import, CSV and SQL |
+| `lexer`, `parser`, `ast`, `statement`, `params` | bounded parsing and reusable bound syntax |
+| `eval`, `validate`, `schema`, `value` | shared SQL semantics and schema rules |
+| `db`, `query`, resident v2 adapter | explicit reference engines and shared batch tools |
 
 ```sh
 cargo fmt --all -- --check
@@ -430,36 +156,10 @@ cargo test --all-targets
 cargo test --doc
 cargo test --release --all-targets
 cargo +1.89.0 check --all-targets
-cargo run --example prepared
-cargo run --release --example bench
 ```
 
-The published source includes unit tests for bounded ordering, statement caching,
-transaction snapshots and shell parsing, plus executable documentation examples.
-CI runs formatting, Clippy and these tests on Linux, macOS and Windows.
+[VALIDATION.md](docs/VALIDATION.md) and [the delivery ledger](docs/orchestration/STATE.md) distinguish fresh combined checks from historical evidence. [The disk acceptance contract](docs/orchestration/disk-acceptance.md) defines hard-memory, crash and correctness requirements. Optional crates under `experimental/` cover bounded acceleration, durable BwTree, Linux io_uring and constrained replication; their evidence and scope are separate from the core's zero-dependency claim.
 
-[CHANGELOG.md](CHANGELOG.md) records the improvements, and [the roadmap](docs/ROADMAP.md) describes the remaining work.
+Historical reference-engine timing records remain under [docs/benchmarks](docs/benchmarks/2026-12-07-topk.md); they do not establish disk-engine performance. [ROADMAP.md](docs/ROADMAP.md), [CHANGELOG.md](CHANGELOG.md) and [architecture notes](docs/ARCHITECTURE.md) track implementation and remaining operational limits.
 
-## Roadmap and contributions
-
-See the [roadmap](docs/ROADMAP.md) for planned work and current boundaries, and
-[CHANGELOG.md](CHANGELOG.md) for changes already delivered.
-
-Bug reports, regression tests, SQL improvements, benchmarks and documentation
-contributions are welcome through [issues](https://github.com/TheHamiX/RUSQL/issues)
-and pull requests. Include a reproducible SQL example and expected behavior when
-reporting a bug. You can also [sponsor the project](https://github.com/sponsors/TheHamiX).
-
-## License
-
-Licensed under GPL-3.0-only; see [LICENSE](LICENSE).
-
----
-
-<div align="center">
-
-*Built with 🦀 in Rust, from SQL text to durable data.*
-
-</div>
-
-See [Security, performance and concurrency](docs/HARDENING.md) for configurable input limits, file ownership, thread sharing and remaining resource limits.
+Bug reports and reproducible test cases are welcome through [issues](https://github.com/TheHamiX/RUSQL/issues) and pull requests. Licensed under [GPL-3.0-only](LICENSE).

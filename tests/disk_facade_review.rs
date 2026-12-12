@@ -1,0 +1,176 @@
+#![cfg(unix)]
+
+use rusql::v2::disk::Database;
+use rusql::{QueryResult, Value};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+struct Temp(PathBuf);
+impl Temp {
+    fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "rusql-disk-facade-review-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+    fn file(&self) -> PathBuf {
+        self.0.join("db")
+    }
+}
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn failed_autocommit_encoding_discards_private_schema_and_releases_writer() {
+    for atomic in [false, true] {
+        let temp = Temp::new();
+        let mut options = Database::default_options();
+        options.max_wal_payload_bytes = 1;
+        let mut db = Database::open_with_options(temp.file(), options).unwrap();
+        let mut other = db.connect().unwrap();
+        let sequence = db.snapshot().unwrap().commit_seq();
+        let result = if atomic {
+            db.execute_atomic("CREATE TABLE hidden(n INT)")
+        } else {
+            db.execute_sql("CREATE TABLE hidden(n INT)")
+        };
+        assert!(result.is_err());
+        assert!(!db.in_transaction(), "atomic={atomic}");
+        assert!(db.query("SELECT * FROM hidden").is_err());
+        assert_eq!(db.snapshot().unwrap().commit_seq(), sequence);
+        other.begin().unwrap();
+        other.rollback().unwrap();
+    }
+}
+
+#[test]
+fn failed_bulk_autocommit_encoding_discards_private_rows_and_releases_writer() {
+    let temp = Temp::new();
+    {
+        let mut db = Database::open(temp.file()).unwrap();
+        db.execute_sql("CREATE TABLE t(n INT)").unwrap();
+    }
+    let mut options = Database::default_options();
+    options.max_wal_payload_bytes = 1;
+    let mut db = Database::open_with_options(temp.file(), options).unwrap();
+    let mut other = db.connect().unwrap();
+    assert!(db
+        .bulk_insert("t", &[], [Ok(vec![Value::Integer(7)])])
+        .is_err());
+    assert!(!db.in_transaction());
+    assert!(db.query("SELECT * FROM t").unwrap().next().is_none());
+    other.begin().unwrap();
+    other.rollback().unwrap();
+}
+
+#[test]
+fn explicit_commit_encoding_error_keeps_transaction_available_for_rollback() {
+    let temp = Temp::new();
+    let mut options = Database::default_options();
+    options.max_wal_payload_bytes = 1;
+    let mut db = Database::open_with_options(temp.file(), options).unwrap();
+    db.begin().unwrap();
+    db.execute_sql("CREATE TABLE pending(n INT)").unwrap();
+    assert!(db.commit().is_err());
+    assert!(db.in_transaction());
+    assert!(db.query("SELECT * FROM pending").is_ok());
+    db.rollback().unwrap();
+    assert!(db.query("SELECT * FROM pending").is_err());
+}
+
+#[test]
+fn parameter_and_cross_connection_prepared_routes_obey_sql_size_limit() {
+    let temp = Temp::new();
+    let mut options = Database::default_options();
+    options.limits.max_sql_bytes = 8;
+    let mut db = Database::open_with_options(temp.file(), options).unwrap();
+    let sql = "SELECT 123456789 AS result";
+    assert!(db.prepare(sql).is_err());
+    assert!(db.execute_sql(sql).is_err());
+    assert!(db.execute_params(sql, &[]).is_err());
+    let prepared = rusql::MemoryDatabase::new().prepare(sql).unwrap();
+    assert!(db.execute_prepared(&prepared, &[]).is_err());
+    assert_eq!(
+        db.execute_params("SELECT 1", &[]).unwrap(),
+        QueryResult::Select {
+            columns: vec!["1".into()],
+            rows: vec![vec![Value::Integer(1)]]
+        }
+    );
+}
+
+#[test]
+fn cancellation_rejects_empty_mutations_without_opening_a_transaction() {
+    let temp = Temp::new();
+    let options = Database::default_options();
+    let cancellation = options.cancellation.clone();
+    let mut db = Database::open_with_options(temp.file(), options).unwrap();
+    db.execute_sql("CREATE TABLE empty(n INT)").unwrap();
+    let sequence = db.snapshot().unwrap().commit_seq();
+    cancellation.cancel();
+    for sql in ["DELETE FROM empty", "UPDATE empty SET n=1"] {
+        assert!(db.execute_sql(sql).is_err(), "{sql}");
+        assert!(!db.in_transaction());
+        assert_eq!(db.snapshot().unwrap().commit_seq(), sequence);
+    }
+    assert!(db.bulk_insert("empty", &[], []).is_err());
+    assert!(!db.in_transaction());
+    assert_eq!(db.snapshot().unwrap().commit_seq(), sequence);
+    cancellation.reset();
+    db.execute_sql("INSERT INTO empty VALUES(7)").unwrap();
+}
+
+#[test]
+fn cancelled_explicit_commit_can_be_rolled_back_and_empty_reads_obey_control() {
+    let temp = Temp::new();
+    let options = Database::default_options();
+    let cancellation = options.cancellation.clone();
+    let mut db = Database::open_with_options(temp.file(), options).unwrap();
+    db.begin().unwrap();
+    db.execute_sql("CREATE TABLE pending(n INT)").unwrap();
+    cancellation.cancel();
+    assert!(db.commit().is_err());
+    assert!(db.in_transaction());
+    assert!(db.query("SELECT * FROM pending").is_err());
+    db.rollback().unwrap();
+    assert!(!db.in_transaction());
+    cancellation.reset();
+    assert!(db.query("SELECT * FROM pending").is_err());
+    db.execute_sql("CREATE TABLE empty(n INT)").unwrap();
+    cancellation.cancel();
+    assert!(db.execute_sql("SELECT * FROM empty").is_err());
+    assert!(db.query("SELECT * FROM empty").is_err());
+    cancellation.reset();
+    assert!(db.query("SELECT * FROM empty").unwrap().next().is_none());
+}
+
+#[test]
+fn read_only_atomic_and_pinned_snapshot_do_not_admit_writer_or_revalidate_rows() {
+    let temp = Temp::new();
+    {
+        let mut db = Database::open(temp.file()).unwrap();
+        db.execute_sql("CREATE TABLE t(n INT PRIMARY KEY)").unwrap();
+        db.bulk_insert("t", &[], (0..100).map(|n| Ok(vec![Value::Integer(n)])))
+            .unwrap();
+    }
+    let mut options = Database::default_options();
+    options.execution_limits.max_work_steps = 20;
+    let mut reader = Database::open_with_options(temp.file(), options).unwrap();
+    let pinned = reader.snapshot().unwrap();
+    let sequence = pinned.commit_seq();
+    let mut writer = reader.connect().unwrap();
+    writer.begin().unwrap();
+    assert!(reader.execute_atomic("SELECT 1; SELECT 2").is_ok());
+    assert!(!reader.in_transaction());
+    assert!(writer.in_transaction());
+    assert_eq!(reader.snapshot().unwrap().commit_seq(), sequence);
+    assert_eq!(pinned.commit_seq(), sequence);
+    writer.rollback().unwrap();
+}

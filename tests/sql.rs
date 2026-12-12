@@ -1,4 +1,4 @@
-use rusql::{Database, QueryResult, Value};
+use rusql::{MemoryDatabase as Database, QueryResult, Value};
 
 fn select(db: &mut Database, sql: &str) -> (Vec<String>, Vec<Vec<Value>>) {
     let results = db.execute_sql(sql).expect("query should succeed");

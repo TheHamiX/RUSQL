@@ -1,0 +1,1229 @@
+//! Bounded-cache immutable-page ordered map. Each published root is a snapshot.
+//!
+//! This is the portable reference store, not a replacement for the legacy SQL
+//! catalog. Writes copy the search path, split by encoded byte size, sync data,
+//! and only then replace a checksummed root manifest. Deletes are tombstones.
+use super::io::{read_exact_at, write_all_at, FileIo, IoBackend};
+use super::wal::{
+    atomic_replace, atomic_replace_with, checksum, reject_file_alias, sidecar, sync_directory,
+    IoFactory, ReplaceBarrier, StorageError, StorageErrorKind, StorageResult,
+};
+use crate::Value;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+const PAGE: usize = 4096;
+const PAYLOAD: usize = PAGE - 48;
+type Key = Vec<Value>;
+type PageId = u64;
+/// Per-store barriers for process-kill and I/O-failure testing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PagerBarrier {
+    BeforePageWrite,
+    AfterPageWrite,
+    BeforeDataSync,
+    AfterDataSync,
+    BeforeRootPublish,
+    Root(ReplaceBarrier),
+    AfterRootPublish,
+}
+pub type PagerObserver = Arc<dyn Fn(PagerBarrier) -> io::Result<()> + Send + Sync>;
+#[derive(Debug, Clone, Copy)]
+pub struct PagerOptions {
+    pub cache_pages: usize,
+    pub max_value_bytes: usize,
+}
+impl Default for PagerOptions {
+    fn default() -> Self {
+        Self {
+            cache_pages: 64,
+            max_value_bytes: 16 * 1024 * 1024,
+        }
+    }
+}
+#[derive(Clone)]
+struct ValueRef {
+    page: PageId,
+    len: u64,
+    deleted: bool,
+}
+#[derive(Clone)]
+enum Node {
+    Leaf(Vec<(Key, ValueRef)>),
+    Branch(Vec<(Key, PageId)>),
+}
+struct Inner {
+    file: File,
+    backend: Box<dyn IoBackend + Send>,
+    factory: IoFactory,
+    observer: Option<PagerObserver>,
+    lock: File,
+    cache: BTreeMap<PageId, (Arc<[u8; PAGE]>, u64)>,
+    tick: u64,
+    options: PagerOptions,
+    path: PathBuf,
+    id: [u8; 16],
+    shadow_failed: bool,
+}
+impl Drop for Inner {
+    fn drop(&mut self) {
+        let _ = self.lock.unlock();
+    }
+}
+pub struct PagedMap {
+    inner: Arc<Mutex<Inner>>,
+    root: PageId,
+    seq: u64,
+    lsn: u64,
+    poisoned: bool,
+}
+#[derive(Clone)]
+pub struct PagedSnapshot {
+    inner: Arc<Mutex<Inner>>,
+    root: PageId,
+    pub commit_seq: u64,
+    lsn: u64,
+}
+pub struct RangeCursor {
+    snapshot: PagedSnapshot,
+    stack: Vec<(PageId, usize)>,
+    pending: VecDeque<(Key, ValueRef)>,
+    lower: Option<Key>,
+    upper: Option<Key>,
+    failed: bool,
+}
+/// An immutable root in this page file. Disk transactions journal this small
+/// descriptor only after all pages reachable from it have been synced.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PagerRoot {
+    pub id: [u8; 16],
+    pub root: u64,
+    pub generation: u64,
+    pub lsn: u64,
+}
+
+/// Private shadow root. Each edit appends immutable pages but does not publish
+/// a manifest or retain a transaction-size in-memory change list.
+pub(crate) struct PagerWrite {
+    inner: Arc<Mutex<Inner>>,
+    base: PagerRoot,
+    current: PagerRoot,
+    failed: bool,
+    identity: Arc<()>,
+}
+
+#[derive(Clone)]
+pub(crate) struct PagerSavepoint {
+    identity: Arc<()>,
+    root: PagerRoot,
+}
+fn err(kind: StorageErrorKind, text: impl Into<String>) -> StorageError {
+    StorageError::new(kind, text)
+}
+fn corrupt(text: &str) -> StorageError {
+    err(StorageErrorKind::Corruption, text)
+}
+impl PagedMap {
+    pub fn open(path: &Path, options: PagerOptions) -> StorageResult<Self> {
+        Self::open_mode(path, options, false)
+    }
+    /// Exclusively create a store while holding the destination owner lock.
+    pub fn create_new(path: &Path, options: PagerOptions) -> StorageResult<Self> {
+        Self::open_mode(path, options, true)
+    }
+    fn open_mode(path: &Path, options: PagerOptions, exclusive: bool) -> StorageResult<Self> {
+        Self::open_mode_root(path, options, exclusive, false, None)
+    }
+    pub(crate) fn open_shadow(
+        path: &Path,
+        options: PagerOptions,
+        exclusive: bool,
+        root: Option<PagerRoot>,
+    ) -> StorageResult<Self> {
+        Self::open_mode_root(path, options, exclusive, true, root)
+    }
+    fn open_mode_root(
+        path: &Path,
+        options: PagerOptions,
+        exclusive: bool,
+        shadow: bool,
+        authoritative: Option<PagerRoot>,
+    ) -> StorageResult<Self> {
+        ensure_persistent_platform()?;
+        if options.cache_pages == 0 || options.max_value_bytes == 0 {
+            return Err(err(
+                StorageErrorKind::Limit,
+                "pager budgets must be positive",
+            ));
+        }
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."))
+            .canonicalize()?;
+        let path = parent.join(
+            path.file_name()
+                .ok_or_else(|| corrupt("pager filename missing"))?,
+        );
+        for candidate in [&path, &sidecar(&path, ".lock"), &sidecar(&path, ".root")] {
+            if std::fs::symlink_metadata(candidate).is_ok_and(|m| m.file_type().is_symlink()) {
+                return Err(corrupt("pager symlinks are not supported"));
+            }
+        }
+        let lock = private()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(sidecar(&path, ".lock"))?;
+        lock.try_lock()
+            .map_err(|e| err(StorageErrorKind::Busy, e.to_string()))?;
+        let result = (|| {
+            if shadow && authoritative.is_some() && !path.try_exists()? {
+                return Err(corrupt("journal references a missing page file"));
+            }
+            if exclusive && sidecar(&path, ".root").try_exists()? {
+                return Err(err(
+                    StorageErrorKind::NotCommitted,
+                    "root destination already exists",
+                ));
+            }
+            let mut file = match private()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(mut file) => {
+                    let mut h = [0u8; PAGE];
+                    h[..8].copy_from_slice(b"RUSQLPG2");
+                    h[8..12].copy_from_slice(&1u32.to_le_bytes());
+                    h[12..16].copy_from_slice(&(PAGE as u32).to_le_bytes());
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_err(|e| corrupt(&e.to_string()))?
+                        .as_nanos();
+                    h[16..32].copy_from_slice(&now.to_le_bytes());
+                    let crc = checksum(&h[..32]);
+                    h[32..36].copy_from_slice(&crc.to_le_bytes());
+                    file.write_all(&h)?;
+                    file.sync_all()?;
+                    sync_directory(&parent)?;
+                    file
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && !exclusive => {
+                    private().read(true).write(true).open(&path)?
+                }
+                Err(e) => return Err(e.into()),
+            };
+            reject_file_alias(&file)?;
+            file.seek(SeekFrom::Start(0))?;
+            let mut h = [0u8; PAGE];
+            file.read_exact(&mut h)?;
+            if &h[..8] != b"RUSQLPG2"
+                || u32at(&h, 8) != 1
+                || u32at(&h, 12) != PAGE as u32
+                || u32at(&h, 32) != checksum(&h[..32])
+            {
+                return Err(corrupt("invalid page file header"));
+            }
+            let mut id = [0; 16];
+            id.copy_from_slice(&h[16..32]);
+            let length = file.metadata()?.len();
+            if length < PAGE as u64 {
+                return Err(corrupt("truncated page file"));
+            }
+            let (root, seq, lsn) = if shadow {
+                match authoritative {
+                    Some(root) => {
+                        if root.id != id {
+                            return Err(corrupt("journal root belongs to another page file"));
+                        }
+                        (root.root, root.generation, root.lsn)
+                    }
+                    None => (0, 0, 0),
+                }
+            } else {
+                match File::open(sidecar(&path, ".root")) {
+                    Ok(file) => {
+                        let mut m = Vec::with_capacity(53);
+                        file.take(53).read_to_end(&mut m)?;
+                        if m.len() != 52
+                            || &m[..8] != b"RUSQLP2\0"
+                            || m[8..24] != id
+                            || u32at(&m, 48) != checksum(&m[..48])
+                        {
+                            return Err(corrupt("invalid root manifest"));
+                        }
+                        (u64at(&m, 24), u64at(&m, 32), u64at(&m, 40))
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound && length == PAGE as u64 => {
+                        atomic_replace(&sidecar(&path, ".root"), &manifest_bytes(id, 0, 0, 0))?;
+                        (0, 0, 0)
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            };
+            if root != 0
+                && root
+                    .checked_mul(PAGE as u64)
+                    .and_then(|v| v.checked_add(PAGE as u64))
+                    .is_none_or(|v| v > length)
+            {
+                return Err(corrupt("root page outside file"));
+            }
+            if length % PAGE as u64 != 0 {
+                file.set_len(length / PAGE as u64 * PAGE as u64)?;
+                file.sync_all()?;
+            }
+            Ok((file, id, root, seq, lsn))
+        })();
+        match result {
+            Ok((file, id, root, seq, lsn)) => {
+                let factory: IoFactory = Arc::new(|file| Ok(Box::new(FileIo::new(file))));
+                let backend = factory(file.try_clone()?)?;
+                let inner = Inner {
+                    file,
+                    backend,
+                    factory,
+                    observer: None,
+                    lock,
+                    cache: BTreeMap::new(),
+                    tick: 0,
+                    options,
+                    path,
+                    id,
+                    shadow_failed: false,
+                };
+                let db = Self {
+                    inner: Arc::new(Mutex::new(inner)),
+                    root,
+                    seq,
+                    lsn,
+                    poisoned: false,
+                };
+                if root != 0 {
+                    db.snapshot().node(root)?;
+                }
+                Ok(db)
+            }
+            Err(e) => {
+                let _ = lock.unlock();
+                Err(e)
+            }
+        }
+    }
+    /// Offline compaction into a new destination. The source and pinned roots
+    /// remain intact; replacing an open store in place is deliberately forbidden.
+    pub fn vacuum_to(&self, destination: &Path) -> StorageResult<Self> {
+        if destination.exists() {
+            return Err(err(
+                StorageErrorKind::NotCommitted,
+                "vacuum destination already exists",
+            ));
+        }
+        let options = self
+            .inner
+            .lock()
+            .map_err(|_| corrupt("pager lock poisoned"))?
+            .options;
+        let mut output = Self::create_new(destination, options)?;
+        for row in self.snapshot().scan(None, None) {
+            let (key, value) = row?;
+            output.put(key, value, self.lsn, self.lsn)?;
+        }
+        Ok(output)
+    }
+    pub fn set_backend_factory(&mut self, factory: IoFactory) -> StorageResult<()> {
+        if self.poisoned {
+            return Err(err(
+                StorageErrorKind::OutcomeUnknown,
+                "pager requires recovery",
+            ));
+        }
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| corrupt("pager lock poisoned"))?;
+        inner.backend = factory(inner.file.try_clone()?)?;
+        inner.factory = factory;
+        Ok(())
+    }
+    pub fn set_observer(&mut self, observer: Option<PagerObserver>) -> StorageResult<()> {
+        self.inner
+            .lock()
+            .map_err(|_| corrupt("pager lock poisoned"))?
+            .observer = observer;
+        Ok(())
+    }
+    pub fn is_poisoned(&self) -> bool {
+        self.poisoned || self.inner.lock().map_or(true, |inner| inner.shadow_failed)
+    }
+    pub fn snapshot(&self) -> PagedSnapshot {
+        PagedSnapshot {
+            inner: self.inner.clone(),
+            root: self.root,
+            commit_seq: self.seq,
+            lsn: self.lsn,
+        }
+    }
+    pub(crate) fn root_descriptor(&self) -> StorageResult<PagerRoot> {
+        Ok(PagerRoot {
+            id: self
+                .inner
+                .lock()
+                .map_err(|_| corrupt("pager lock poisoned"))?
+                .id,
+            root: self.root,
+            generation: self.seq,
+            lsn: self.lsn,
+        })
+    }
+    pub(crate) fn begin_shadow(&self) -> StorageResult<PagerWrite> {
+        if self.is_poisoned() {
+            return Err(err(
+                StorageErrorKind::OutcomeUnknown,
+                "pager requires recovery",
+            ));
+        }
+        let base = self.root_descriptor()?;
+        let generation = base
+            .generation
+            .checked_add(1)
+            .ok_or_else(|| corrupt("page generation exhausted"))?;
+        Ok(PagerWrite {
+            inner: self.inner.clone(),
+            base,
+            current: PagerRoot { generation, ..base },
+            failed: false,
+            identity: Arc::new(()),
+        })
+    }
+    pub(crate) fn snapshot_at(&self, root: PagerRoot) -> StorageResult<PagedSnapshot> {
+        {
+            let mut inner = self
+                .inner
+                .lock()
+                .map_err(|_| corrupt("pager lock poisoned"))?;
+            if root.id != inner.id {
+                return Err(corrupt("root belongs to another page file"));
+            }
+            if root.root != 0 {
+                inner.node_at(root.root, root.generation, root.lsn)?;
+            }
+        }
+        Ok(PagedSnapshot {
+            inner: self.inner.clone(),
+            root: root.root,
+            commit_seq: root.generation,
+            lsn: root.lsn,
+        })
+    }
+    /// Called after the root descriptor has a durable journal receipt. Update
+    /// the live root before attempting its redundant manifest, so a manifest
+    /// failure cannot revoke the journal's committed decision.
+    pub(crate) fn install_shadow(&mut self, root: PagerRoot) -> StorageResult<()> {
+        self.root = root.root;
+        self.seq = root.generation;
+        self.lsn = root.lsn;
+        self.poisoned = true;
+        let inner = self
+            .inner
+            .lock()
+            .map_err(|_| corrupt("pager lock poisoned"))?;
+        if root.id != inner.id {
+            return Err(corrupt("root belongs to another page file"));
+        }
+        inner.observe(PagerBarrier::BeforeRootPublish)?;
+        atomic_replace_with(
+            &sidecar(&inner.path, ".root"),
+            &manifest_bytes(root.id, root.root, root.generation, root.lsn),
+            &inner.factory,
+            &|barrier| inner.observe_io(PagerBarrier::Root(barrier)),
+        )
+        .map_err(unknown)?;
+        inner.observe(PagerBarrier::AfterRootPublish)?;
+        self.poisoned = false;
+        Ok(())
+    }
+    pub fn cached_pages(&self) -> usize {
+        self.inner.lock().map(|i| i.cache.len()).unwrap_or(0)
+    }
+    pub fn put(
+        &mut self,
+        key: Key,
+        value: Vec<u8>,
+        page_lsn: u64,
+        durable_lsn: u64,
+    ) -> StorageResult<u64> {
+        self.change(key, Some(value), page_lsn, durable_lsn)
+    }
+    pub fn remove(&mut self, key: Key, page_lsn: u64, durable_lsn: u64) -> StorageResult<u64> {
+        self.change(key, None, page_lsn, durable_lsn)
+    }
+    fn change(
+        &mut self,
+        key: Key,
+        value: Option<Vec<u8>>,
+        page_lsn: u64,
+        durable_lsn: u64,
+    ) -> StorageResult<u64> {
+        if self.poisoned {
+            return Err(err(
+                StorageErrorKind::OutcomeUnknown,
+                "pager requires reopen after interrupted write",
+            ));
+        }
+        if page_lsn > durable_lsn {
+            return Err(err(
+                StorageErrorKind::NotCommitted,
+                "pageLSN exceeds durable WAL prefix",
+            ));
+        }
+        if page_lsn < self.lsn {
+            return Err(err(
+                StorageErrorKind::NotCommitted,
+                "pageLSN must not move backwards",
+            ));
+        }
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| corrupt("pager lock poisoned"))?;
+        if value
+            .as_ref()
+            .is_some_and(|v| v.len() > inner.options.max_value_bytes)
+        {
+            return Err(err(StorageErrorKind::Limit, "value exceeds pager limit"));
+        }
+        // Any two separators must fit a branch, so future root promotion can
+        // always reduce the number of children. A leaf-only fit is insufficient.
+        if encode_key(&key)?.len() > (PAYLOAD - 4) / 2 - 8 {
+            return Err(err(
+                StorageErrorKind::Limit,
+                "index key does not fit a page",
+            ));
+        }
+        let next = self
+            .seq
+            .checked_add(1)
+            .ok_or_else(|| corrupt("page generation exhausted"))?;
+        self.poisoned = true;
+        let reference = if let Some(value) = value {
+            let mut next_page: PageId = 0;
+            for chunk in value.chunks(PAYLOAD - 8).rev() {
+                let mut bytes = next_page.to_le_bytes().to_vec();
+                bytes.extend_from_slice(chunk);
+                next_page = inner.append(3, &bytes, next, page_lsn)?;
+            }
+            ValueRef {
+                page: next_page,
+                len: value.len() as u64,
+                deleted: false,
+            }
+        } else {
+            ValueRef {
+                page: 0,
+                len: 0,
+                deleted: true,
+            }
+        };
+        let mut children = if self.root == 0 {
+            write_nodes(
+                &mut inner,
+                Node::Leaf(vec![(key, reference)]),
+                next,
+                page_lsn,
+            )?
+        } else {
+            insert(&mut inner, self.root, key, reference, next, page_lsn, 0)?
+        };
+        while children.len() > 1 {
+            children = write_nodes(&mut inner, Node::Branch(children), next, page_lsn)?;
+        }
+        let root = children[0].1;
+        inner.observe(PagerBarrier::BeforeDataSync)?;
+        inner.backend.sync_all().map_err(unknown)?;
+        inner.observe(PagerBarrier::AfterDataSync)?;
+        let mut manifest = b"RUSQLP2\0".to_vec();
+        manifest.extend_from_slice(&inner.id);
+        manifest.extend_from_slice(&root.to_le_bytes());
+        manifest.extend_from_slice(&next.to_le_bytes());
+        manifest.extend_from_slice(&page_lsn.to_le_bytes());
+        manifest.extend_from_slice(&checksum(&manifest).to_le_bytes());
+        inner.observe(PagerBarrier::BeforeRootPublish)?;
+        atomic_replace_with(
+            &sidecar(&inner.path, ".root"),
+            &manifest,
+            &inner.factory,
+            &|barrier| inner.observe_io(PagerBarrier::Root(barrier)),
+        )
+        .map_err(unknown)?;
+        inner.observe(PagerBarrier::AfterRootPublish)?;
+        self.root = root;
+        self.seq = next;
+        self.lsn = page_lsn;
+        self.poisoned = false;
+        Ok(next)
+    }
+}
+
+fn ensure_persistent_platform() -> StorageResult<()> {
+    #[cfg(windows)]
+    {
+        Err(err(
+            StorageErrorKind::Io,
+            "durable pager persistence requires a platform with directory sync support",
+        ))
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(())
+    }
+}
+fn unknown(e: io::Error) -> StorageError {
+    err(StorageErrorKind::OutcomeUnknown, e.to_string())
+}
+impl Inner {
+    fn observe_io(&self, barrier: PagerBarrier) -> io::Result<()> {
+        if let Some(observer) = &self.observer {
+            observer(barrier)?;
+        }
+        Ok(())
+    }
+    fn observe(&self, barrier: PagerBarrier) -> StorageResult<()> {
+        self.observe_io(barrier).map_err(unknown)
+    }
+    fn read(&mut self, id: PageId) -> StorageResult<Arc<[u8; PAGE]>> {
+        if id == 0 {
+            return Err(corrupt("null page reference"));
+        }
+        self.tick = self.tick.wrapping_add(1);
+        if let Some((page, tick)) = self.cache.get_mut(&id) {
+            *tick = self.tick;
+            return Ok(page.clone());
+        }
+        while self.cache.len() >= self.options.cache_pages {
+            let victim = self
+                .cache
+                .iter()
+                .filter(|(_, (page, _))| Arc::strong_count(page) == 1)
+                .min_by_key(|(_, (_, tick))| *tick)
+                .map(|(id, _)| *id)
+                .ok_or_else(|| err(StorageErrorKind::Limit, "all cached pages are pinned"))?;
+            self.cache.remove(&victim);
+        }
+        let offset = id
+            .checked_mul(PAGE as u64)
+            .ok_or_else(|| corrupt("page offset overflow"))?;
+        if offset
+            .checked_add(PAGE as u64)
+            .is_none_or(|end| end > self.file.metadata().map(|m| m.len()).unwrap_or(0))
+        {
+            return Err(corrupt("page outside file"));
+        }
+        let mut bytes = [0u8; PAGE];
+        read_exact_at(self.backend.as_mut(), offset, &mut bytes)?;
+        if &bytes[..4] != b"PGV2"
+            || u64at(&bytes, 8) != id
+            || u32at(&bytes, 36) as usize > PAYLOAD
+            || u32at(&bytes, 40) != page_checksum(&bytes)
+        {
+            return Err(corrupt("page identity/checksum mismatch"));
+        }
+        let page = Arc::new(bytes);
+        self.cache.insert(id, (page.clone(), self.tick));
+        Ok(page)
+    }
+    fn append(
+        &mut self,
+        kind: u8,
+        payload: &[u8],
+        generation: u64,
+        lsn: u64,
+    ) -> StorageResult<PageId> {
+        if payload.len() > PAYLOAD {
+            return Err(err(StorageErrorKind::Limit, "page payload too large"));
+        }
+        let len = self.file.metadata()?.len();
+        if len % PAGE as u64 != 0 {
+            return Err(corrupt("incomplete tail requires reopen"));
+        }
+        let id = len / PAGE as u64;
+        let mut page = [0u8; PAGE];
+        page[..4].copy_from_slice(b"PGV2");
+        page[4] = kind;
+        page[8..16].copy_from_slice(&id.to_le_bytes());
+        page[16..24].copy_from_slice(&generation.to_le_bytes());
+        page[24..32].copy_from_slice(&lsn.to_le_bytes());
+        page[36..40].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+        page[48..48 + payload.len()].copy_from_slice(payload);
+        let crc = page_checksum(&page);
+        page[40..44].copy_from_slice(&crc.to_le_bytes());
+        self.observe(PagerBarrier::BeforePageWrite)?;
+        write_all_at(self.backend.as_mut(), len, &page).map_err(unknown)?;
+        self.observe(PagerBarrier::AfterPageWrite)?;
+        Ok(id)
+    }
+    fn append_node(&mut self, node: &Node, generation: u64, lsn: u64) -> StorageResult<PageId> {
+        let (kind, data) = encode_node(node)?;
+        self.append(kind, &data, generation, lsn)
+    }
+    fn node(&mut self, id: PageId) -> StorageResult<Node> {
+        let page = self.read(id)?;
+        let node = decode_node(page[4], &page[48..48 + u32at(page.as_ref(), 36) as usize])?;
+        if let Node::Branch(children) = &node {
+            // Immutable children are allocated before their parent. This also
+            // rejects cycles without maintaining an unbounded visited set.
+            let mut seen = BTreeSet::new();
+            if children
+                .iter()
+                .any(|(_, child)| *child >= id || !seen.insert(*child))
+            {
+                return Err(corrupt("child is duplicate or not older than parent"));
+            }
+        }
+        if let Node::Leaf(entries) = &node {
+            if entries
+                .iter()
+                .any(|(_, value)| value.page >= id || (value.page == 0) != (value.len == 0))
+            {
+                return Err(corrupt("value reference is not older than its leaf"));
+            }
+        }
+        Ok(node)
+    }
+    fn node_at(&mut self, id: PageId, seq: u64, lsn: u64) -> StorageResult<Node> {
+        let page = self.read(id)?;
+        if u64at(page.as_ref(), 16) > seq || u64at(page.as_ref(), 24) > lsn {
+            return Err(corrupt("page exceeds snapshot frontier"));
+        }
+        drop(page);
+        self.node(id)
+    }
+    fn value(&mut self, r: &ValueRef, seq: u64, lsn: u64) -> StorageResult<Vec<u8>> {
+        let len = usize::try_from(r.len).map_err(|_| corrupt("value length overflow"))?;
+        if len > self.options.max_value_bytes {
+            return Err(err(
+                StorageErrorKind::Limit,
+                "stored value exceeds load budget",
+            ));
+        }
+        let mut output = Vec::with_capacity(len);
+        let mut id = r.page;
+        let mut seen = 0;
+        while id != 0 {
+            seen += 1;
+            if seen > len.div_ceil(PAYLOAD - 8).max(1) {
+                return Err(corrupt("overflow chain cycle/length mismatch"));
+            }
+            let p = self.read(id)?;
+            let n = u32at(p.as_ref(), 36) as usize;
+            if u64at(p.as_ref(), 16) > seq || u64at(p.as_ref(), 24) > lsn {
+                return Err(corrupt("overflow page exceeds snapshot frontier"));
+            }
+            if p[4] != 3 || n < 8 {
+                return Err(corrupt("invalid overflow page"));
+            }
+            if output.len().checked_add(n - 8).is_none_or(|v| v > len) {
+                return Err(corrupt("overflow value exceeds declared length"));
+            }
+            output.extend_from_slice(&p[56..48 + n]);
+            let next = u64at(p.as_ref(), 48);
+            if next >= id {
+                return Err(corrupt("overflow chain is not backwards"));
+            }
+            id = next;
+        }
+        if output.len() != len {
+            return Err(corrupt("incomplete overflow value"));
+        }
+        Ok(output)
+    }
+}
+impl PagedSnapshot {
+    fn node(&self, id: PageId) -> StorageResult<Node> {
+        self.inner
+            .lock()
+            .map_err(|_| corrupt("pager lock poisoned"))?
+            .node_at(id, self.commit_seq, self.lsn)
+    }
+    pub fn get(&self, key: &[Value]) -> StorageResult<Option<Vec<u8>>> {
+        let mut id = self.root;
+        let mut depth = 0;
+        while id != 0 {
+            depth += 1;
+            if depth > 64 {
+                return Err(corrupt("tree depth/cycle limit exceeded"));
+            }
+            match self.node(id)? {
+                Node::Branch(children) => {
+                    let i = children
+                        .partition_point(|(separator, _)| separator.as_slice() <= key)
+                        .saturating_sub(1);
+                    id = children[i].1;
+                }
+                Node::Leaf(entries) => {
+                    return match entries.binary_search_by(|(k, _)| k.as_slice().cmp(key)) {
+                        Ok(i) if !entries[i].1.deleted => self
+                            .inner
+                            .lock()
+                            .map_err(|_| corrupt("pager lock poisoned"))?
+                            .value(&entries[i].1, self.commit_seq, self.lsn)
+                            .map(Some),
+                        _ => Ok(None),
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+    pub fn scan(&self, lower: Option<Key>, upper: Option<Key>) -> RangeCursor {
+        RangeCursor {
+            snapshot: self.clone(),
+            stack: if self.root == 0 {
+                vec![]
+            } else {
+                vec![(self.root, 0)]
+            },
+            pending: VecDeque::new(),
+            lower,
+            upper,
+            failed: false,
+        }
+    }
+}
+impl PagerWrite {
+    pub(crate) fn base(&self) -> PagerRoot {
+        self.base
+    }
+    pub(crate) fn snapshot(&self) -> PagedSnapshot {
+        PagedSnapshot {
+            inner: self.inner.clone(),
+            root: self.current.root,
+            commit_seq: self.current.generation,
+            lsn: self.current.lsn,
+        }
+    }
+    pub(crate) fn savepoint(&self) -> PagerSavepoint {
+        PagerSavepoint {
+            identity: self.identity.clone(),
+            root: self.current,
+        }
+    }
+    pub(crate) fn restore(&mut self, savepoint: &PagerSavepoint) -> StorageResult<()> {
+        if !Arc::ptr_eq(&self.identity, &savepoint.identity)
+            || savepoint.root.generation != self.current.generation
+        {
+            return Err(corrupt("savepoint belongs to another transaction"));
+        }
+        if self.failed {
+            return Err(err(
+                StorageErrorKind::NotCommitted,
+                "private page transaction failed",
+            ));
+        }
+        self.current = savepoint.root;
+        Ok(())
+    }
+    pub(crate) fn change(&mut self, key: Key, value: Option<Vec<u8>>) -> StorageResult<()> {
+        self.change_private(key, value).map_err(|mut error| {
+            // Private pages have no journal decision yet. Partial physical I/O
+            // may fence this store, but cannot have committed a logical root.
+            if error.kind == StorageErrorKind::OutcomeUnknown {
+                error.kind = StorageErrorKind::NotCommitted;
+            }
+            error
+        })
+    }
+    fn change_private(&mut self, key: Key, value: Option<Vec<u8>>) -> StorageResult<()> {
+        if self.failed {
+            return Err(err(
+                StorageErrorKind::NotCommitted,
+                "private page transaction failed",
+            ));
+        }
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| corrupt("pager lock poisoned"))?;
+        if value
+            .as_ref()
+            .is_some_and(|v| v.len() > inner.options.max_value_bytes)
+        {
+            return Err(err(StorageErrorKind::Limit, "value exceeds pager limit"));
+        }
+        if encode_key(&key)?.len() > (PAYLOAD - 4) / 2 - 8 {
+            return Err(err(
+                StorageErrorKind::Limit,
+                "index key does not fit a page",
+            ));
+        }
+        // Shadow pages are unreachable from a committed root until their root
+        // descriptor is journaled. Their sequence is already fixed; the WAL
+        // LSN is not needed to order private page writes.
+        self.failed = true;
+        let reference = if let Some(value) = value {
+            let mut page: u64 = 0;
+            for chunk in value.chunks(PAYLOAD - 8).rev() {
+                let mut bytes = page.to_le_bytes().to_vec();
+                bytes.extend_from_slice(chunk);
+                page = inner.append(3, &bytes, self.current.generation, self.current.lsn)?;
+            }
+            ValueRef {
+                page,
+                len: value.len() as u64,
+                deleted: false,
+            }
+        } else {
+            ValueRef {
+                page: 0,
+                len: 0,
+                deleted: true,
+            }
+        };
+        let mut children = if self.current.root == 0 {
+            write_nodes(
+                &mut inner,
+                Node::Leaf(vec![(key, reference)]),
+                self.current.generation,
+                self.current.lsn,
+            )?
+        } else {
+            insert(
+                &mut inner,
+                self.current.root,
+                key,
+                reference,
+                self.current.generation,
+                self.current.lsn,
+                0,
+            )?
+        };
+        while children.len() > 1 {
+            children = write_nodes(
+                &mut inner,
+                Node::Branch(children),
+                self.current.generation,
+                self.current.lsn,
+            )?;
+        }
+        self.current.root = children[0].1;
+        self.failed = false;
+        Ok(())
+    }
+    pub(crate) fn prepare(&self) -> StorageResult<PagerRoot> {
+        if self.failed {
+            return Err(err(
+                StorageErrorKind::NotCommitted,
+                "private page transaction failed",
+            ));
+        }
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| corrupt("pager lock poisoned"))?;
+        inner
+            .observe_io(PagerBarrier::BeforeDataSync)
+            .map_err(|e| err(StorageErrorKind::NotCommitted, e.to_string()))?;
+        inner
+            .backend
+            .sync_all()
+            .map_err(|e| err(StorageErrorKind::NotCommitted, e.to_string()))?;
+        inner
+            .observe_io(PagerBarrier::AfterDataSync)
+            .map_err(|e| err(StorageErrorKind::NotCommitted, e.to_string()))?;
+        Ok(self.current)
+    }
+}
+impl Drop for PagerWrite {
+    fn drop(&mut self) {
+        if self.failed {
+            if let Ok(mut inner) = self.inner.lock() {
+                inner.shadow_failed = true;
+            }
+        }
+    }
+}
+impl Iterator for RangeCursor {
+    type Item = StorageResult<(Key, Vec<u8>)>;
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.failed {
+            return None;
+        }
+        loop {
+            if let Some((key, r)) = self.pending.pop_front() {
+                if r.deleted || self.lower.as_ref().is_some_and(|b| &key < b) {
+                    continue;
+                }
+                if self.upper.as_ref().is_some_and(|b| &key >= b) {
+                    self.stack.clear();
+                    self.pending.clear();
+                    return None;
+                }
+                let result = self
+                    .snapshot
+                    .inner
+                    .lock()
+                    .map_err(|_| corrupt("pager lock poisoned"))
+                    .and_then(|mut inner| {
+                        inner.value(&r, self.snapshot.commit_seq, self.snapshot.lsn)
+                    })
+                    .map(|v| (key, v));
+                if result.is_err() {
+                    self.failed = true;
+                }
+                return Some(result);
+            }
+            let (id, depth) = self.stack.pop()?;
+            if depth > 64 {
+                self.failed = true;
+                return Some(Err(corrupt("tree depth/cycle limit exceeded")));
+            }
+            match self.snapshot.node(id) {
+                Ok(Node::Leaf(entries)) => self.pending = entries.into(),
+                Ok(Node::Branch(children)) => {
+                    let first = self.lower.as_ref().map_or(0, |lower| {
+                        children
+                            .partition_point(|(key, _)| key <= lower)
+                            .saturating_sub(1)
+                    });
+                    for (_, child) in children.into_iter().skip(first).rev() {
+                        self.stack.push((child, depth + 1));
+                    }
+                    if self.stack.len() > 4096 {
+                        self.failed = true;
+                        return Some(Err(corrupt("tree traversal stack limit")));
+                    }
+                }
+                Err(e) => {
+                    self.failed = true;
+                    return Some(Err(e));
+                }
+            }
+        }
+    }
+}
+fn insert(
+    inner: &mut Inner,
+    id: PageId,
+    key: Key,
+    value: ValueRef,
+    generation: u64,
+    lsn: u64,
+    depth: usize,
+) -> StorageResult<Vec<(Key, PageId)>> {
+    if depth > 64 {
+        return Err(corrupt("tree insertion depth/cycle limit"));
+    }
+    let node = match inner.node(id)? {
+        Node::Leaf(mut entries) => {
+            match entries.binary_search_by(|(k, _)| k.cmp(&key)) {
+                Ok(i) => entries[i].1 = value,
+                Err(i) => entries.insert(i, (key, value)),
+            };
+            Node::Leaf(entries)
+        }
+        Node::Branch(mut children) => {
+            let i = children
+                .partition_point(|(k, _)| k <= &key)
+                .saturating_sub(1);
+            let split = insert(inner, children[i].1, key, value, generation, lsn, depth + 1)?;
+            children.splice(i..=i, split);
+            Node::Branch(children)
+        }
+    };
+    write_nodes(inner, node, generation, lsn)
+}
+fn write_nodes(
+    inner: &mut Inner,
+    node: Node,
+    generation: u64,
+    lsn: u64,
+) -> StorageResult<Vec<(Key, PageId)>> {
+    let (_, data) = encode_node(&node)?;
+    if data.len() <= PAYLOAD {
+        let key = first_key(&node);
+        let id = inner.append_node(&node, generation, lsn)?;
+        return Ok(vec![(key, id)]);
+    }
+    let (a, b) = match node {
+        Node::Leaf(mut entries) => {
+            let rest = entries.split_off(entries.len() / 2);
+            (Node::Leaf(entries), Node::Leaf(rest))
+        }
+        Node::Branch(mut entries) => {
+            let rest = entries.split_off(entries.len() / 2);
+            (Node::Branch(entries), Node::Branch(rest))
+        }
+    };
+    let mut output = write_nodes(inner, a, generation, lsn)?;
+    output.extend(write_nodes(inner, b, generation, lsn)?);
+    Ok(output)
+}
+fn first_key(node: &Node) -> Key {
+    match node {
+        Node::Leaf(e) => e[0].0.clone(),
+        Node::Branch(e) => e[0].0.clone(),
+    }
+}
+fn encode_key(key: &[Value]) -> StorageResult<Vec<u8>> {
+    let mut b = Vec::new();
+    b.extend_from_slice(&(key.len() as u32).to_le_bytes());
+    for v in key {
+        let s = v.encode();
+        let n = u32::try_from(s.len())
+            .map_err(|_| err(StorageErrorKind::Limit, "key value too large"))?;
+        b.extend_from_slice(&n.to_le_bytes());
+        b.extend_from_slice(s.as_bytes());
+    }
+    Ok(b)
+}
+fn encode_node(node: &Node) -> StorageResult<(u8, Vec<u8>)> {
+    let mut b = Vec::new();
+    match node {
+        Node::Leaf(entries) => {
+            b.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+            for (key, r) in entries {
+                b.extend(encode_key(key)?);
+                b.extend_from_slice(&r.page.to_le_bytes());
+                b.extend_from_slice(&r.len.to_le_bytes());
+                b.push(u8::from(r.deleted));
+            }
+            Ok((1, b))
+        }
+        Node::Branch(entries) => {
+            b.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+            for (key, id) in entries {
+                b.extend(encode_key(key)?);
+                b.extend_from_slice(&id.to_le_bytes());
+            }
+            Ok((2, b))
+        }
+    }
+}
+struct Decoder<'a> {
+    bytes: &'a [u8],
+    at: usize,
+}
+impl<'a> Decoder<'a> {
+    fn take(&mut self, n: usize) -> StorageResult<&'a [u8]> {
+        let end = self
+            .at
+            .checked_add(n)
+            .filter(|e| *e <= self.bytes.len())
+            .ok_or_else(|| corrupt("truncated page record"))?;
+        let s = &self.bytes[self.at..end];
+        self.at = end;
+        Ok(s)
+    }
+    fn u32(&mut self) -> StorageResult<u32> {
+        Ok(u32at(self.take(4)?, 0))
+    }
+    fn u64(&mut self) -> StorageResult<u64> {
+        Ok(u64at(self.take(8)?, 0))
+    }
+    fn key(&mut self) -> StorageResult<Key> {
+        let n = self.u32()? as usize;
+        if n > self.bytes.len() / 4 {
+            return Err(corrupt("invalid key arity"));
+        }
+        let mut key = Vec::with_capacity(n);
+        for _ in 0..n {
+            let length = self.u32()? as usize;
+            let s = std::str::from_utf8(self.take(length)?)
+                .map_err(|_| corrupt("invalid key encoding"))?;
+            key.push(Value::decode(s).map_err(|e| corrupt(&e.to_string()))?);
+        }
+        Ok(key)
+    }
+}
+fn decode_node(kind: u8, data: &[u8]) -> StorageResult<Node> {
+    let mut d = Decoder { bytes: data, at: 0 };
+    let n = d.u32()? as usize;
+    if n == 0 || n > PAYLOAD / 8 {
+        return Err(corrupt("invalid tree node count"));
+    }
+    let mut previous: Option<Key> = None;
+    let mut leaf = Vec::new();
+    let mut children = Vec::new();
+    for _ in 0..n {
+        let key = d.key()?;
+        if encode_key(&key)?.len() > (PAYLOAD - 4) / 2 - 8 {
+            return Err(corrupt("stored key exceeds separator limit"));
+        }
+        if previous.as_ref().is_some_and(|p| p >= &key) {
+            return Err(corrupt("unordered/duplicate tree keys"));
+        }
+        previous = Some(key.clone());
+        let page = d.u64()?;
+        match kind {
+            1 => {
+                let len = d.u64()?;
+                let flag = d.take(1)?[0];
+                if flag > 1 || (flag == 1 && (page != 0 || len != 0)) {
+                    return Err(corrupt("invalid value reference"));
+                }
+                leaf.push((
+                    key,
+                    ValueRef {
+                        page,
+                        len,
+                        deleted: flag == 1,
+                    },
+                ));
+            }
+            2 => {
+                if page == 0 {
+                    return Err(corrupt("null child page"));
+                }
+                children.push((key, page));
+            }
+            _ => return Err(corrupt("invalid tree page type")),
+        }
+    }
+    if d.at != data.len() {
+        return Err(corrupt("trailing tree node bytes"));
+    }
+    if kind == 1 {
+        Ok(Node::Leaf(leaf))
+    } else {
+        Ok(Node::Branch(children))
+    }
+}
+fn page_checksum(b: &[u8; PAGE]) -> u32 {
+    let mut copy = *b;
+    copy[40..44].fill(0);
+    checksum(&copy)
+}
+fn u32at(b: &[u8], i: usize) -> u32 {
+    u32::from_le_bytes(b[i..i + 4].try_into().expect("checked page layout"))
+}
+fn u64at(b: &[u8], i: usize) -> u64 {
+    u64::from_le_bytes(b[i..i + 8].try_into().expect("checked page layout"))
+}
+fn private() -> OpenOptions {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut o = OpenOptions::new();
+        o.mode(0o600);
+        o
+    }
+    #[cfg(not(unix))]
+    {
+        OpenOptions::new()
+    }
+}
+
+fn manifest_bytes(id: [u8; 16], root: u64, seq: u64, lsn: u64) -> Vec<u8> {
+    let mut b = b"RUSQLP2\0".to_vec();
+    b.extend_from_slice(&id);
+    b.extend_from_slice(&root.to_le_bytes());
+    b.extend_from_slice(&seq.to_le_bytes());
+    b.extend_from_slice(&lsn.to_le_bytes());
+    b.extend_from_slice(&checksum(&b).to_le_bytes());
+    b
+}

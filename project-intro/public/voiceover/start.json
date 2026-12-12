@@ -1,0 +1,383 @@
+{
+  "voice": "fa-IR-DilaraNeural",
+  "rate": "+0%",
+  "signature": "8c98fb82d3a732b10b3a2cdd00c858057dce96199cadf1280bc2152a54ce5754",
+  "captions": [
+    {
+      "text": "برای شروع Rust نسخهٔ یک ممیز هشتادونه یا جدیدتر و ابزار",
+      "startMs": 125.0,
+      "endMs": 4050.0,
+      "timestampMs": null,
+      "confidence": null
+    },
+    {
+      "text": "Cargo را نصب داشته باشید پروژه را با حالت release بسازید",
+      "startMs": 4062.5,
+      "endMs": 8725.0,
+      "timestampMs": null,
+      "confidence": null
+    },
+    {
+      "text": "و بعد یک SELECT ساده یا فایل نمونه را اجرا کنید",
+      "startMs": 8750.0,
+      "endMs": 11837.5,
+      "timestampMs": null,
+      "confidence": null
+    },
+    {
+      "text": "نمونهٔ prepared هم استفادهٔ دوباره از دستورها پارامترها و دادهٔ باینری",
+      "startMs": 12750.0,
+      "endMs": 17350.0,
+      "timestampMs": null,
+      "confidence": null
+    },
+    {
+      "text": "را نشان می‌دهد روسیکوئل با مجوز GPL منتشر شده؛",
+      "startMs": 17362.5,
+      "endMs": 21537.5,
+      "timestampMs": null,
+      "confidence": null
+    },
+    {
+      "text": "برای شناخت بهتر موتورهای پایگاه داده کد و مستنداتش را دنبال",
+      "startMs": 21562.5,
+      "endMs": 25537.5,
+      "timestampMs": null,
+      "confidence": null
+    },
+    {
+      "text": "کنید",
+      "startMs": 25562.5,
+      "endMs": 25912.5,
+      "timestampMs": null,
+      "confidence": null
+    }
+  ],
+  "boundaries": [
+    {
+      "text": "برای",
+      "offset": 1250000,
+      "duration": 2875000
+    },
+    {
+      "text": "شروع",
+      "offset": 4375000,
+      "duration": 3375000
+    },
+    {
+      "text": "Rust",
+      "offset": 7875000,
+      "duration": 3125000
+    },
+    {
+      "text": "نسخهٔ",
+      "offset": 11125000,
+      "duration": 4500000
+    },
+    {
+      "text": "یک",
+      "offset": 15750000,
+      "duration": 1875000
+    },
+    {
+      "text": "ممیز",
+      "offset": 17875000,
+      "duration": 3500000
+    },
+    {
+      "text": "هشتادونه",
+      "offset": 21375000,
+      "duration": 6500000
+    },
+    {
+      "text": "یا",
+      "offset": 28000000,
+      "duration": 1375000
+    },
+    {
+      "text": "جدیدتر",
+      "offset": 29625000,
+      "duration": 5500000
+    },
+    {
+      "text": "و",
+      "offset": 35375000,
+      "duration": 375000
+    },
+    {
+      "text": "ابزار",
+      "offset": 36250000,
+      "duration": 4250000
+    },
+    {
+      "text": "Cargo",
+      "offset": 40625000,
+      "duration": 4375000
+    },
+    {
+      "text": "را",
+      "offset": 45125000,
+      "duration": 1000000
+    },
+    {
+      "text": "نصب",
+      "offset": 46250000,
+      "duration": 3000000
+    },
+    {
+      "text": "داشته",
+      "offset": 49375000,
+      "duration": 3000000
+    },
+    {
+      "text": "باشید",
+      "offset": 52375000,
+      "duration": 4000000
+    },
+    {
+      "text": "پروژه",
+      "offset": 65500000,
+      "duration": 3250000
+    },
+    {
+      "text": "را",
+      "offset": 69250000,
+      "duration": 1000000
+    },
+    {
+      "text": "با",
+      "offset": 70500000,
+      "duration": 1375000
+    },
+    {
+      "text": "حالت",
+      "offset": 71875000,
+      "duration": 3750000
+    },
+    {
+      "text": "release",
+      "offset": 75875000,
+      "duration": 6000000
+    },
+    {
+      "text": "بسازید",
+      "offset": 82125000,
+      "duration": 5125000
+    },
+    {
+      "text": "و",
+      "offset": 87500000,
+      "duration": 500000
+    },
+    {
+      "text": "بعد",
+      "offset": 88500000,
+      "duration": 2875000
+    },
+    {
+      "text": "یک",
+      "offset": 91625000,
+      "duration": 1500000
+    },
+    {
+      "text": "SELECT",
+      "offset": 93375000,
+      "duration": 4500000
+    },
+    {
+      "text": "ساده",
+      "offset": 97875000,
+      "duration": 3625000
+    },
+    {
+      "text": "یا",
+      "offset": 101625000,
+      "duration": 1375000
+    },
+    {
+      "text": "فایل",
+      "offset": 103000000,
+      "duration": 3625000
+    },
+    {
+      "text": "نمونه",
+      "offset": 106625000,
+      "duration": 3625000
+    },
+    {
+      "text": "را",
+      "offset": 110250000,
+      "duration": 875000
+    },
+    {
+      "text": "اجرا",
+      "offset": 111250000,
+      "duration": 3375000
+    },
+    {
+      "text": "کنید",
+      "offset": 114875000,
+      "duration": 3500000
+    },
+    {
+      "text": "نمونهٔ",
+      "offset": 127500000,
+      "duration": 4125000
+    },
+    {
+      "text": "prepared",
+      "offset": 132000000,
+      "duration": 6500000
+    },
+    {
+      "text": "هم",
+      "offset": 138625000,
+      "duration": 1625000
+    },
+    {
+      "text": "استفادهٔ",
+      "offset": 140625000,
+      "duration": 6000000
+    },
+    {
+      "text": "دوباره",
+      "offset": 146875000,
+      "duration": 3875000
+    },
+    {
+      "text": "از",
+      "offset": 150875000,
+      "duration": 1375000
+    },
+    {
+      "text": "دستورها",
+      "offset": 152500000,
+      "duration": 5125000
+    },
+    {
+      "text": "پارامترها",
+      "offset": 157750000,
+      "duration": 6625000
+    },
+    {
+      "text": "و",
+      "offset": 164500000,
+      "duration": 500000
+    },
+    {
+      "text": "دادهٔ",
+      "offset": 165625000,
+      "duration": 3625000
+    },
+    {
+      "text": "باینری",
+      "offset": 169375000,
+      "duration": 4125000
+    },
+    {
+      "text": "را",
+      "offset": 173625000,
+      "duration": 1125000
+    },
+    {
+      "text": "نشان",
+      "offset": 174875000,
+      "duration": 3375000
+    },
+    {
+      "text": "می‌دهد",
+      "offset": 178250000,
+      "duration": 4500000
+    },
+    {
+      "text": "روسیکوئل",
+      "offset": 192250000,
+      "duration": 5125000
+    },
+    {
+      "text": "با",
+      "offset": 198000000,
+      "duration": 1125000
+    },
+    {
+      "text": "مجوز",
+      "offset": 199250000,
+      "duration": 5375000
+    },
+    {
+      "text": "GPL",
+      "offset": 204750000,
+      "duration": 2500000
+    },
+    {
+      "text": "منتشر",
+      "offset": 207375000,
+      "duration": 5000000
+    },
+    {
+      "text": "شده؛",
+      "offset": 212375000,
+      "duration": 3000000
+    },
+    {
+      "text": "برای",
+      "offset": 215625000,
+      "duration": 2875000
+    },
+    {
+      "text": "شناخت",
+      "offset": 218500000,
+      "duration": 4500000
+    },
+    {
+      "text": "بهتر",
+      "offset": 223125000,
+      "duration": 4000000
+    },
+    {
+      "text": "موتورهای",
+      "offset": 227250000,
+      "duration": 5750000
+    },
+    {
+      "text": "پایگاه",
+      "offset": 233125000,
+      "duration": 4875000
+    },
+    {
+      "text": "داده",
+      "offset": 238125000,
+      "duration": 2500000
+    },
+    {
+      "text": "کد",
+      "offset": 240875000,
+      "duration": 2125000
+    },
+    {
+      "text": "و",
+      "offset": 243375000,
+      "duration": 375000
+    },
+    {
+      "text": "مستنداتش",
+      "offset": 243875000,
+      "duration": 6750000
+    },
+    {
+      "text": "را",
+      "offset": 250875000,
+      "duration": 875000
+    },
+    {
+      "text": "دنبال",
+      "offset": 251875000,
+      "duration": 3500000
+    },
+    {
+      "text": "کنید",
+      "offset": 255625000,
+      "duration": 3500000
+    }
+  ]
+}

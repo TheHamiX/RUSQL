@@ -1,0 +1,376 @@
+{
+  "voice": "fa-IR-DilaraNeural",
+  "rate": "+0%",
+  "signature": "ffbf8e71ae6353ad6a343aba9d1d101ad2793bd58c10f2e3eb6005ac9796d7a8",
+  "captions": [
+    {
+      "text": "ایندکس‌ها برای شرط‌های برابری و برخی بازه‌های تک‌ستونی تعداد ردیف‌های نامزد",
+      "startMs": 125.0,
+      "endMs": 5050.0,
+      "timestampMs": null,
+      "confidence": null
+    },
+    {
+      "text": "بررسی را کمتر می‌کنند برای اتصال‌های واجد شرایط با شرط برابری",
+      "startMs": 5062.5,
+      "endMs": 10512.5,
+      "timestampMs": null,
+      "confidence": null
+    },
+    {
+      "text": "موتور از جدول هش به جای حلقه‌های تودرتو استفاده می‌کند وقتی",
+      "startMs": 10537.5,
+      "endMs": 15312.5,
+      "timestampMs": null,
+      "confidence": null
+    },
+    {
+      "text": "مرتب‌سازی همراه LIMIT باشد یک هیپ محدود بهترین بخش نتیجه را",
+      "startMs": 15362.5,
+      "endMs": 19375.0,
+      "timestampMs": null,
+      "confidence": null
+    },
+    {
+      "text": "برای مرتب‌سازی نگه می‌دارد این بهینه‌سازی‌ها رفتار پرس‌وجو را حفظ می‌کنند",
+      "startMs": 19387.5,
+      "endMs": 24825.0,
+      "timestampMs": null,
+      "confidence": null
+    },
+    {
+      "text": "اما داده‌های منبع و خروجی همچنان در حافظه ساخته می‌شوند",
+      "startMs": 25050.0,
+      "endMs": 28737.5,
+      "timestampMs": null,
+      "confidence": null
+    }
+  ],
+  "boundaries": [
+    {
+      "text": "ایندکس‌ها",
+      "offset": 1250000,
+      "duration": 4625000
+    },
+    {
+      "text": "برای",
+      "offset": 6375000,
+      "duration": 2875000
+    },
+    {
+      "text": "شرط‌های",
+      "offset": 9250000,
+      "duration": 5375000
+    },
+    {
+      "text": "برابری",
+      "offset": 14750000,
+      "duration": 5000000
+    },
+    {
+      "text": "و",
+      "offset": 19875000,
+      "duration": 500000
+    },
+    {
+      "text": "برخی",
+      "offset": 21000000,
+      "duration": 3500000
+    },
+    {
+      "text": "بازه‌های",
+      "offset": 24625000,
+      "duration": 5125000
+    },
+    {
+      "text": "تک‌ستونی",
+      "offset": 29875000,
+      "duration": 5625000
+    },
+    {
+      "text": "تعداد",
+      "offset": 35875000,
+      "duration": 4250000
+    },
+    {
+      "text": "ردیف‌های",
+      "offset": 40250000,
+      "duration": 5375000
+    },
+    {
+      "text": "نامزد",
+      "offset": 45625000,
+      "duration": 4875000
+    },
+    {
+      "text": "بررسی",
+      "offset": 50625000,
+      "duration": 4875000
+    },
+    {
+      "text": "را",
+      "offset": 55625000,
+      "duration": 1000000
+    },
+    {
+      "text": "کمتر",
+      "offset": 56875000,
+      "duration": 4125000
+    },
+    {
+      "text": "می‌کنند",
+      "offset": 61125000,
+      "duration": 5250000
+    },
+    {
+      "text": "برای",
+      "offset": 75500000,
+      "duration": 3125000
+    },
+    {
+      "text": "اتصال‌های",
+      "offset": 79000000,
+      "duration": 6500000
+    },
+    {
+      "text": "واجد",
+      "offset": 85500000,
+      "duration": 4500000
+    },
+    {
+      "text": "شرایط",
+      "offset": 90125000,
+      "duration": 4500000
+    },
+    {
+      "text": "با",
+      "offset": 94875000,
+      "duration": 1250000
+    },
+    {
+      "text": "شرط",
+      "offset": 96250000,
+      "duration": 3750000
+    },
+    {
+      "text": "برابری",
+      "offset": 100250000,
+      "duration": 4875000
+    },
+    {
+      "text": "موتور",
+      "offset": 105375000,
+      "duration": 3875000
+    },
+    {
+      "text": "از",
+      "offset": 109500000,
+      "duration": 1250000
+    },
+    {
+      "text": "جدول",
+      "offset": 110875000,
+      "duration": 4375000
+    },
+    {
+      "text": "هش",
+      "offset": 115375000,
+      "duration": 2125000
+    },
+    {
+      "text": "به",
+      "offset": 117750000,
+      "duration": 1000000
+    },
+    {
+      "text": "جای",
+      "offset": 118875000,
+      "duration": 2375000
+    },
+    {
+      "text": "حلقه‌های",
+      "offset": 121250000,
+      "duration": 5625000
+    },
+    {
+      "text": "تودرتو",
+      "offset": 127000000,
+      "duration": 5125000
+    },
+    {
+      "text": "استفاده",
+      "offset": 132250000,
+      "duration": 4875000
+    },
+    {
+      "text": "می‌کند",
+      "offset": 137125000,
+      "duration": 4500000
+    },
+    {
+      "text": "وقتی",
+      "offset": 150625000,
+      "duration": 2500000
+    },
+    {
+      "text": "مرتب‌سازی",
+      "offset": 153625000,
+      "duration": 7500000
+    },
+    {
+      "text": "همراه",
+      "offset": 161250000,
+      "duration": 4375000
+    },
+    {
+      "text": "LIMIT",
+      "offset": 165625000,
+      "duration": 2875000
+    },
+    {
+      "text": "باشد",
+      "offset": 168500000,
+      "duration": 4000000
+    },
+    {
+      "text": "یک",
+      "offset": 172750000,
+      "duration": 1750000
+    },
+    {
+      "text": "هیپ",
+      "offset": 174875000,
+      "duration": 2250000
+    },
+    {
+      "text": "محدود",
+      "offset": 177375000,
+      "duration": 3875000
+    },
+    {
+      "text": "بهترین",
+      "offset": 181375000,
+      "duration": 4375000
+    },
+    {
+      "text": "بخش",
+      "offset": 185875000,
+      "duration": 2750000
+    },
+    {
+      "text": "نتیجه",
+      "offset": 188625000,
+      "duration": 4125000
+    },
+    {
+      "text": "را",
+      "offset": 192875000,
+      "duration": 875000
+    },
+    {
+      "text": "برای",
+      "offset": 193875000,
+      "duration": 2750000
+    },
+    {
+      "text": "مرتب‌سازی",
+      "offset": 196625000,
+      "duration": 7000000
+    },
+    {
+      "text": "نگه",
+      "offset": 203750000,
+      "duration": 3000000
+    },
+    {
+      "text": "می‌دارد",
+      "offset": 207000000,
+      "duration": 4750000
+    },
+    {
+      "text": "این",
+      "offset": 221000000,
+      "duration": 500000
+    },
+    {
+      "text": "بهینه‌سازی‌ها",
+      "offset": 222125000,
+      "duration": 7625000
+    },
+    {
+      "text": "رفتار",
+      "offset": 229875000,
+      "duration": 4125000
+    },
+    {
+      "text": "پرس‌وجو",
+      "offset": 234125000,
+      "duration": 5125000
+    },
+    {
+      "text": "را",
+      "offset": 239250000,
+      "duration": 1000000
+    },
+    {
+      "text": "حفظ",
+      "offset": 240375000,
+      "duration": 3000000
+    },
+    {
+      "text": "می‌کنند",
+      "offset": 243500000,
+      "duration": 4750000
+    },
+    {
+      "text": "اما",
+      "offset": 250500000,
+      "duration": 2500000
+    },
+    {
+      "text": "داده‌های",
+      "offset": 253250000,
+      "duration": 5125000
+    },
+    {
+      "text": "منبع",
+      "offset": 258500000,
+      "duration": 3375000
+    },
+    {
+      "text": "و",
+      "offset": 262125000,
+      "duration": 375000
+    },
+    {
+      "text": "خروجی",
+      "offset": 263125000,
+      "duration": 4375000
+    },
+    {
+      "text": "همچنان",
+      "offset": 267750000,
+      "duration": 4875000
+    },
+    {
+      "text": "در",
+      "offset": 272875000,
+      "duration": 1500000
+    },
+    {
+      "text": "حافظه",
+      "offset": 274375000,
+      "duration": 3875000
+    },
+    {
+      "text": "ساخته",
+      "offset": 278250000,
+      "duration": 3750000
+    },
+    {
+      "text": "می‌شوند",
+      "offset": 282125000,
+      "duration": 5250000
+    }
+  ]
+}

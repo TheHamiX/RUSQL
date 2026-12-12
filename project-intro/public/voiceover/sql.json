@@ -1,0 +1,361 @@
+{
+  "voice": "fa-IR-DilaraNeural",
+  "rate": "+0%",
+  "signature": "92328ad6295126456f97ac822fdf1a356fb41d2ca771b01fb72610149566aafc",
+  "captions": [
+    {
+      "text": "روسیکوئل دستورهای ساخت و تغییر جدول درج ویرایش و حذف داده",
+      "startMs": 150.0,
+      "endMs": 4137.5,
+      "timestampMs": null,
+      "confidence": null
+    },
+    {
+      "text": "را پشتیبانی می‌کند برای خواندن داده فیلتر حذف تکراری‌ها مرتب‌سازی",
+      "startMs": 4137.5,
+      "endMs": 9312.5,
+      "timestampMs": null,
+      "confidence": null
+    },
+    {
+      "text": "و صفحه‌بندی با LIMIT و OFFSET در دسترس‌اند اتصال داخلی چپ",
+      "startMs": 9325.0,
+      "endMs": 14287.5,
+      "timestampMs": null,
+      "confidence": null
+    },
+    {
+      "text": "و ضرب دکارتی همراه با گروه‌بندی و تابع‌های تجمیعی مثل شمارش",
+      "startMs": 14312.5,
+      "endMs": 18537.5,
+      "timestampMs": null,
+      "confidence": null
+    },
+    {
+      "text": "و میانگین وجود دارند مقدارهای عددی متن بولی باینری و NULL",
+      "startMs": 18575.0,
+      "endMs": 23575.0,
+      "timestampMs": null,
+      "confidence": null
+    },
+    {
+      "text": "کنار قیدهای یکتایی و خالی‌نبودن ستون‌ها استفاده می‌شوند",
+      "startMs": 23600.0,
+      "endMs": 27337.5,
+      "timestampMs": null,
+      "confidence": null
+    }
+  ],
+  "boundaries": [
+    {
+      "text": "روسیکوئل",
+      "offset": 1500000,
+      "duration": 5250000
+    },
+    {
+      "text": "دستورهای",
+      "offset": 7500000,
+      "duration": 5875000
+    },
+    {
+      "text": "ساخت",
+      "offset": 13375000,
+      "duration": 3750000
+    },
+    {
+      "text": "و",
+      "offset": 17250000,
+      "duration": 375000
+    },
+    {
+      "text": "تغییر",
+      "offset": 18000000,
+      "duration": 4250000
+    },
+    {
+      "text": "جدول",
+      "offset": 22375000,
+      "duration": 4500000
+    },
+    {
+      "text": "درج",
+      "offset": 27250000,
+      "duration": 2750000
+    },
+    {
+      "text": "ویرایش",
+      "offset": 30250000,
+      "duration": 4375000
+    },
+    {
+      "text": "و",
+      "offset": 35000000,
+      "duration": 375000
+    },
+    {
+      "text": "حذف",
+      "offset": 35625000,
+      "duration": 3125000
+    },
+    {
+      "text": "داده",
+      "offset": 38875000,
+      "duration": 2500000
+    },
+    {
+      "text": "را",
+      "offset": 41375000,
+      "duration": 875000
+    },
+    {
+      "text": "پشتیبانی",
+      "offset": 42375000,
+      "duration": 6000000
+    },
+    {
+      "text": "می‌کند",
+      "offset": 48375000,
+      "duration": 4625000
+    },
+    {
+      "text": "برای",
+      "offset": 61750000,
+      "duration": 2750000
+    },
+    {
+      "text": "خواندن",
+      "offset": 64750000,
+      "duration": 3750000
+    },
+    {
+      "text": "داده",
+      "offset": 69000000,
+      "duration": 2500000
+    },
+    {
+      "text": "فیلتر",
+      "offset": 71750000,
+      "duration": 4000000
+    },
+    {
+      "text": "حذف",
+      "offset": 75875000,
+      "duration": 3750000
+    },
+    {
+      "text": "تکراری‌ها",
+      "offset": 79750000,
+      "duration": 5875000
+    },
+    {
+      "text": "مرتب‌سازی",
+      "offset": 85750000,
+      "duration": 7375000
+    },
+    {
+      "text": "و",
+      "offset": 93250000,
+      "duration": 500000
+    },
+    {
+      "text": "صفحه‌بندی",
+      "offset": 94250000,
+      "duration": 6875000
+    },
+    {
+      "text": "با",
+      "offset": 101375000,
+      "duration": 1250000
+    },
+    {
+      "text": "LIMIT",
+      "offset": 102875000,
+      "duration": 4125000
+    },
+    {
+      "text": "و",
+      "offset": 107125000,
+      "duration": 500000
+    },
+    {
+      "text": "OFFSET",
+      "offset": 108000000,
+      "duration": 4875000
+    },
+    {
+      "text": "در",
+      "offset": 113000000,
+      "duration": 1625000
+    },
+    {
+      "text": "دسترس‌اند",
+      "offset": 114750000,
+      "duration": 6625000
+    },
+    {
+      "text": "اتصال",
+      "offset": 130625000,
+      "duration": 4500000
+    },
+    {
+      "text": "داخلی",
+      "offset": 135625000,
+      "duration": 4500000
+    },
+    {
+      "text": "چپ",
+      "offset": 140500000,
+      "duration": 2375000
+    },
+    {
+      "text": "و",
+      "offset": 143125000,
+      "duration": 375000
+    },
+    {
+      "text": "ضرب",
+      "offset": 143625000,
+      "duration": 3375000
+    },
+    {
+      "text": "دکارتی",
+      "offset": 147125000,
+      "duration": 5125000
+    },
+    {
+      "text": "همراه",
+      "offset": 152625000,
+      "duration": 4250000
+    },
+    {
+      "text": "با",
+      "offset": 157000000,
+      "duration": 1250000
+    },
+    {
+      "text": "گروه‌بندی",
+      "offset": 158500000,
+      "duration": 6875000
+    },
+    {
+      "text": "و",
+      "offset": 165625000,
+      "duration": 500000
+    },
+    {
+      "text": "تابع‌های",
+      "offset": 166750000,
+      "duration": 5625000
+    },
+    {
+      "text": "تجمیعی",
+      "offset": 172500000,
+      "duration": 5250000
+    },
+    {
+      "text": "مثل",
+      "offset": 177875000,
+      "duration": 3125000
+    },
+    {
+      "text": "شمارش",
+      "offset": 181000000,
+      "duration": 4375000
+    },
+    {
+      "text": "و",
+      "offset": 185750000,
+      "duration": 500000
+    },
+    {
+      "text": "میانگین",
+      "offset": 186750000,
+      "duration": 4625000
+    },
+    {
+      "text": "وجود",
+      "offset": 191500000,
+      "duration": 3000000
+    },
+    {
+      "text": "دارند",
+      "offset": 194625000,
+      "duration": 4000000
+    },
+    {
+      "text": "مقدارهای",
+      "offset": 208125000,
+      "duration": 5500000
+    },
+    {
+      "text": "عددی",
+      "offset": 214375000,
+      "duration": 4125000
+    },
+    {
+      "text": "متن",
+      "offset": 218875000,
+      "duration": 3250000
+    },
+    {
+      "text": "بولی",
+      "offset": 222375000,
+      "duration": 2500000
+    },
+    {
+      "text": "باینری",
+      "offset": 225125000,
+      "duration": 4500000
+    },
+    {
+      "text": "و",
+      "offset": 229875000,
+      "duration": 625000
+    },
+    {
+      "text": "NULL",
+      "offset": 231125000,
+      "duration": 4625000
+    },
+    {
+      "text": "کنار",
+      "offset": 236000000,
+      "duration": 3375000
+    },
+    {
+      "text": "قیدهای",
+      "offset": 239500000,
+      "duration": 4750000
+    },
+    {
+      "text": "یکتایی",
+      "offset": 244250000,
+      "duration": 4750000
+    },
+    {
+      "text": "و",
+      "offset": 249125000,
+      "duration": 625000
+    },
+    {
+      "text": "خالی‌نبودن",
+      "offset": 250250000,
+      "duration": 7125000
+    },
+    {
+      "text": "ستون‌ها",
+      "offset": 257375000,
+      "duration": 4750000
+    },
+    {
+      "text": "استفاده",
+      "offset": 262375000,
+      "duration": 5250000
+    },
+    {
+      "text": "می‌شوند",
+      "offset": 267750000,
+      "duration": 5625000
+    }
+  ]
+}

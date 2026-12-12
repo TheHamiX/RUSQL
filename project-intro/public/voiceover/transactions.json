@@ -1,0 +1,383 @@
+{
+  "voice": "fa-IR-DilaraNeural",
+  "rate": "+0%",
+  "signature": "cdc0a9cbbb7b8e1a0ce8ba9566aea803e815ace4dc3d55da7eff55c85349f67a",
+  "captions": [
+    {
+      "text": "با BEGIN یک تراکنش شروع می‌شود؛",
+      "startMs": 125.0,
+      "endMs": 2162.5,
+      "timestampMs": null,
+      "confidence": null
+    },
+    {
+      "text": "COMMIT تغییرها را ثبت می‌کند و ROLLBACK آن‌ها را کنار می‌گذارد",
+      "startMs": 2187.5,
+      "endMs": 6075.0,
+      "timestampMs": null,
+      "confidence": null
+    },
+    {
+      "text": "در رابط Rust اجرای اتمی یک مجموعه دستور همهٔ تغییرها را",
+      "startMs": 6975.0,
+      "endMs": 10812.5,
+      "timestampMs": null,
+      "confidence": null
+    },
+    {
+      "text": "با هم اعمال می‌کند برای ذخیره ابتدا فایل موقت نوشته و",
+      "startMs": 10825.0,
+      "endMs": 15512.5,
+      "timestampMs": null,
+      "confidence": null
+    },
+    {
+      "text": "همگام می‌شود و سپس جای فایل اصلی را می‌گیرد هر اتصال",
+      "startMs": 15562.5,
+      "endMs": 19987.5,
+      "timestampMs": null,
+      "confidence": null
+    },
+    {
+      "text": "فایل‌محور قفل انحصاری دارد؛ بازکردن هم‌زمان همان پایگاه از اتصال دیگر",
+      "startMs": 19987.5,
+      "endMs": 25025.0,
+      "timestampMs": null,
+      "confidence": null
+    },
+    {
+      "text": "با خطا روبه‌رو می‌شود",
+      "startMs": 25050.0,
+      "endMs": 26362.5,
+      "timestampMs": null,
+      "confidence": null
+    }
+  ],
+  "boundaries": [
+    {
+      "text": "با",
+      "offset": 1250000,
+      "duration": 750000
+    },
+    {
+      "text": "BEGIN",
+      "offset": 2500000,
+      "duration": 4250000
+    },
+    {
+      "text": "یک",
+      "offset": 6875000,
+      "duration": 1750000
+    },
+    {
+      "text": "تراکنش",
+      "offset": 8875000,
+      "duration": 5375000
+    },
+    {
+      "text": "شروع",
+      "offset": 14250000,
+      "duration": 2750000
+    },
+    {
+      "text": "می‌شود؛",
+      "offset": 17000000,
+      "duration": 4625000
+    },
+    {
+      "text": "COMMIT",
+      "offset": 21875000,
+      "duration": 4625000
+    },
+    {
+      "text": "تغییرها",
+      "offset": 26625000,
+      "duration": 5125000
+    },
+    {
+      "text": "را",
+      "offset": 31875000,
+      "duration": 875000
+    },
+    {
+      "text": "ثبت",
+      "offset": 32875000,
+      "duration": 3125000
+    },
+    {
+      "text": "می‌کند",
+      "offset": 36125000,
+      "duration": 4375000
+    },
+    {
+      "text": "و",
+      "offset": 40750000,
+      "duration": 625000
+    },
+    {
+      "text": "ROLLBACK",
+      "offset": 41875000,
+      "duration": 6250000
+    },
+    {
+      "text": "آن‌ها",
+      "offset": 48250000,
+      "duration": 2625000
+    },
+    {
+      "text": "را",
+      "offset": 50875000,
+      "duration": 875000
+    },
+    {
+      "text": "کنار",
+      "offset": 51875000,
+      "duration": 3125000
+    },
+    {
+      "text": "می‌گذارد",
+      "offset": 55000000,
+      "duration": 5750000
+    },
+    {
+      "text": "در",
+      "offset": 69750000,
+      "duration": 1250000
+    },
+    {
+      "text": "رابط",
+      "offset": 71375000,
+      "duration": 3625000
+    },
+    {
+      "text": "Rust",
+      "offset": 75250000,
+      "duration": 2875000
+    },
+    {
+      "text": "اجرای",
+      "offset": 78500000,
+      "duration": 4375000
+    },
+    {
+      "text": "اتمی",
+      "offset": 83125000,
+      "duration": 3750000
+    },
+    {
+      "text": "یک",
+      "offset": 87125000,
+      "duration": 1750000
+    },
+    {
+      "text": "مجموعه",
+      "offset": 89125000,
+      "duration": 4875000
+    },
+    {
+      "text": "دستور",
+      "offset": 94125000,
+      "duration": 4250000
+    },
+    {
+      "text": "همهٔ",
+      "offset": 98500000,
+      "duration": 3250000
+    },
+    {
+      "text": "تغییرها",
+      "offset": 102000000,
+      "duration": 5125000
+    },
+    {
+      "text": "را",
+      "offset": 107125000,
+      "duration": 1000000
+    },
+    {
+      "text": "با",
+      "offset": 108250000,
+      "duration": 1375000
+    },
+    {
+      "text": "هم",
+      "offset": 109750000,
+      "duration": 1625000
+    },
+    {
+      "text": "اعمال",
+      "offset": 111750000,
+      "duration": 4000000
+    },
+    {
+      "text": "می‌کند",
+      "offset": 115875000,
+      "duration": 4750000
+    },
+    {
+      "text": "برای",
+      "offset": 129625000,
+      "duration": 2875000
+    },
+    {
+      "text": "ذخیره",
+      "offset": 132750000,
+      "duration": 4625000
+    },
+    {
+      "text": "ابتدا",
+      "offset": 137875000,
+      "duration": 3750000
+    },
+    {
+      "text": "فایل",
+      "offset": 141750000,
+      "duration": 3500000
+    },
+    {
+      "text": "موقت",
+      "offset": 145250000,
+      "duration": 4500000
+    },
+    {
+      "text": "نوشته",
+      "offset": 149875000,
+      "duration": 4500000
+    },
+    {
+      "text": "و",
+      "offset": 154625000,
+      "duration": 500000
+    },
+    {
+      "text": "همگام",
+      "offset": 155625000,
+      "duration": 4000000
+    },
+    {
+      "text": "می‌شود",
+      "offset": 159625000,
+      "duration": 4500000
+    },
+    {
+      "text": "و",
+      "offset": 164250000,
+      "duration": 500000
+    },
+    {
+      "text": "سپس",
+      "offset": 165125000,
+      "duration": 3375000
+    },
+    {
+      "text": "جای",
+      "offset": 168750000,
+      "duration": 2000000
+    },
+    {
+      "text": "فایل",
+      "offset": 170750000,
+      "duration": 3625000
+    },
+    {
+      "text": "اصلی",
+      "offset": 174375000,
+      "duration": 3250000
+    },
+    {
+      "text": "را",
+      "offset": 177750000,
+      "duration": 1000000
+    },
+    {
+      "text": "می‌گیرد",
+      "offset": 178875000,
+      "duration": 5125000
+    },
+    {
+      "text": "هر",
+      "offset": 193125000,
+      "duration": 1500000
+    },
+    {
+      "text": "اتصال",
+      "offset": 195250000,
+      "duration": 4625000
+    },
+    {
+      "text": "فایل‌محور",
+      "offset": 199875000,
+      "duration": 7375000
+    },
+    {
+      "text": "قفل",
+      "offset": 207625000,
+      "duration": 3125000
+    },
+    {
+      "text": "انحصاری",
+      "offset": 210875000,
+      "duration": 5375000
+    },
+    {
+      "text": "دارد؛",
+      "offset": 216375000,
+      "duration": 3625000
+    },
+    {
+      "text": "بازکردن",
+      "offset": 220125000,
+      "duration": 6375000
+    },
+    {
+      "text": "هم‌زمان",
+      "offset": 226875000,
+      "duration": 5125000
+    },
+    {
+      "text": "همان",
+      "offset": 232125000,
+      "duration": 3000000
+    },
+    {
+      "text": "پایگاه",
+      "offset": 235250000,
+      "duration": 4750000
+    },
+    {
+      "text": "از",
+      "offset": 240125000,
+      "duration": 1500000
+    },
+    {
+      "text": "اتصال",
+      "offset": 241875000,
+      "duration": 4750000
+    },
+    {
+      "text": "دیگر",
+      "offset": 246750000,
+      "duration": 3500000
+    },
+    {
+      "text": "با",
+      "offset": 250500000,
+      "duration": 1125000
+    },
+    {
+      "text": "خطا",
+      "offset": 251750000,
+      "duration": 3000000
+    },
+    {
+      "text": "روبه‌رو",
+      "offset": 255000000,
+      "duration": 3875000
+    },
+    {
+      "text": "می‌شود",
+      "offset": 259000000,
+      "duration": 4625000
+    }
+  ]
+}

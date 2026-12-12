@@ -6,8 +6,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Bound;
 use std::rc::Rc;
 
-use crate::ast::*;
 use crate::ast::ColumnDef;
+use crate::ast::*;
 use crate::catalog::{resolve_columns, Catalog, IndexDef, Table};
 use crate::error::{Error, Result};
 use crate::eval::{contains_aggregate, eval_const_int_bound, eval_expr_bound, sql_truthy, Scope};
@@ -39,7 +39,16 @@ impl QueryResult {
 }
 
 pub fn execute_stmt(cat: &mut Catalog, stmt: Statement) -> Result<QueryResult> {
-    execute_stmt_bound(cat, &stmt, &Bindings::empty(), QueryLimits::default())
+    let control = crate::execution::ExecutionControl::new(
+        crate::ExecutionLimits::default(),
+        crate::CancellationToken::new(),
+    );
+    let empty = Bindings::empty();
+    let bindings = Bindings::Controlled {
+        bindings: &empty,
+        control: &control,
+    };
+    execute_stmt_bound(cat, &stmt, &bindings, QueryLimits::default())
 }
 pub(crate) fn execute_stmt_bound(
     cat: &mut Catalog,
@@ -48,7 +57,61 @@ pub(crate) fn execute_stmt_bound(
     query_limits: QueryLimits,
 ) -> Result<QueryResult> {
     crate::params::preflight(stmt, bindings)?;
+    bindings.step(0)?;
+    if crate::query::is_read(stmt) {
+        return crate::query::execute(cat, stmt, bindings, query_limits);
+    }
+    if let Statement::With { ctes, body } = stmt {
+        let mut staged = cat.clone();
+        let result = crate::query::with_definitions(cat, ctes, bindings, query_limits, |bound| {
+            execute_stmt_bound(&mut staged, body, bound, query_limits)
+        })?;
+        *cat = staged;
+        return Ok(result);
+    }
+    if !cat.constraints.is_empty()
+        || matches!(
+            stmt,
+            Statement::CreateConstrainedTable { .. } | Statement::AlterTable { .. }
+        )
+        || crate::query::contains_subquery(stmt)
+    {
+        let mut staged = cat.clone();
+        let result = crate::query::with_catalog(cat, bindings, query_limits, |bound| {
+            execute_raw(&mut staged, stmt, bound, query_limits)
+        })?;
+        if matches!(
+            stmt,
+            Statement::Insert { .. }
+                | Statement::InsertSelect { .. }
+                | Statement::Update { .. }
+                | Statement::Delete { .. }
+        ) {
+            crate::constraints::apply_references_bound(cat, &mut staged, bindings)?;
+        }
+        crate::constraints::validate_local_bound(&staged, bindings)?;
+        if !bindings.defer_constraints() {
+            crate::constraints::validate_catalog_bound(&staged, bindings)?;
+        }
+        *cat = staged;
+        return Ok(result);
+    }
+    execute_raw(cat, stmt, bindings, query_limits)
+}
+
+fn execute_raw(
+    cat: &mut Catalog,
+    stmt: &Statement,
+    bindings: &Bindings<'_>,
+    query_limits: QueryLimits,
+) -> Result<QueryResult> {
     match stmt {
+        Statement::CreateConstrainedTable {
+            name,
+            if_not_exists,
+            columns,
+            constraints,
+        } => crate::constraints::create_table(cat, name, *if_not_exists, columns, constraints),
         Statement::CreateTable {
             name,
             if_not_exists,
@@ -68,6 +131,7 @@ pub(crate) fn execute_stmt_bound(
             columns.clone(),
             *unique,
             *if_not_exists,
+            bindings,
         ),
         Statement::AlterTable { name, action } => {
             crate::schema::alter_table(cat, name.clone(), action.clone())
@@ -82,6 +146,18 @@ pub(crate) fn execute_stmt_bound(
             columns,
             rows,
         } => insert_rows(cat, table, columns, rows, bindings),
+        Statement::InsertSelect {
+            table,
+            columns,
+            query,
+        } => {
+            let statement =
+                crate::query::insert_statement(cat, table, columns, query, bindings, query_limits)?;
+            let Statement::Insert { rows, .. } = statement else {
+                unreachable!()
+            };
+            insert_rows(cat, table, columns, &rows, bindings)
+        }
         Statement::Update {
             table,
             assignments,
@@ -91,14 +167,17 @@ pub(crate) fn execute_stmt_bound(
             table,
             where_clause,
         } => delete_rows(cat, table, where_clause, bindings),
-        Statement::Select(select) => select_rows(cat, select, bindings, query_limits),
+        Statement::Select(_)
+        | Statement::CompoundSelect(_)
+        | Statement::With { .. }
+        | Statement::Derived(_) => crate::query::execute(cat, stmt, bindings, query_limits),
         Statement::Begin | Statement::Commit | Statement::Rollback => {
             Err(Error::new("transaction statement handled by the database"))
         }
     }
 }
 
-fn create_table(
+pub(crate) fn create_table(
     cat: &mut Catalog,
     name: String,
     if_not_exists: bool,
@@ -162,12 +241,16 @@ fn create_table(
 
 fn drop_table(cat: &mut Catalog, name: String, if_exists: bool) -> Result<QueryResult> {
     let key = name.to_ascii_lowercase();
+    if cat.tables.contains_key(&key) {
+        crate::constraints::guard_drop_table(cat, &key)?;
+    }
     if cat.tables.remove(&key).is_none() {
         if if_exists {
             return Ok(QueryResult::command("DROP TABLE"));
         }
         return Err(Error::new(format!("no such table: {name}")));
     }
+    cat.constraints.remove(&key);
     Ok(QueryResult::command("DROP TABLE"))
 }
 
@@ -178,13 +261,17 @@ fn create_index(
     columns: Vec<String>,
     unique: bool,
     if_not_exists: bool,
+    bindings: &Bindings<'_>,
 ) -> Result<QueryResult> {
     let t = cat.get_table_mut(&table)?;
     let iname = name.to_ascii_lowercase();
     if iname.is_empty() {
         return Err(Error::new("index name cannot be empty"));
     }
-    if t.indexes.contains_key(&iname) {
+    if t.indexes
+        .keys()
+        .any(|existing| existing.eq_ignore_ascii_case(&iname))
+    {
         if if_not_exists {
             return Ok(QueryResult::command("CREATE INDEX"));
         }
@@ -199,6 +286,7 @@ fn create_index(
     }
     let mut map: BTreeMap<Vec<Value>, Vec<usize>> = BTreeMap::new();
     for (ri, row) in t.rows.iter().enumerate() {
+        bindings.step(1)?;
         let key: Vec<Value> = col_idxs.iter().map(|&c| row[c].clone()).collect();
         map.entry(key).or_default().push(ri);
     }
@@ -251,6 +339,7 @@ fn insert_rows(
     let empty = Scope::default();
     let mut new_rows = Vec::with_capacity(value_rows.len());
     for exprs in value_rows {
+        bindings.step(1)?;
         if exprs.len() != col_indices.len() {
             return Err(Error::new(format!(
                 "INSERT has {} values but {} columns",
@@ -311,6 +400,7 @@ fn update_rows(
     };
     let mut updates = Vec::new();
     for ri in positions {
+        bindings.step(1)?;
         let row = &t.rows[ri];
         let scope = scope_from_row(&names, row);
         let keep = match &where_clause {
@@ -351,6 +441,7 @@ fn delete_rows(
         .unwrap_or_else(|| (0..t.rows.len()).collect());
     let mut removed = HashSet::new();
     for ri in positions {
+        bindings.step(1)?;
         let scope = scope_from_row(&names, &t.rows[ri]);
         let matched = match &where_clause {
             Some(expr) => sql_truthy(&eval_expr_bound(expr, &scope, None, bindings)?)?,
@@ -373,8 +464,8 @@ fn delete_rows(
 /// One joined row per entry plus the (table, column) layout of the FROM clause.
 type Source = (Vec<Scope>, Vec<(String, String)>);
 
-struct Proj<'a> {
-    expr: Cow<'a, Expr>,
+pub(crate) struct Proj<'a> {
+    pub(crate) expr: Cow<'a, Expr>,
     name: String,
 }
 
@@ -390,6 +481,22 @@ pub(crate) fn select_rows(
     bindings: &Bindings<'_>,
     query_limits: QueryLimits,
 ) -> Result<QueryResult> {
+    let plan = plan_select(cat, sel, bindings)?;
+    run_select(cat, sel, plan, bindings, query_limits)
+}
+
+pub(crate) struct SelectPlan<'a> {
+    pub(crate) projections: Vec<Proj<'a>>,
+    pub(crate) names: Vec<String>,
+    pub(crate) aggregated: bool,
+    layout: Vec<(String, String)>,
+}
+
+pub(crate) fn plan_select<'a>(
+    cat: &Catalog,
+    sel: &'a Select,
+    bindings: &Bindings<'_>,
+) -> Result<SelectPlan<'a>> {
     let binding = validate::source_scope(cat, &sel.from, bindings)?;
     validate::select_clauses(sel, &binding, bindings)?;
     let layout: Vec<_> = binding
@@ -409,12 +516,12 @@ pub(crate) fn select_rows(
     for p in &projections {
         validate::expression(&p.expr, &binding, true, bindings)?;
         if aggregated {
-            validate::grouped(&p.expr, &binding, &sel.group_by)?;
+            validate::grouped(&p.expr, &binding, &sel.group_by, bindings)?;
         }
     }
     if aggregated {
         if let Some(having) = &sel.having {
-            validate::grouped(having, &binding, &sel.group_by)?;
+            validate::grouped(having, &binding, &sel.group_by, bindings)?;
         }
     }
     for ob in &sel.order_by {
@@ -453,7 +560,7 @@ pub(crate) fn select_rows(
         };
         validate::expression(order_expr, &binding, true, bindings)?;
         if aggregated {
-            validate::grouped(order_expr, &binding, &sel.group_by)?;
+            validate::grouped(order_expr, &binding, &sel.group_by, bindings)?;
         }
         // DISTINCT keeps one representative row per value, so ordering by an
         // expression outside the result set would silently depend on which
@@ -468,12 +575,36 @@ pub(crate) fn select_rows(
             ));
         }
     }
+    Ok(SelectPlan {
+        projections,
+        names,
+        aggregated,
+        layout,
+    })
+}
+
+pub(crate) fn run_select(
+    cat: &Catalog,
+    sel: &Select,
+    plan: SelectPlan<'_>,
+    bindings: &Bindings<'_>,
+    query_limits: QueryLimits,
+) -> Result<QueryResult> {
+    let SelectPlan {
+        projections,
+        names,
+        aggregated,
+        layout,
+    } = plan;
+    let execution = bindings.execution_limits();
+    let mut output_bytes = 0;
     let mut budget = QueryBudget::new(query_limits);
     let (scopes, _) =
         build_initial_source(cat, &sel.from, &sel.where_clause, bindings, &mut budget)?;
 
     let mut filtered = Vec::new();
     for s in scopes {
+        bindings.step(1)?;
         let keep = match &sel.where_clause {
             Some(e) => sql_truthy(&eval_expr_bound(e, &s, None, bindings)?)?,
             None => true,
@@ -486,6 +617,7 @@ pub(crate) fn select_rows(
     let mut out: Vec<OutRow> = Vec::new();
     if aggregated {
         let mut groups: BTreeMap<Vec<Value>, Vec<Scope>> = BTreeMap::new();
+        let mut group_key_bytes = 0;
         if sel.group_by.is_empty() {
             groups.insert(Vec::new(), filtered);
         } else {
@@ -495,6 +627,10 @@ pub(crate) fn select_rows(
                 let mut key = Vec::with_capacity(sel.group_by.len());
                 for g in &sel.group_by {
                     key.push(eval_expr_bound(g, &s, None, bindings)?);
+                }
+                if !groups.contains_key(&key) {
+                    execution.check_rows(groups.len().saturating_add(1), "group")?;
+                    execution.charge_bytes(&mut group_key_bytes, row_bytes(&key), "group key")?;
                 }
                 groups.entry(key).or_default().push(s);
             }
@@ -513,6 +649,8 @@ pub(crate) fn select_rows(
             for p in &projections {
                 values.push(eval_expr_bound(&p.expr, &rep, Some(&group), bindings)?);
             }
+            execution.check_rows(out.len().saturating_add(1), "output")?;
+            execution.charge_bytes(&mut output_bytes, row_bytes(&values), "output")?;
             out.push(OutRow {
                 values,
                 scope: rep,
@@ -527,6 +665,8 @@ pub(crate) fn select_rows(
             for p in &projections {
                 values.push(eval_expr_bound(&p.expr, &s, None, bindings)?);
             }
+            execution.check_rows(out.len().saturating_add(1), "output")?;
+            execution.charge_bytes(&mut output_bytes, row_bytes(&values), "output")?;
             out.push(OutRow {
                 values,
                 scope: s,
@@ -555,11 +695,13 @@ pub(crate) fn select_rows(
         let retain = limit
             .map(|limit| offset.saturating_add(limit))
             .filter(|&retain| retain < out.len());
+        let mut order_key_bytes = 0;
         let keyed = out.into_iter().map(|r| -> Result<_> {
             let mut keys = Vec::with_capacity(sel.order_by.len());
             for ob in &sel.order_by {
                 keys.push(order_value(&ob.expr, &r, &names, bindings)?);
             }
+            execution.charge_bytes(&mut order_key_bytes, row_bytes(&keys), "order key")?;
             Ok((keys, r))
         });
         let ordered = ordered_limit(
@@ -678,7 +820,7 @@ fn expr_name(expr: &Expr) -> String {
 }
 
 /// Table and column names for one source, shared by every row scope.
-fn column_names(label: &str, columns: &[ColumnDef]) -> Vec<(Rc<str>, Rc<str>)> {
+pub(crate) fn column_names(label: &str, columns: &[ColumnDef]) -> Vec<(Rc<str>, Rc<str>)> {
     let label: Rc<str> = Rc::from(label);
     columns
         .iter()
@@ -822,14 +964,14 @@ fn resolve_left_join_col(
             count += 1;
         }
     }
-    if count == 1 { idx } else { None }
+    if count == 1 {
+        idx
+    } else {
+        None
+    }
 }
 
-fn resolve_right_join_col(
-    expr: &Expr,
-    label: &str,
-    columns: &[ColumnDef],
-) -> Option<usize> {
+fn resolve_right_join_col(expr: &Expr, label: &str, columns: &[ColumnDef]) -> Option<usize> {
     let Expr::Column { table, name } = expr else {
         return None;
     };
@@ -846,10 +988,14 @@ fn resolve_right_join_col(
             count += 1;
         }
     }
-    if count == 1 { idx } else { None }
+    if count == 1 {
+        idx
+    } else {
+        None
+    }
 }
 
-fn scope_from_row(names: &[(Rc<str>, Rc<str>)], row: &Row) -> Scope {
+pub(crate) fn scope_from_row(names: &[(Rc<str>, Rc<str>)], row: &Row) -> Scope {
     Scope {
         entries: names
             .iter()
@@ -878,7 +1024,7 @@ fn build_initial_source(
 ) -> Result<Source> {
     if let Some(tr) = from {
         if tr.joins.is_empty() {
-            let table = cat.get_table(&tr.name)?;
+            let table = crate::query::table(cat, bindings, &tr.name)?;
             let label = tr.alias.clone().unwrap_or_else(|| tr.name.clone());
             if let Some(positions) = lookup_index(table, &label, where_clause, bindings) {
                 return build_source(cat, from, Some(&positions), bindings, budget);
@@ -891,7 +1037,7 @@ fn build_initial_source(
 /// Candidate lookup only: callers always evaluate the complete predicate.
 /// Conjunctions can use composite equality indexes or any usable sub-index;
 /// disjunctions use an index only when both branches provide candidates.
-fn lookup_index(
+pub(crate) fn lookup_index(
     table: &Table,
     label: &str,
     where_clause: &Option<Expr>,
@@ -1088,7 +1234,7 @@ fn build_source(
             return Ok((vec![Scope::default()], Vec::new()));
         }
     };
-    let base = cat.get_table(&tr.name)?;
+    let base = crate::query::table(cat, bindings, &tr.name)?;
     let candidate_count = positions.map_or(base.rows.len(), |positions| {
         positions.iter().filter(|&&i| i < base.rows.len()).count()
     });
@@ -1106,6 +1252,7 @@ fn build_source(
     {
         // Charge each candidate row before its scope is built, in one pass.
         let mut push = |i: usize| -> Result<()> {
+            bindings.step(1)?;
             let row = &base.rows[i];
             let bytes = row_bytes(row);
             budget.charge_bytes(&mut used, bytes)?;
@@ -1130,10 +1277,13 @@ fn build_source(
     }
 
     for join in &tr.joins {
-        let right = cat.get_table(&join.table)?;
+        let right = crate::query::table(cat, bindings, &join.table)?;
         let rlabel = join.alias.clone().unwrap_or_else(|| join.table.clone());
         for c in &right.columns {
             layout.push((rlabel.clone(), c.name.clone()));
+        }
+        if scopes.is_empty() {
+            continue;
         }
         let rlabel: Rc<str> = Rc::from(rlabel.as_str());
         let right_names: Vec<Rc<str>> = right
@@ -1143,7 +1293,13 @@ fn build_source(
             .collect();
         let right_bytes: Vec<usize> = right.rows.iter().map(row_bytes).collect();
         let left_label = tr.alias.clone().unwrap_or_else(|| tr.name.clone());
-        let equi = equi_join_keys(join.on.as_ref(), &left_label, &rlabel, &base_names, &right.columns);
+        let equi = equi_join_keys(
+            join.on.as_ref(),
+            &left_label,
+            &rlabel,
+            &base_names,
+            &right.columns,
+        );
         let mut next = Vec::new();
         let mut next_bytes = Vec::new();
         let mut used = 0usize;
@@ -1153,16 +1309,21 @@ fn build_source(
             // semantics (left_count * right_count attempted pairs).
             budget.take_join_pairs(scopes.len().saturating_mul(right.rows.len()))?;
             let mut right_map: HashMap<Vec<Value>, Vec<usize>> = HashMap::new();
+            let execution = bindings.execution_limits();
+            let mut hash_bytes = 0;
+            execution.check_rows(right.rows.len(), "hash build")?;
             for (ri, rrow) in right.rows.iter().enumerate() {
+                bindings.step(1)?;
                 let mut key = Vec::with_capacity(right_keys.len());
                 let mut has_null = false;
                 for &ki in &right_keys {
-                    let v = rrow[ki].clone();
+                    let v = &rrow[ki];
                     if v.is_null() {
                         has_null = true;
                         break;
                     }
-                    key.push(v);
+                    execution.charge_bytes(&mut hash_bytes, v.payload_bytes(), "hash build")?;
+                    key.push(v.clone());
                 }
                 if has_null {
                     continue;
@@ -1170,6 +1331,7 @@ fn build_source(
                 right_map.entry(key).or_default().push(ri);
             }
             for (left, &left_bytes) in scopes.iter().zip(&scope_bytes) {
+                bindings.step(1)?;
                 let mut lkey = Vec::with_capacity(left_keys.len());
                 let mut has_null = false;
                 for &li in &left_keys {
@@ -1184,6 +1346,7 @@ fn build_source(
                 if !has_null {
                     if let Some(bucket) = right_map.get(&lkey) {
                         for &ri in bucket {
+                            bindings.step(1)?;
                             let rrow = &right.rows[ri];
                             let rbytes = right_bytes[ri];
                             budget.check_row_push(next.len())?;
@@ -1219,6 +1382,7 @@ fn build_source(
             for (left, &left_bytes) in scopes.iter().zip(&scope_bytes) {
                 let mut matched = false;
                 for (rrow, &rbytes) in right.rows.iter().zip(&right_bytes) {
+                    bindings.step(1)?;
                     budget.take_join_pair()?;
                     let mut combined = left.clone();
                     for (name, v) in right_names.iter().zip(rrow.iter()) {

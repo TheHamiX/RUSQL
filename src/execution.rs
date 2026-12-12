@@ -1,0 +1,97 @@
+//! Per-statement work and result bounds, plus cooperative cancellation.
+use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use crate::{Error, Result};
+
+/// A handle that may be shared with another thread to interrupt execution.
+/// Cancellation remains set until reset, including between statements.
+#[derive(Clone, Debug, Default)]
+pub struct CancellationToken(Arc<AtomicBool>);
+
+impl CancellationToken {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+    pub fn reset(&self) {
+        self.0.store(false, Ordering::Relaxed);
+    }
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+/// Bounds independent from SELECT source budgets. Bytes count value payloads,
+/// not allocator overhead. A work unit is an evaluated expression or visited
+/// source/join row, so this is a deterministic work ceiling, not a time limit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExecutionLimits {
+    pub max_output_rows: usize,
+    pub max_output_bytes: usize,
+    pub max_work_steps: u64,
+}
+
+impl Default for ExecutionLimits {
+    fn default() -> Self {
+        Self {
+            max_output_rows: 100_000,
+            max_output_bytes: 64 * 1024 * 1024,
+            max_work_steps: 100_000_000,
+        }
+    }
+}
+
+pub(crate) struct ExecutionControl {
+    pub(crate) limits: ExecutionLimits,
+    pub(crate) defer_constraints: bool,
+    token: CancellationToken,
+    remaining: Cell<u64>,
+}
+
+impl ExecutionControl {
+    pub(crate) fn cancellation(&self) -> CancellationToken {
+        self.token.clone()
+    }
+    pub(crate) fn new(limits: ExecutionLimits, token: CancellationToken) -> Self {
+        Self {
+            limits,
+            defer_constraints: false,
+            token,
+            remaining: Cell::new(limits.max_work_steps),
+        }
+    }
+    pub(crate) fn step(&self, count: u64) -> Result<()> {
+        if self.token.is_cancelled() {
+            return Err(Error::new("execution cancelled"));
+        }
+        let next = self
+            .remaining
+            .get()
+            .checked_sub(count)
+            .ok_or_else(|| Error::new("execution work limit exceeded"))?;
+        self.remaining.set(next);
+        Ok(())
+    }
+}
+
+impl ExecutionLimits {
+    pub(crate) fn check_rows(&self, count: usize, stage: &str) -> Result<()> {
+        if count > self.max_output_rows {
+            return Err(Error::new(format!("{stage} row limit exceeded")));
+        }
+        Ok(())
+    }
+    pub(crate) fn charge_bytes(&self, used: &mut usize, bytes: usize, stage: &str) -> Result<()> {
+        *used = used
+            .checked_add(bytes)
+            .ok_or_else(|| Error::new(format!("{stage} byte limit exceeded")))?;
+        if *used > self.max_output_bytes {
+            return Err(Error::new(format!("{stage} byte limit exceeded")));
+        }
+        Ok(())
+    }
+}

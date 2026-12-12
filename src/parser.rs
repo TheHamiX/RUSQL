@@ -20,6 +20,7 @@ pub(crate) fn parse_with_metadata(
         tokens,
         pos: 0,
         nesting: 0,
+        derived: Vec::new(),
         parameters: Default::default(),
     };
     let mut out = Vec::new();
@@ -44,6 +45,7 @@ struct Parser {
     tokens: Vec<Token>,
     pos: usize,
     nesting: usize,
+    derived: Vec<Vec<CommonTableExpr>>,
     parameters: crate::params::ParameterMetadata,
 }
 
@@ -133,7 +135,9 @@ impl Parser {
         } else if self.match_word("insert") {
             self.parse_insert()
         } else if self.match_word("select") {
-            Ok(Statement::Select(Box::new(self.parse_select()?)))
+            self.parse_select_statement()
+        } else if self.match_word("with") {
+            self.nested(Self::parse_with)
         } else if self.match_word("update") {
             self.parse_update()
         } else if self.match_word("delete") {
@@ -164,18 +168,34 @@ impl Parser {
             let name = self.parse_ident()?;
             self.expect_symbol(Sym::LParen)?;
             let mut columns = Vec::new();
+            let mut constraints = Vec::new();
             loop {
-                columns.push(self.parse_column_def()?);
+                if self.starts_table_constraint() {
+                    constraints.push(self.parse_table_constraint()?);
+                } else {
+                    let (column, extra) = self.parse_constrained_column()?;
+                    columns.push(column);
+                    constraints.extend(extra);
+                }
                 if !self.match_symbol(Sym::Comma) {
                     break;
                 }
             }
             self.expect_symbol(Sym::RParen)?;
-            Ok(Statement::CreateTable {
-                name,
-                if_not_exists,
-                columns,
-            })
+            if constraints.is_empty() {
+                Ok(Statement::CreateTable {
+                    name,
+                    if_not_exists,
+                    columns,
+                })
+            } else {
+                Ok(Statement::CreateConstrainedTable {
+                    name,
+                    if_not_exists,
+                    columns,
+                    constraints,
+                })
+            }
         } else {
             let unique = self.match_word("unique");
             self.expect_word("index")?;
@@ -209,7 +229,111 @@ impl Parser {
         }
     }
 
-    fn parse_column_def(&mut self) -> Result<ColumnDef> {
+    fn starts_table_constraint(&self) -> bool {
+        ["constraint", "primary", "unique", "check", "foreign"]
+            .iter()
+            .any(|word| self.peek_word(word))
+    }
+
+    fn parse_constraint_columns(&mut self) -> Result<Vec<String>> {
+        self.expect_symbol(Sym::LParen)?;
+        let mut columns = vec![self.parse_ident()?];
+        while self.match_symbol(Sym::Comma) {
+            columns.push(self.parse_ident()?);
+        }
+        self.expect_symbol(Sym::RParen)?;
+        Ok(columns)
+    }
+
+    fn parse_reference(&mut self, columns: Vec<String>) -> Result<TableConstraint> {
+        let referenced_table = self.parse_ident()?;
+        let referenced_columns = if matches!(self.peek(), Token::Symbol(Sym::LParen)) {
+            self.parse_constraint_columns()?
+        } else {
+            Vec::new()
+        };
+        let mut on_delete = ForeignKeyAction::NoAction;
+        let mut on_update = ForeignKeyAction::NoAction;
+        let (mut deleted, mut updated) = (false, false);
+        while self.match_word("on") {
+            let action = if self.match_word("delete") {
+                if deleted {
+                    return Err(Error::new("duplicate ON DELETE"));
+                }
+                deleted = true;
+                &mut on_delete
+            } else {
+                self.expect_word("update")?;
+                if updated {
+                    return Err(Error::new("duplicate ON UPDATE"));
+                }
+                updated = true;
+                &mut on_update
+            };
+            *action = if self.match_word("cascade") {
+                ForeignKeyAction::Cascade
+            } else if self.match_word("restrict") {
+                ForeignKeyAction::Restrict
+            } else if self.match_word("set") {
+                if self.match_word("null") {
+                    ForeignKeyAction::SetNull
+                } else {
+                    self.expect_word("default")?;
+                    ForeignKeyAction::SetDefault
+                }
+            } else {
+                self.expect_word("no")?;
+                self.expect_word("action")?;
+                ForeignKeyAction::NoAction
+            };
+        }
+        Ok(TableConstraint::ForeignKey {
+            columns,
+            referenced_table,
+            referenced_columns,
+            on_delete,
+            on_update,
+        })
+    }
+
+    fn parse_table_constraint(&mut self) -> Result<TableConstraint> {
+        let name = if self.match_word("constraint") {
+            Some(self.parse_ident()?)
+        } else {
+            None
+        };
+        let constraint = if self.match_word("primary") {
+            self.expect_word("key")?;
+            TableConstraint::PrimaryKey {
+                columns: self.parse_constraint_columns()?,
+            }
+        } else if self.match_word("unique") {
+            TableConstraint::Unique {
+                columns: self.parse_constraint_columns()?,
+            }
+        } else if self.match_word("check") {
+            self.expect_symbol(Sym::LParen)?;
+            let expr = self.parse_expr()?;
+            self.expect_symbol(Sym::RParen)?;
+            TableConstraint::Check { expr }
+        } else {
+            self.expect_word("foreign")?;
+            self.expect_word("key")?;
+            let columns = self.parse_constraint_columns()?;
+            self.expect_word("references")?;
+            self.parse_reference(columns)?
+        };
+        Ok(if let Some(name) = name {
+            TableConstraint::Named {
+                name,
+                constraint: Box::new(constraint),
+            }
+        } else {
+            constraint
+        })
+    }
+
+    fn parse_constrained_column(&mut self) -> Result<(ColumnDef, Vec<TableConstraint>)> {
         let name = self.parse_ident()?;
         let data_type = self.parse_data_type()?;
         let mut def = ColumnDef {
@@ -220,28 +344,75 @@ impl Parser {
             unique: false,
             default: None,
         };
+        let mut constraints = Vec::new();
         loop {
-            if self.match_word("not") {
-                self.expect_word("null")?;
-                def.not_null = true;
+            let name = if self.match_word("constraint") {
+                Some(self.parse_ident()?)
+            } else {
+                None
+            };
+            let constraint = if self.match_word("check") {
+                self.expect_symbol(Sym::LParen)?;
+                let expr = self.parse_expr()?;
+                self.expect_symbol(Sym::RParen)?;
+                Some(TableConstraint::Check { expr })
+            } else if self.match_word("references") {
+                Some(self.parse_reference(vec![def.name.clone()])?)
             } else if self.match_word("primary") {
                 self.expect_word("key")?;
-                def.primary_key = true;
-                def.not_null = true;
+                if name.is_some() {
+                    Some(TableConstraint::PrimaryKey {
+                        columns: vec![def.name.clone()],
+                    })
+                } else {
+                    if def.primary_key {
+                        return Err(Error::new("duplicate PRIMARY KEY"));
+                    }
+                    def.primary_key = true;
+                    def.not_null = true;
+                    None
+                }
             } else if self.match_word("unique") {
-                def.unique = true;
+                if name.is_some() {
+                    Some(TableConstraint::Unique {
+                        columns: vec![def.name.clone()],
+                    })
+                } else {
+                    def.unique = true;
+                    None
+                }
+            } else if name.is_some() {
+                return Err(Error::new(
+                    "named column constraint requires PRIMARY KEY, UNIQUE, CHECK or REFERENCES",
+                ));
+            } else if self.match_word("not") {
+                self.expect_word("null")?;
+                def.not_null = true;
+                None
             } else if self.match_word("default") {
                 let expr = self.parse_expr()?;
-                let value = const_value(&expr)
-                    .ok_or_else(|| Error::new("DEFAULT must be a constant value"))?;
-                def.default = Some(value);
+                def.default = Some(
+                    const_value(&expr)
+                        .ok_or_else(|| Error::new("DEFAULT must be a constant value"))?,
+                );
+                None
             } else if self.match_word("null") {
-                // explicit nullable: nothing to do
+                None
             } else {
                 break;
+            };
+            if let Some(constraint) = constraint {
+                constraints.push(if let Some(name) = name {
+                    TableConstraint::Named {
+                        name,
+                        constraint: Box::new(constraint),
+                    }
+                } else {
+                    constraint
+                });
             }
         }
-        Ok(def)
+        Ok((def, constraints))
     }
 
     fn parse_data_type(&mut self) -> Result<DataType> {
@@ -312,11 +483,27 @@ impl Parser {
                 AlterTableAction::RenameColumn { old_name, new_name }
             }
         } else if self.match_word("add") {
-            self.match_word("column");
-            AlterTableAction::AddColumn(self.parse_column_def()?)
+            if self.starts_table_constraint() {
+                AlterTableAction::AddConstraint(self.parse_table_constraint()?)
+            } else {
+                self.match_word("column");
+                let (column, constraints) = self.parse_constrained_column()?;
+                if constraints.is_empty() {
+                    AlterTableAction::AddColumn(column)
+                } else {
+                    AlterTableAction::AddConstrainedColumn {
+                        column,
+                        constraints,
+                    }
+                }
+            }
         } else if self.match_word("drop") {
-            self.match_word("column");
-            AlterTableAction::DropColumn(self.parse_ident()?)
+            if self.match_word("constraint") {
+                AlterTableAction::DropConstraint(self.parse_ident()?)
+            } else {
+                self.match_word("column");
+                AlterTableAction::DropColumn(self.parse_ident()?)
+            }
         } else {
             return Err(Error::new(format!(
                 "expected 'rename', 'add' or 'drop' after ALTER TABLE, found {}",
@@ -336,6 +523,13 @@ impl Parser {
                 columns.push(self.parse_ident()?);
             }
             self.expect_symbol(Sym::RParen)?;
+        }
+        if self.peek_word("select") || self.peek_word("with") {
+            return Ok(Statement::InsertSelect {
+                table,
+                columns,
+                query: Box::new(self.parse_query()?),
+            });
         }
         self.expect_word("values")?;
         let mut rows = Vec::new();
@@ -400,7 +594,100 @@ impl Parser {
         })
     }
 
-    fn parse_select(&mut self) -> Result<Select> {
+    fn parse_select_statement(&mut self) -> Result<Statement> {
+        self.derived.push(Vec::new());
+        let body = self.parse_select_body()?;
+        let ctes = self.derived.pop().expect("SELECT source frame exists");
+        Ok(if ctes.is_empty() {
+            body
+        } else {
+            Statement::With {
+                ctes,
+                body: Box::new(body),
+            }
+        })
+    }
+
+    fn parse_query(&mut self) -> Result<Statement> {
+        if self.match_word("with") {
+            self.nested(Self::parse_with)
+        } else {
+            self.expect_word("select")?;
+            self.nested(Self::parse_select_statement)
+        }
+    }
+
+    fn parse_with(&mut self) -> Result<Statement> {
+        if self.match_word("recursive") {
+            return Err(Error::new("recursive CTEs are not supported"));
+        }
+        let mut ctes = Vec::new();
+        loop {
+            let name = self.parse_ident()?;
+            let mut columns = Vec::new();
+            if self.match_symbol(Sym::LParen) {
+                columns.push(self.parse_ident()?);
+                while self.match_symbol(Sym::Comma) {
+                    columns.push(self.parse_ident()?);
+                }
+                self.expect_symbol(Sym::RParen)?;
+            }
+            self.expect_word("as")?;
+            self.expect_symbol(Sym::LParen)?;
+            let query = Box::new(self.parse_query()?);
+            self.expect_symbol(Sym::RParen)?;
+            ctes.push(CommonTableExpr {
+                name,
+                columns,
+                query,
+            });
+            if !self.match_symbol(Sym::Comma) {
+                break;
+            }
+        }
+        let body = Box::new(if self.match_word("insert") {
+            self.parse_insert()?
+        } else if self.match_word("update") {
+            self.parse_update()?
+        } else if self.match_word("delete") {
+            self.parse_delete()?
+        } else {
+            self.parse_query()?
+        });
+        Ok(Statement::With { ctes, body })
+    }
+
+    fn parse_select_body(&mut self) -> Result<Statement> {
+        let mut operands = vec![self.parse_select_core()?];
+        let mut operators = Vec::new();
+        while self.match_word("union") {
+            operators.push(if self.match_word("all") {
+                CompoundOperator::UnionAll
+            } else {
+                CompoundOperator::Union
+            });
+            self.expect_word("select")?;
+            operands.push(self.parse_select_core()?);
+        }
+        let (order_by, limit, offset) = self.parse_select_tail()?;
+        if operators.is_empty() {
+            let mut select = operands.pop().expect("first SELECT exists");
+            select.order_by = order_by;
+            select.limit = limit;
+            select.offset = offset;
+            Ok(Statement::Select(Box::new(select)))
+        } else {
+            Ok(Statement::CompoundSelect(Box::new(CompoundSelect {
+                operands,
+                operators,
+                order_by,
+                limit,
+                offset,
+            })))
+        }
+    }
+
+    fn parse_select_core(&mut self) -> Result<Select> {
         let distinct = self.match_word("distinct");
         let mut projections = vec![self.parse_select_item()?];
         while self.match_symbol(Sym::Comma) {
@@ -429,6 +716,20 @@ impl Parser {
         } else {
             None
         };
+        Ok(Select {
+            distinct,
+            projections,
+            from,
+            where_clause,
+            group_by,
+            having,
+            order_by: Vec::new(),
+            limit: None,
+            offset: None,
+        })
+    }
+
+    fn parse_select_tail(&mut self) -> Result<(Vec<OrderBy>, Option<Expr>, Option<Expr>)> {
         let mut order_by = Vec::new();
         if self.match_word("order") {
             self.expect_word("by")?;
@@ -460,17 +761,7 @@ impl Parser {
                 }
             }
         }
-        Ok(Select {
-            distinct,
-            projections,
-            from,
-            where_clause,
-            group_by,
-            having,
-            order_by,
-            limit,
-            offset,
-        })
+        Ok((order_by, limit, offset))
     }
 
     fn parse_select_item(&mut self) -> Result<SelectItem> {
@@ -503,8 +794,7 @@ impl Parser {
     }
 
     fn parse_table_ref(&mut self) -> Result<TableRef> {
-        let name = self.parse_ident()?;
-        let alias = self.parse_optional_alias()?;
+        let (name, alias) = self.parse_source()?;
         let mut joins = Vec::new();
         loop {
             let kind = if self.match_word("inner") {
@@ -522,8 +812,7 @@ impl Parser {
             } else {
                 break;
             };
-            let table = self.parse_ident()?;
-            let alias = self.parse_optional_alias()?;
+            let (table, alias) = self.parse_source()?;
             let on = if kind == JoinKind::Cross {
                 None
             } else {
@@ -538,6 +827,32 @@ impl Parser {
             });
         }
         Ok(TableRef { name, alias, joins })
+    }
+
+    fn parse_source(&mut self) -> Result<(String, Option<String>)> {
+        if !self.match_symbol(Sym::LParen) {
+            let name = self.parse_ident()?;
+            return Ok((name, self.parse_optional_alias()?));
+        }
+        let start = self.pos;
+        let query = Box::new(self.parse_query()?);
+        self.expect_symbol(Sym::RParen)?;
+        let alias = self
+            .parse_optional_alias()?
+            .ok_or_else(|| Error::new("derived table requires an alias"))?;
+        let mut name = format!("__rusql_derived_{start}");
+        while self.tokens.iter().any(|token| matches!(token, Token::Word(word) | Token::QuotedIdent(word) if word.eq_ignore_ascii_case(&name))) {
+            name.push('_');
+        }
+        self.derived
+            .last_mut()
+            .ok_or_else(|| Error::new("derived source outside SELECT"))?
+            .push(CommonTableExpr {
+                name: name.clone(),
+                columns: Vec::new(),
+                query: Box::new(Statement::Derived(query)),
+            });
+        Ok((name, Some(alias)))
     }
 
     // ----- expressions -----
@@ -591,6 +906,8 @@ impl Parser {
                         push(item);
                     }
                 }
+                Expr::InSubquery { expr, .. } => push(expr.as_ref()),
+                Expr::ScalarSubquery(_) | Expr::Exists(_) => {}
                 Expr::Function { args, .. } => {
                     for arg in args {
                         push(arg);
@@ -696,6 +1013,16 @@ impl Parser {
             }
             if self.match_word("in") {
                 self.expect_symbol(Sym::LParen)?;
+                if self.peek_word("select") || self.peek_word("with") {
+                    let query = Box::new(self.parse_query()?);
+                    self.expect_symbol(Sym::RParen)?;
+                    left = Self::checked_expr(Expr::InSubquery {
+                        expr: Box::new(left),
+                        query,
+                        negated,
+                    })?;
+                    continue;
+                }
                 let mut list = Vec::new();
                 if !matches!(self.peek(), Token::Symbol(Sym::RParen)) {
                     list.push(self.parse_expr()?);
@@ -840,6 +1167,11 @@ impl Parser {
             }
             Token::Symbol(Sym::LParen) => {
                 self.pos += 1;
+                if self.peek_word("select") || self.peek_word("with") {
+                    let query = Box::new(self.parse_query()?);
+                    self.expect_symbol(Sym::RParen)?;
+                    return Ok(Expr::ScalarSubquery(query));
+                }
                 let expr = self.parse_expr()?;
                 self.expect_symbol(Sym::RParen)?;
                 Ok(expr)
@@ -867,6 +1199,12 @@ impl Parser {
 
     fn parse_word_expr(&mut self, word: String) -> Result<Expr> {
         match word.as_str() {
+            "exists" => {
+                self.expect_symbol(Sym::LParen)?;
+                let query = Box::new(self.parse_query()?);
+                self.expect_symbol(Sym::RParen)?;
+                return Ok(Expr::Exists(query));
+            }
             "null" => return Ok(Expr::Literal(Value::Null)),
             "true" => return Ok(Expr::Literal(Value::Boolean(true))),
             "false" => return Ok(Expr::Literal(Value::Boolean(false))),
@@ -976,6 +1314,8 @@ fn is_reserved(word: &str) -> bool {
     matches!(
         word.to_ascii_lowercase().as_str(),
         "from"
+            | "with"
+            | "recursive"
             | "select"
             | "create"
             | "drop"
@@ -989,6 +1329,14 @@ fn is_reserved(word: &str) -> bool {
             | "transaction"
             | "table"
             | "index"
+            | "constraint"
+            | "check"
+            | "foreign"
+            | "references"
+            | "cascade"
+            | "restrict"
+            | "deferrable"
+            | "initially"
             | "unique"
             | "primary"
             | "key"

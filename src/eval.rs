@@ -85,7 +85,7 @@ pub(crate) fn sql_truthy(value: &Value) -> Result<bool> {
     }
 }
 
-fn sql_not(value: Value) -> Result<Value> {
+pub(crate) fn sql_not(value: Value) -> Result<Value> {
     let truth = sql_truthy(&value)?;
     Ok(if value.is_null() {
         Value::Null
@@ -189,6 +189,7 @@ pub fn contains_aggregate(expr: &Expr) -> bool {
                 || else_expr.as_deref().is_some_and(contains_aggregate)
         }
         Expr::Cast { expr, .. } => contains_aggregate(expr),
+        Expr::InSubquery { expr, .. } => contains_aggregate(expr),
         _ => false,
     }
 }
@@ -208,10 +209,16 @@ pub(crate) fn eval_expr_bound(
     group: Option<&[Scope]>,
     bindings: &Bindings<'_>,
 ) -> Result<Value> {
+    bindings.step(1)?;
     match expr {
         Expr::Parameter(p) => Ok(bindings.get(p.slot)?.clone()),
         Expr::Literal(v) => Ok(v.clone()),
-        Expr::Column { table, name } => scope.get(table.as_deref(), name),
+        Expr::Column { table, name } => {
+            crate::query::column(scope, table.as_deref(), name, bindings)
+        }
+        Expr::ScalarSubquery(_) | Expr::Exists(_) | Expr::InSubquery { .. } => {
+            crate::query::eval_subquery(expr, scope, group, bindings)
+        }
         Expr::Star => Err(Error::new("'*' is not allowed here")),
         Expr::Unary { op, expr } => {
             let v = eval_expr_bound(expr, scope, group, bindings)?;
@@ -231,6 +238,10 @@ pub(crate) fn eval_expr_bound(
                 return Ok(Value::Boolean(true));
             }
             let r = eval_expr_bound(right, scope, group, bindings)?;
+            if *op == BinaryOp::Concat && !l.is_null() && !r.is_null() {
+                reject_blobs([&l, &r])?;
+                check_text_bytes(bindings, l.to_text().len().checked_add(r.to_text().len()))?;
+            }
             eval_binary(op, &l, &r)
         }
         Expr::Function {
@@ -298,7 +309,7 @@ pub(crate) fn eval_expr_bound(
                 return Ok(Value::Null);
             }
             reject_blobs([&v, &p])?;
-            let matched = like_match(&v.to_text(), &p.to_text());
+            let matched = like_match(&v.to_text(), &p.to_text(), bindings)?;
             Ok(Value::Boolean(if *negated { !matched } else { matched }))
         }
         Expr::Case {
@@ -350,7 +361,7 @@ fn eval_case(
     }
 }
 
-fn negate(v: &Value) -> Result<Value> {
+pub(crate) fn negate(v: &Value) -> Result<Value> {
     match v {
         Value::Null => Ok(Value::Null),
         Value::Integer(i) => i
@@ -364,7 +375,7 @@ fn negate(v: &Value) -> Result<Value> {
     }
 }
 
-fn add_values(a: &Value, b: &Value) -> Result<Value> {
+pub(crate) fn add_values(a: &Value, b: &Value) -> Result<Value> {
     match (to_num(a), to_num(b)) {
         (Some(Num::Int(x)), Some(Num::Int(y))) => x
             .checked_add(y)
@@ -432,7 +443,7 @@ fn eval_arith(op: &BinaryOp, a: &Value, b: &Value) -> Result<Value> {
     Ok(Value::Real(value))
 }
 
-fn eval_binary(op: &BinaryOp, l: &Value, r: &Value) -> Result<Value> {
+pub(crate) fn eval_binary(op: &BinaryOp, l: &Value, r: &Value) -> Result<Value> {
     match op {
         BinaryOp::And => sql_and(l, r),
         BinaryOp::Or => sql_or(l, r),
@@ -490,6 +501,9 @@ fn eval_function(
         args.iter().any(|arg| matches!(arg, Expr::Star)),
     )?;
     if is_aggregate_name(&lower) {
+        if let Some(group) = bindings.disk_group() {
+            return group.aggregate(&lower, args, distinct, bindings);
+        }
         let g = group.ok_or_else(|| {
             Error::new(format!("aggregate function {lower}() is not allowed here"))
         })?;
@@ -520,15 +534,26 @@ fn eval_function(
     for a in args {
         argv.push(eval_expr_bound(a, scope, group, bindings)?);
     }
-    eval_scalar(&lower, &argv)
+    eval_scalar(&lower, &argv, bindings)
 }
 
 /// Returns true when `value` should be kept for a (possibly DISTINCT)
 /// aggregate: always true without DISTINCT, or on first sighting with it.
-fn keep_distinct(value: &Value, seen: &mut Option<HashSet<Value>>) -> bool {
+fn keep_distinct(
+    value: &Value,
+    seen: &mut Option<HashSet<Value>>,
+    bytes: &mut usize,
+    bindings: &Bindings<'_>,
+) -> Result<bool> {
     match seen {
-        Some(set) => set.insert(value.clone()),
-        None => true,
+        Some(set) if !set.contains(value) => {
+            let limits = bindings.execution_limits();
+            limits.check_rows(set.len().saturating_add(1), "aggregate DISTINCT")?;
+            limits.charge_bytes(bytes, value.payload_bytes(), "aggregate DISTINCT")?;
+            Ok(set.insert(value.clone()))
+        }
+        Some(_) => Ok(false),
+        None => Ok(true),
     }
 }
 
@@ -556,6 +581,7 @@ fn eval_aggregate(
     // Accumulate each aggregate in one pass over the group, without
     // materializing a Vec<Value> per aggregate call. DISTINCT keeps a small
     // seen-set instead of a full vector plus a retain pass.
+    let mut distinct_bytes = 0;
     match name {
         "count" => {
             let mut n = 0i64;
@@ -566,7 +592,7 @@ fn eval_aggregate(
                 if v.is_null() {
                     continue;
                 }
-                if !keep_distinct(&v, &mut seen) {
+                if !keep_distinct(&v, &mut seen, &mut distinct_bytes, bindings)? {
                     continue;
                 }
                 n += 1;
@@ -580,7 +606,7 @@ fn eval_aggregate(
                 if distinct { Some(HashSet::new()) } else { None };
             for s in group {
                 let v = eval_expr_bound(&args[0], s, None, bindings)?;
-                if v.is_null() || !keep_distinct(&v, &mut seen) {
+                if v.is_null() || !keep_distinct(&v, &mut seen, &mut distinct_bytes, bindings)? {
                     continue;
                 }
                 acc = add_values(&acc, &v)?;
@@ -599,7 +625,7 @@ fn eval_aggregate(
                 if distinct { Some(HashSet::new()) } else { None };
             for s in group {
                 let v = eval_expr_bound(&args[0], s, None, bindings)?;
-                if v.is_null() || !keep_distinct(&v, &mut seen) {
+                if v.is_null() || !keep_distinct(&v, &mut seen, &mut distinct_bytes, bindings)? {
                     continue;
                 }
                 sum += v
@@ -619,7 +645,7 @@ fn eval_aggregate(
                 if distinct { Some(HashSet::new()) } else { None };
             for s in group {
                 let v = eval_expr_bound(&args[0], s, None, bindings)?;
-                if v.is_null() || !keep_distinct(&v, &mut seen) {
+                if v.is_null() || !keep_distinct(&v, &mut seen, &mut distinct_bytes, bindings)? {
                     continue;
                 }
                 match &mut best {
@@ -661,7 +687,14 @@ fn reject_blobs<'a>(args: impl IntoIterator<Item = &'a Value>) -> Result<()> {
     }
 }
 
-fn eval_scalar(name: &str, args: &[Value]) -> Result<Value> {
+fn check_text_bytes(bindings: &Bindings<'_>, bytes: Option<usize>) -> Result<()> {
+    let bytes = bytes.ok_or_else(|| Error::new("scalar byte limit exceeded"))?;
+    bindings
+        .execution_limits()
+        .charge_bytes(&mut 0, bytes, "scalar")
+}
+
+fn eval_scalar(name: &str, args: &[Value], bindings: &Bindings<'_>) -> Result<Value> {
     if matches!(
         name,
         "lower" | "upper" | "trim" | "ltrim" | "rtrim" | "replace" | "concat"
@@ -703,7 +736,14 @@ fn eval_scalar(name: &str, args: &[Value]) -> Result<Value> {
             if args[0].is_null() {
                 Ok(Value::Null)
             } else {
-                Ok(Value::Text(args[0].to_text().to_lowercase()))
+                let input = args[0].to_text();
+                let size = input
+                    .chars()
+                    .flat_map(char::to_lowercase)
+                    .try_fold(0usize, |size, c| size.checked_add(c.len_utf8()));
+                check_text_bytes(bindings, size)?;
+                bindings.step(input.chars().count() as u64)?;
+                Ok(Value::Text(input.to_lowercase()))
             }
         }
         "upper" => {
@@ -711,7 +751,14 @@ fn eval_scalar(name: &str, args: &[Value]) -> Result<Value> {
             if args[0].is_null() {
                 Ok(Value::Null)
             } else {
-                Ok(Value::Text(args[0].to_text().to_uppercase()))
+                let input = args[0].to_text();
+                let size = input
+                    .chars()
+                    .flat_map(char::to_uppercase)
+                    .try_fold(0usize, |size, c| size.checked_add(c.len_utf8()));
+                check_text_bytes(bindings, size)?;
+                bindings.step(input.chars().count() as u64)?;
+                Ok(Value::Text(input.to_uppercase()))
             }
         }
         "length" | "char_length" | "len" => {
@@ -785,11 +832,21 @@ fn eval_scalar(name: &str, args: &[Value]) -> Result<Value> {
             if args.iter().any(|v| v.is_null()) {
                 return Ok(Value::Null);
             }
-            Ok(Value::Text(
-                args[0]
-                    .to_text()
-                    .replace(&args[1].to_text(), &args[2].to_text()),
-            ))
+            let input = args[0].to_text();
+            let from = args[1].to_text();
+            let to = args[2].to_text();
+            bindings.step(input.len() as u64)?;
+            let count = input.matches(&from).count();
+            let size = count
+                .checked_mul(from.len())
+                .and_then(|removed| input.len().checked_sub(removed))
+                .and_then(|kept| {
+                    count
+                        .checked_mul(to.len())
+                        .and_then(|added| kept.checked_add(added))
+                });
+            check_text_bytes(bindings, size)?;
+            Ok(Value::Text(input.replace(&from, &to)))
         }
         "abs" => {
             expect_arity(args, 1, name)?;
@@ -876,6 +933,13 @@ fn eval_scalar(name: &str, args: &[Value]) -> Result<Value> {
             }
         }
         "concat" => {
+            if args.iter().any(Value::is_null) {
+                return Ok(Value::Null);
+            }
+            let size = args.iter().try_fold(0usize, |size, value| {
+                size.checked_add(value.to_text().len())
+            });
+            check_text_bytes(bindings, size)?;
             let mut out = String::new();
             for v in args {
                 if v.is_null() {
@@ -892,11 +956,22 @@ fn eval_scalar(name: &str, args: &[Value]) -> Result<Value> {
 /// `%`/`_` LIKE matcher with one DP row, so memory scales with text length
 /// rather than the product of text length and pattern length. Wildcards match
 /// Unicode characters, not UTF-8 bytes.
-fn like_match(text: &str, pattern: &str) -> bool {
+fn like_match(text: &str, pattern: &str, bindings: &Bindings<'_>) -> Result<bool> {
+    bindings
+        .execution_limits()
+        .charge_bytes(&mut 0, text.len(), "LIKE")?;
+    let length = text.chars().count();
+    let work = length
+        .saturating_add(1)
+        .checked_mul(pattern.chars().count())
+        .and_then(|work| u64::try_from(work).ok())
+        .ok_or_else(|| Error::new("execution work limit exceeded"))?;
+    bindings.step(work)?;
     let t: Vec<char> = text.chars().collect();
     let mut dp = vec![false; t.len() + 1];
     dp[0] = true;
     for character in pattern.chars() {
+        bindings.step(0)?;
         let mut diagonal = dp[0];
         dp[0] = character == '%' && dp[0];
         for j in 1..=t.len() {
@@ -909,7 +984,7 @@ fn like_match(text: &str, pattern: &str) -> bool {
             diagonal = previous;
         }
     }
-    dp[t.len()]
+    Ok(dp[t.len()])
 }
 
 /// Evaluate with no parameter bindings, checking even skipped branches.

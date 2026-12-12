@@ -1,0 +1,341 @@
+{
+  "voice": "fa-IR-DilaraNeural",
+  "rate": "+0%",
+  "signature": "d7573d6f07c089bec6dcc334a16a94b931858488ea63212d8c10b9320017fca8",
+  "captions": [
+    {
+      "text": "نسخهٔ فعلی روسیکوئل صفر ممیز دو یک موتور تعبیه‌شده برای استفاده",
+      "startMs": 150.0,
+      "endMs": 4612.5,
+      "timestampMs": null,
+      "confidence": null
+    },
+    {
+      "text": "در برنامه‌های Rust است جدول‌ها در حافظه نگهداری می‌شوند و می‌توان",
+      "startMs": 4625.0,
+      "endMs": 9700.0,
+      "timestampMs": null,
+      "confidence": null
+    },
+    {
+      "text": "آن‌ها را در یک فایل محلی ذخیره کرد هستهٔ پروژه فقط",
+      "startMs": 9712.5,
+      "endMs": 13925.0,
+      "timestampMs": null,
+      "confidence": null
+    },
+    {
+      "text": "از کتابخانهٔ استاندارد Rust استفاده می‌کند و هیچ وابستگی خارجی ندارد",
+      "startMs": 13937.5,
+      "endMs": 18612.5,
+      "timestampMs": null,
+      "confidence": null
+    },
+    {
+      "text": "کد ناامن هم هنگام کامپایل ممنوع شده تا پیاده‌سازی قابل بررسی",
+      "startMs": 19500.0,
+      "endMs": 23800.0,
+      "timestampMs": null,
+      "confidence": null
+    },
+    {
+      "text": "و دنبال‌کردن باشد",
+      "startMs": 23825.0,
+      "endMs": 25062.5,
+      "timestampMs": null,
+      "confidence": null
+    }
+  ],
+  "boundaries": [
+    {
+      "text": "نسخهٔ",
+      "offset": 1500000,
+      "duration": 3750000
+    },
+    {
+      "text": "فعلی",
+      "offset": 5750000,
+      "duration": 4125000
+    },
+    {
+      "text": "روسیکوئل",
+      "offset": 10250000,
+      "duration": 5750000
+    },
+    {
+      "text": "صفر",
+      "offset": 16125000,
+      "duration": 3125000
+    },
+    {
+      "text": "ممیز",
+      "offset": 19250000,
+      "duration": 3125000
+    },
+    {
+      "text": "دو",
+      "offset": 22625000,
+      "duration": 1250000
+    },
+    {
+      "text": "یک",
+      "offset": 24125000,
+      "duration": 1750000
+    },
+    {
+      "text": "موتور",
+      "offset": 26125000,
+      "duration": 4000000
+    },
+    {
+      "text": "تعبیه‌شده",
+      "offset": 30250000,
+      "duration": 7250000
+    },
+    {
+      "text": "برای",
+      "offset": 37750000,
+      "duration": 3000000
+    },
+    {
+      "text": "استفاده",
+      "offset": 40875000,
+      "duration": 5250000
+    },
+    {
+      "text": "در",
+      "offset": 46250000,
+      "duration": 1750000
+    },
+    {
+      "text": "برنامه‌های",
+      "offset": 48125000,
+      "duration": 5500000
+    },
+    {
+      "text": "Rust",
+      "offset": 53625000,
+      "duration": 2750000
+    },
+    {
+      "text": "است",
+      "offset": 56625000,
+      "duration": 3000000
+    },
+    {
+      "text": "جدول‌ها",
+      "offset": 68875000,
+      "duration": 4750000
+    },
+    {
+      "text": "در",
+      "offset": 74375000,
+      "duration": 1875000
+    },
+    {
+      "text": "حافظه",
+      "offset": 76250000,
+      "duration": 4000000
+    },
+    {
+      "text": "نگهداری",
+      "offset": 80250000,
+      "duration": 5750000
+    },
+    {
+      "text": "می‌شوند",
+      "offset": 86000000,
+      "duration": 5125000
+    },
+    {
+      "text": "و",
+      "offset": 91250000,
+      "duration": 750000
+    },
+    {
+      "text": "می‌توان",
+      "offset": 92500000,
+      "duration": 4500000
+    },
+    {
+      "text": "آن‌ها",
+      "offset": 97125000,
+      "duration": 3000000
+    },
+    {
+      "text": "را",
+      "offset": 100125000,
+      "duration": 875000
+    },
+    {
+      "text": "در",
+      "offset": 101125000,
+      "duration": 1750000
+    },
+    {
+      "text": "یک",
+      "offset": 103000000,
+      "duration": 1750000
+    },
+    {
+      "text": "فایل",
+      "offset": 104875000,
+      "duration": 3250000
+    },
+    {
+      "text": "محلی",
+      "offset": 108125000,
+      "duration": 3750000
+    },
+    {
+      "text": "ذخیره",
+      "offset": 112000000,
+      "duration": 3875000
+    },
+    {
+      "text": "کرد",
+      "offset": 116000000,
+      "duration": 3375000
+    },
+    {
+      "text": "هستهٔ",
+      "offset": 128375000,
+      "duration": 2875000
+    },
+    {
+      "text": "پروژه",
+      "offset": 131750000,
+      "duration": 4250000
+    },
+    {
+      "text": "فقط",
+      "offset": 136125000,
+      "duration": 3125000
+    },
+    {
+      "text": "از",
+      "offset": 139375000,
+      "duration": 1375000
+    },
+    {
+      "text": "کتابخانهٔ",
+      "offset": 141000000,
+      "duration": 6500000
+    },
+    {
+      "text": "استاندارد",
+      "offset": 147625000,
+      "duration": 6750000
+    },
+    {
+      "text": "Rust",
+      "offset": 154500000,
+      "duration": 2625000
+    },
+    {
+      "text": "استفاده",
+      "offset": 157250000,
+      "duration": 5000000
+    },
+    {
+      "text": "می‌کند",
+      "offset": 162250000,
+      "duration": 4500000
+    },
+    {
+      "text": "و",
+      "offset": 167000000,
+      "duration": 750000
+    },
+    {
+      "text": "هیچ",
+      "offset": 168125000,
+      "duration": 2000000
+    },
+    {
+      "text": "وابستگی",
+      "offset": 170500000,
+      "duration": 6250000
+    },
+    {
+      "text": "خارجی",
+      "offset": 176875000,
+      "duration": 4375000
+    },
+    {
+      "text": "ندارد",
+      "offset": 181375000,
+      "duration": 4750000
+    },
+    {
+      "text": "کد",
+      "offset": 195000000,
+      "duration": 2375000
+    },
+    {
+      "text": "ناامن",
+      "offset": 197750000,
+      "duration": 3875000
+    },
+    {
+      "text": "هم",
+      "offset": 201875000,
+      "duration": 1625000
+    },
+    {
+      "text": "هنگام",
+      "offset": 203750000,
+      "duration": 4375000
+    },
+    {
+      "text": "کامپایل",
+      "offset": 208250000,
+      "duration": 5375000
+    },
+    {
+      "text": "ممنوع",
+      "offset": 213750000,
+      "duration": 3125000
+    },
+    {
+      "text": "شده",
+      "offset": 216875000,
+      "duration": 3125000
+    },
+    {
+      "text": "تا",
+      "offset": 220375000,
+      "duration": 1250000
+    },
+    {
+      "text": "پیاده‌سازی",
+      "offset": 221875000,
+      "duration": 6875000
+    },
+    {
+      "text": "قابل",
+      "offset": 229000000,
+      "duration": 3750000
+    },
+    {
+      "text": "بررسی",
+      "offset": 232875000,
+      "duration": 5125000
+    },
+    {
+      "text": "و",
+      "offset": 238250000,
+      "duration": 500000
+    },
+    {
+      "text": "دنبال‌کردن",
+      "offset": 239250000,
+      "duration": 7000000
+    },
+    {
+      "text": "باشد",
+      "offset": 246625000,
+      "duration": 4000000
+    }
+  ]
+}

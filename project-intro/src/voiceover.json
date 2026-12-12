@@ -1,0 +1,611 @@
+[
+  {
+    "id": "intro",
+    "audio": "voiceover/intro.mp3",
+    "durationInSeconds": 25.392,
+    "captions": [
+      {
+        "text": "یک دستور SQL از چند مرحله عبور می‌کند تا به نتیجه‌ای",
+        "startMs": 150.0,
+        "endMs": 3475.0,
+        "timestampMs": null,
+        "confidence": null
+      },
+      {
+        "text": "قابل استفاده تبدیل شود روسیکوئل این مسیر را با یک موتور",
+        "startMs": 3512.5,
+        "endMs": 8062.5,
+        "timestampMs": null,
+        "confidence": null
+      },
+      {
+        "text": "پایگاه دادهٔ رابطه‌ای نوشته‌شده از صفر نشان می‌دهد در این ویدیو",
+        "startMs": 8075.0,
+        "endMs": 12962.5,
+        "timestampMs": null,
+        "confidence": null
+      },
+      {
+        "text": "روش استفاده معماری داخلی قابلیت‌های اصلی و تصمیم‌های فنی پروژه را",
+        "startMs": 12975.0,
+        "endMs": 17625.0,
+        "timestampMs": null,
+        "confidence": null
+      },
+      {
+        "text": "بررسی می‌کنیم در پایان هم محدودیت‌های نسخهٔ فعلی و قدم‌های بعدی",
+        "startMs": 17637.5,
+        "endMs": 23025.0,
+        "timestampMs": null,
+        "confidence": null
+      },
+      {
+        "text": "توسعه را خواهید شناخت",
+        "startMs": 23062.5,
+        "endMs": 24487.5,
+        "timestampMs": null,
+        "confidence": null
+      }
+    ]
+  },
+  {
+    "id": "identity",
+    "audio": "voiceover/identity.mp3",
+    "durationInSeconds": 25.968,
+    "captions": [
+      {
+        "text": "نسخهٔ فعلی روسیکوئل صفر ممیز دو یک موتور تعبیه‌شده برای استفاده",
+        "startMs": 150.0,
+        "endMs": 4612.5,
+        "timestampMs": null,
+        "confidence": null
+      },
+      {
+        "text": "در برنامه‌های Rust است جدول‌ها در حافظه نگهداری می‌شوند و می‌توان",
+        "startMs": 4625.0,
+        "endMs": 9700.0,
+        "timestampMs": null,
+        "confidence": null
+      },
+      {
+        "text": "آن‌ها را در یک فایل محلی ذخیره کرد هستهٔ پروژه فقط",
+        "startMs": 9712.5,
+        "endMs": 13925.0,
+        "timestampMs": null,
+        "confidence": null
+      },
+      {
+        "text": "از کتابخانهٔ استاندارد Rust استفاده می‌کند و هیچ وابستگی خارجی ندارد",
+        "startMs": 13937.5,
+        "endMs": 18612.5,
+        "timestampMs": null,
+        "confidence": null
+      },
+      {
+        "text": "کد ناامن هم هنگام کامپایل ممنوع شده تا پیاده‌سازی قابل بررسی",
+        "startMs": 19500.0,
+        "endMs": 23800.0,
+        "timestampMs": null,
+        "confidence": null
+      },
+      {
+        "text": "و دنبال‌کردن باشد",
+        "startMs": 23825.0,
+        "endMs": 25062.5,
+        "timestampMs": null,
+        "confidence": null
+      }
+    ]
+  },
+  {
+    "id": "interfaces",
+    "audio": "voiceover/interfaces.mp3",
+    "durationInSeconds": 26.352,
+    "captions": [
+      {
+        "text": "برای استفاده از پروژه سه مسیر دارید کتابخانهٔ Rust پوستهٔ تعاملی",
+        "startMs": 125.0,
+        "endMs": 4737.5,
+        "timestampMs": null,
+        "confidence": null
+      },
+      {
+        "text": "و اجرای فایل‌های SQL در کتابخانه یک Database می‌سازید و نتیجهٔ",
+        "startMs": 4762.5,
+        "endMs": 9825.0,
+        "timestampMs": null,
+        "confidence": null
+      },
+      {
+        "text": "پرس‌وجوها را به شکل مقدارهای تایپ‌شده دریافت می‌کنید در خط فرمان",
+        "startMs": 9837.5,
+        "endMs": 14950.0,
+        "timestampMs": null,
+        "confidence": null
+      },
+      {
+        "text": "می‌توانید دستور را مستقیم بدهید فایل بخوانید یا از ورودی استاندارد",
+        "startMs": 14950.0,
+        "endMs": 19100.0,
+        "timestampMs": null,
+        "confidence": null
+      },
+      {
+        "text": "استفاده کنید اگر مسیر پایگاه داده را مشخص نکنید اجرا فقط",
+        "startMs": 19125.0,
+        "endMs": 24100.0,
+        "timestampMs": null,
+        "confidence": null
+      },
+      {
+        "text": "در حافظه انجام می‌شود",
+        "startMs": 24100.0,
+        "endMs": 25462.5,
+        "timestampMs": null,
+        "confidence": null
+      }
+    ]
+  },
+  {
+    "id": "demo",
+    "audio": "voiceover/demo.mp3",
+    "durationInSeconds": 24.648,
+    "captions": [
+      {
+        "text": "در این مثال یک جدول کاربران با شناسهٔ یکتا نام و",
+        "startMs": 125.0,
+        "endMs": 3225.0,
+        "timestampMs": null,
+        "confidence": null
+      },
+      {
+        "text": "تیم کاری می‌سازیم بعد سه کاربر را داخل یک تراکنش درج",
+        "startMs": 3275.0,
+        "endMs": 7837.5,
+        "timestampMs": null,
+        "confidence": null
+      },
+      {
+        "text": "می‌کنیم و تغییرها را با COMMIT ثبت می‌کنیم پرس‌وجوی اول نام",
+        "startMs": 7862.5,
+        "endMs": 12425.0,
+        "timestampMs": null,
+        "confidence": null
+      },
+      {
+        "text": "کاربران تیم موتور را مرتب برمی‌گرداند؛",
+        "startMs": 12437.5,
+        "endMs": 15075.0,
+        "timestampMs": null,
+        "confidence": null
+      },
+      {
+        "text": "در خروجی Ada و Grace دیده می‌شوند پرس‌وجوی بعدی با GROUP",
+        "startMs": 15087.5,
+        "endMs": 19900.0,
+        "timestampMs": null,
+        "confidence": null
+      },
+      {
+        "text": "BY اعضا را می‌شمارد تیم موتور دو نفر و تیم ابزار",
+        "startMs": 19912.5,
+        "endMs": 23175.0,
+        "timestampMs": null,
+        "confidence": null
+      },
+      {
+        "text": "یک نفر",
+        "startMs": 23175.0,
+        "endMs": 23750.0,
+        "timestampMs": null,
+        "confidence": null
+      }
+    ]
+  },
+  {
+    "id": "architecture",
+    "audio": "voiceover/architecture.mp3",
+    "durationInSeconds": 26.856,
+    "captions": [
+      {
+        "text": "ابتدا lexer متن SQL را به توکن‌هایی مثل نام عدد عملگر",
+        "startMs": 137.5,
+        "endMs": 4025.0,
+        "timestampMs": null,
+        "confidence": null
+      },
+      {
+        "text": "و کلیدواژه تقسیم می‌کند سپس parser ساختار دستور را می‌خواند و",
+        "startMs": 4062.5,
+        "endMs": 9037.5,
+        "timestampMs": null,
+        "confidence": null
+      },
+      {
+        "text": "یک درخت نحوی یا همان AST می‌سازد پیش از پیمایش داده‌ها",
+        "startMs": 9087.5,
+        "endMs": 13500.0,
+        "timestampMs": null,
+        "confidence": null
+      },
+      {
+        "text": "نام ستون‌ها تابع‌ها و قواعد گروه‌بندی بررسی می‌شوند تا خطاها زود",
+        "startMs": 13525.0,
+        "endMs": 17975.0,
+        "timestampMs": null,
+        "confidence": null
+      },
+      {
+        "text": "مشخص شوند در نهایت executor با کمک ارزیاب عبارت‌ها و کاتالوگ",
+        "startMs": 17987.5,
+        "endMs": 23425.0,
+        "timestampMs": null,
+        "confidence": null
+      },
+      {
+        "text": "جدول‌ها نتیجهٔ پرس‌وجو را تولید می‌کند",
+        "startMs": 23475.0,
+        "endMs": 25975.0,
+        "timestampMs": null,
+        "confidence": null
+      }
+    ]
+  },
+  {
+    "id": "sql",
+    "audio": "voiceover/sql.mp3",
+    "durationInSeconds": 28.224,
+    "captions": [
+      {
+        "text": "روسیکوئل دستورهای ساخت و تغییر جدول درج ویرایش و حذف داده",
+        "startMs": 150.0,
+        "endMs": 4137.5,
+        "timestampMs": null,
+        "confidence": null
+      },
+      {
+        "text": "را پشتیبانی می‌کند برای خواندن داده فیلتر حذف تکراری‌ها مرتب‌سازی",
+        "startMs": 4137.5,
+        "endMs": 9312.5,
+        "timestampMs": null,
+        "confidence": null
+      },
+      {
+        "text": "و صفحه‌بندی با LIMIT و OFFSET در دسترس‌اند اتصال داخلی چپ",
+        "startMs": 9325.0,
+        "endMs": 14287.5,
+        "timestampMs": null,
+        "confidence": null
+      },
+      {
+        "text": "و ضرب دکارتی همراه با گروه‌بندی و تابع‌های تجمیعی مثل شمارش",
+        "startMs": 14312.5,
+        "endMs": 18537.5,
+        "timestampMs": null,
+        "confidence": null
+      },
+      {
+        "text": "و میانگین وجود دارند مقدارهای عددی متن بولی باینری و NULL",
+        "startMs": 18575.0,
+        "endMs": 23575.0,
+        "timestampMs": null,
+        "confidence": null
+      },
+      {
+        "text": "کنار قیدهای یکتایی و خالی‌نبودن ستون‌ها استفاده می‌شوند",
+        "startMs": 23600.0,
+        "endMs": 27337.5,
+        "timestampMs": null,
+        "confidence": null
+      }
+    ]
+  },
+  {
+    "id": "bindings",
+    "audio": "voiceover/bindings.mp3",
+    "durationInSeconds": 27.168,
+    "captions": [
+      {
+        "text": "به جای چسباندن مقدارها به متن SQL می‌توانید آن‌ها را با",
+        "startMs": 125.0,
+        "endMs": 3662.5,
+        "timestampMs": null,
+        "confidence": null
+      },
+      {
+        "text": "پارامترهای نام‌دار یا شماره‌دار ارسال کنید دستور آماده ساختار تجزیه‌شده",
+        "startMs": 3687.5,
+        "endMs": 9387.5,
+        "timestampMs": null,
+        "confidence": null
+      },
+      {
+        "text": "را نگه می‌دارد تا برای مقدارهای مختلف دوباره از آن استفاده",
+        "startMs": 9400.0,
+        "endMs": 13025.0,
+        "timestampMs": null,
+        "confidence": null
+      },
+      {
+        "text": "شود کش داخلی فقط نحو و مشخصات پارامترها را ذخیره می‌کند؛",
+        "startMs": 13025.0,
+        "endMs": 17975.0,
+        "timestampMs": null,
+        "confidence": null
+      },
+      {
+        "text": "نتیجهٔ پرس‌وجو در آن کش نمی‌شود نوع BLOB هم بایت‌های خام",
+        "startMs": 18000.0,
+        "endMs": 22700.0,
+        "timestampMs": null,
+        "confidence": null
+      },
+      {
+        "text": "را دقیق نگه می‌دارد حتی اگر داده متن معتبر نباشد",
+        "startMs": 22712.5,
+        "endMs": 26262.5,
+        "timestampMs": null,
+        "confidence": null
+      }
+    ]
+  },
+  {
+    "id": "performance",
+    "audio": "voiceover/performance.mp3",
+    "durationInSeconds": 29.64,
+    "captions": [
+      {
+        "text": "ایندکس‌ها برای شرط‌های برابری و برخی بازه‌های تک‌ستونی تعداد ردیف‌های نامزد",
+        "startMs": 125.0,
+        "endMs": 5050.0,
+        "timestampMs": null,
+        "confidence": null
+      },
+      {
+        "text": "بررسی را کمتر می‌کنند برای اتصال‌های واجد شرایط با شرط برابری",
+        "startMs": 5062.5,
+        "endMs": 10512.5,
+        "timestampMs": null,
+        "confidence": null
+      },
+      {
+        "text": "موتور از جدول هش به جای حلقه‌های تودرتو استفاده می‌کند وقتی",
+        "startMs": 10537.5,
+        "endMs": 15312.5,
+        "timestampMs": null,
+        "confidence": null
+      },
+      {
+        "text": "مرتب‌سازی همراه LIMIT باشد یک هیپ محدود بهترین بخش نتیجه را",
+        "startMs": 15362.5,
+        "endMs": 19375.0,
+        "timestampMs": null,
+        "confidence": null
+      },
+      {
+        "text": "برای مرتب‌سازی نگه می‌دارد این بهینه‌سازی‌ها رفتار پرس‌وجو را حفظ می‌کنند",
+        "startMs": 19387.5,
+        "endMs": 24825.0,
+        "timestampMs": null,
+        "confidence": null
+      },
+      {
+        "text": "اما داده‌های منبع و خروجی همچنان در حافظه ساخته می‌شوند",
+        "startMs": 25050.0,
+        "endMs": 28737.5,
+        "timestampMs": null,
+        "confidence": null
+      }
+    ]
+  },
+  {
+    "id": "transactions",
+    "audio": "voiceover/transactions.mp3",
+    "durationInSeconds": 27.24,
+    "captions": [
+      {
+        "text": "با BEGIN یک تراکنش شروع می‌شود؛",
+        "startMs": 125.0,
+        "endMs": 2162.5,
+        "timestampMs": null,
+        "confidence": null
+      },
+      {
+        "text": "COMMIT تغییرها را ثبت می‌کند و ROLLBACK آن‌ها را کنار می‌گذارد",
+        "startMs": 2187.5,
+        "endMs": 6075.0,
+        "timestampMs": null,
+        "confidence": null
+      },
+      {
+        "text": "در رابط Rust اجرای اتمی یک مجموعه دستور همهٔ تغییرها را",
+        "startMs": 6975.0,
+        "endMs": 10812.5,
+        "timestampMs": null,
+        "confidence": null
+      },
+      {
+        "text": "با هم اعمال می‌کند برای ذخیره ابتدا فایل موقت نوشته و",
+        "startMs": 10825.0,
+        "endMs": 15512.5,
+        "timestampMs": null,
+        "confidence": null
+      },
+      {
+        "text": "همگام می‌شود و سپس جای فایل اصلی را می‌گیرد هر اتصال",
+        "startMs": 15562.5,
+        "endMs": 19987.5,
+        "timestampMs": null,
+        "confidence": null
+      },
+      {
+        "text": "فایل‌محور قفل انحصاری دارد؛ بازکردن هم‌زمان همان پایگاه از اتصال دیگر",
+        "startMs": 19987.5,
+        "endMs": 25025.0,
+        "timestampMs": null,
+        "confidence": null
+      },
+      {
+        "text": "با خطا روبه‌رو می‌شود",
+        "startMs": 25050.0,
+        "endMs": 26362.5,
+        "timestampMs": null,
+        "confidence": null
+      }
+    ]
+  },
+  {
+    "id": "limits",
+    "audio": "voiceover/limits.mp3",
+    "durationInSeconds": 29.376,
+    "captions": [
+      {
+        "text": "روسیکوئل یک گویش محدود SQL دارد و جایگزین کاملاً سازگار SQLite",
+        "startMs": 150.0,
+        "endMs": 4625.0,
+        "timestampMs": null,
+        "confidence": null
+      },
+      {
+        "text": "یا PostgreSQL محسوب نمی‌شود هنوز زیرپرس‌وجو UNION کلید خارجی قید",
+        "startMs": 4675.0,
+        "endMs": 10000.0,
+        "timestampMs": null,
+        "confidence": null
+      },
+      {
+        "text": "CHECK و تابع‌های پنجره‌ای در نسخهٔ فعلی وجود ندارند پایگاه باید",
+        "startMs": 10025.0,
+        "endMs": 15300.0,
+        "timestampMs": null,
+        "confidence": null
+      },
+      {
+        "text": "در حافظه جا شود؛ ذخیره‌سازی هم کل فایل را بازنویسی می‌کند",
+        "startMs": 15312.5,
+        "endMs": 19212.5,
+        "timestampMs": null,
+        "confidence": null
+      },
+      {
+        "text": "و WAL ندارد بودجهٔ ردیف‌ها حجم مقدارهای میانی و جفت‌های اتصال",
+        "startMs": 19237.5,
+        "endMs": 24625.0,
+        "timestampMs": null,
+        "confidence": null
+      },
+      {
+        "text": "قابل تنظیم است اما همهٔ مصرف حافظه را محدود نمی‌کند",
+        "startMs": 24637.5,
+        "endMs": 28512.5,
+        "timestampMs": null,
+        "confidence": null
+      }
+    ]
+  },
+  {
+    "id": "roadmap",
+    "audio": "voiceover/roadmap.mp3",
+    "durationInSeconds": 29.64,
+    "captions": [
+      {
+        "text": "نقشهٔ راه قابلیت‌های آینده را از امکاناتی که امروز پیاده‌سازی شده‌اند",
+        "startMs": 150.0,
+        "endMs": 4562.5,
+        "timestampMs": null,
+        "confidence": null
+      },
+      {
+        "text": "به‌روشنی جدا می‌کند قدم‌های پیشنهادی شامل UNION ورود و خروج",
+        "startMs": 4600.0,
+        "endMs": 9825.0,
+        "timestampMs": null,
+        "confidence": null
+      },
+      {
+        "text": "داده قیدهای رابطه‌ای و سپس گسترش زبان پرس‌وجو هستند برای ذخیره‌سازی",
+        "startMs": 9862.5,
+        "endMs": 15550.0,
+        "timestampMs": null,
+        "confidence": null
+      },
+      {
+        "text": "هم بازیابی پس از خرابی کنترل صحت فایل و هماهنگی خواننده",
+        "startMs": 15562.5,
+        "endMs": 19537.5,
+        "timestampMs": null,
+        "confidence": null
+      },
+      {
+        "text": "و نویسنده مطرح‌اند این‌ها تعهد انتشار یا قابلیت آماده نیستند؛",
+        "startMs": 19562.5,
+        "endMs": 24837.5,
+        "timestampMs": null,
+        "confidence": null
+      },
+      {
+        "text": "هر مرحله به طراحی آزمون و مستندسازی رفتار خودش نیاز دارد",
+        "startMs": 24875.0,
+        "endMs": 28762.5,
+        "timestampMs": null,
+        "confidence": null
+      }
+    ]
+  },
+  {
+    "id": "start",
+    "audio": "voiceover/start.mp3",
+    "durationInSeconds": 26.784,
+    "captions": [
+      {
+        "text": "برای شروع Rust نسخهٔ یک ممیز هشتادونه یا جدیدتر و ابزار",
+        "startMs": 125.0,
+        "endMs": 4050.0,
+        "timestampMs": null,
+        "confidence": null
+      },
+      {
+        "text": "Cargo را نصب داشته باشید پروژه را با حالت release بسازید",
+        "startMs": 4062.5,
+        "endMs": 8725.0,
+        "timestampMs": null,
+        "confidence": null
+      },
+      {
+        "text": "و بعد یک SELECT ساده یا فایل نمونه را اجرا کنید",
+        "startMs": 8750.0,
+        "endMs": 11837.5,
+        "timestampMs": null,
+        "confidence": null
+      },
+      {
+        "text": "نمونهٔ prepared هم استفادهٔ دوباره از دستورها پارامترها و دادهٔ باینری",
+        "startMs": 12750.0,
+        "endMs": 17350.0,
+        "timestampMs": null,
+        "confidence": null
+      },
+      {
+        "text": "را نشان می‌دهد روسیکوئل با مجوز GPL منتشر شده؛",
+        "startMs": 17362.5,
+        "endMs": 21537.5,
+        "timestampMs": null,
+        "confidence": null
+      },
+      {
+        "text": "برای شناخت بهتر موتورهای پایگاه داده کد و مستنداتش را دنبال",
+        "startMs": 21562.5,
+        "endMs": 25537.5,
+        "timestampMs": null,
+        "confidence": null
+      },
+      {
+        "text": "کنید",
+        "startMs": 25562.5,
+        "endMs": 25912.5,
+        "timestampMs": null,
+        "confidence": null
+      }
+    ]
+  }
+]

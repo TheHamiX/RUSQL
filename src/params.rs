@@ -1,5 +1,5 @@
 //! Per-execution bindings, separate from immutable syntax and public row scopes.
-use crate::ast::{Expr, SelectItem, Statement};
+use crate::ast::{Expr, Select, SelectItem, Statement};
 use crate::{Error, Result, Value};
 use std::collections::BTreeMap;
 
@@ -45,6 +45,22 @@ impl ParameterMetadata {
 pub(crate) enum Bindings<'a> {
     Positional(&'a [Value]),
     Named(Vec<Option<&'a Value>>),
+    Controlled {
+        bindings: &'a Bindings<'a>,
+        control: &'a crate::execution::ExecutionControl,
+    },
+    Query {
+        bindings: &'a Bindings<'a>,
+        context: &'a crate::query::Context<'a>,
+    },
+    Disk {
+        bindings: &'a Bindings<'a>,
+        context: &'a crate::v2::disk_query::Context<'a>,
+    },
+    DiskGroup {
+        bindings: &'a Bindings<'a>,
+        group: &'a crate::v2::disk_query::Group<'a>,
+    },
 }
 impl<'a> Bindings<'a> {
     pub fn empty() -> Self {
@@ -91,35 +107,155 @@ impl<'a> Bindings<'a> {
         Ok(Self::Named(slots))
     }
     pub fn get(&self, slot: usize) -> Result<&Value> {
+        if let Self::Controlled { bindings, .. }
+        | Self::Query { bindings, .. }
+        | Self::Disk { bindings, .. }
+        | Self::DiskGroup { bindings, .. } = self
+        {
+            return bindings.get(slot);
+        }
         let i = slot
             .checked_sub(1)
             .ok_or_else(|| Error::new("invalid parameter slot"))?;
         let value = match self {
             Self::Positional(v) => v.get(i),
             Self::Named(v) => v.get(i).and_then(|v| *v),
+            Self::Controlled { .. }
+            | Self::Query { .. }
+            | Self::Disk { .. }
+            | Self::DiskGroup { .. } => unreachable!(),
         };
         value.ok_or_else(|| Error::new(format!("unbound parameter slot {slot}")))
     }
+
+    pub(crate) fn step(&self, count: u64) -> Result<()> {
+        match self {
+            Self::Controlled { control, .. } => control.step(count),
+            Self::Query { bindings, .. }
+            | Self::Disk { bindings, .. }
+            | Self::DiskGroup { bindings, .. } => bindings.step(count),
+            _ => Ok(()),
+        }
+    }
+
+    pub(crate) fn execution_limits(&self) -> crate::ExecutionLimits {
+        match self {
+            Self::Controlled { control, .. } => control.limits,
+            Self::Query { bindings, .. }
+            | Self::Disk { bindings, .. }
+            | Self::DiskGroup { bindings, .. } => bindings.execution_limits(),
+            _ => crate::ExecutionLimits::default(),
+        }
+    }
+
+    pub(crate) fn query_context(&self) -> Option<&crate::query::Context<'a>> {
+        match self {
+            Self::Query { context, .. } => Some(context),
+            Self::Controlled { bindings, .. }
+            | Self::Disk { bindings, .. }
+            | Self::DiskGroup { bindings, .. } => bindings.query_context(),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn defer_constraints(&self) -> bool {
+        match self {
+            Self::Controlled { control, .. } => control.defer_constraints,
+            Self::Query { bindings, .. }
+            | Self::Disk { bindings, .. }
+            | Self::DiskGroup { bindings, .. } => bindings.defer_constraints(),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn disk_context(&self) -> Option<&crate::v2::disk_query::Context<'a>> {
+        match self {
+            Self::Disk { context, .. } => Some(context),
+            Self::Controlled { bindings, .. }
+            | Self::Query { bindings, .. }
+            | Self::DiskGroup { bindings, .. } => bindings.disk_context(),
+            _ => None,
+        }
+    }
+    pub(crate) fn disk_group(&self) -> Option<&crate::v2::disk_query::Group<'a>> {
+        match self {
+            Self::DiskGroup { group, .. } => Some(group),
+            Self::Controlled { bindings, .. }
+            | Self::Query { bindings, .. }
+            | Self::Disk { bindings, .. } => bindings.disk_group(),
+            _ => None,
+        }
+    }
+    pub(crate) fn cancellation_token(&self) -> crate::CancellationToken {
+        match self {
+            Self::Controlled { control, .. } => control.cancellation(),
+            Self::Query { bindings, .. }
+            | Self::Disk { bindings, .. }
+            | Self::DiskGroup { bindings, .. } => bindings.cancellation_token(),
+            _ => crate::CancellationToken::new(),
+        }
+    }
 }
 pub(crate) fn preflight_expr(expr: &Expr, bindings: &Bindings<'_>) -> Result<()> {
-    let mut stack = vec![(expr, 1)];
-    while let Some((e, depth)) = stack.pop() {
+    preflight_nodes(vec![(Node::Expr(expr), 1)], bindings)
+}
+pub(crate) fn preflight(stmt: &Statement, bindings: &Bindings<'_>) -> Result<()> {
+    preflight_nodes(vec![(Node::Statement(stmt), 0)], bindings)
+}
+
+enum Node<'a> {
+    Expr(&'a Expr),
+    Statement(&'a Statement),
+}
+
+fn preflight_nodes(mut stack: Vec<(Node<'_>, usize)>, bindings: &Bindings<'_>) -> Result<()> {
+    while let Some((node, depth)) = stack.pop() {
         if depth > 128 {
-            return Err(Error::new("expression exceeds depth limit"));
+            return Err(Error::new("query/expression exceeds depth limit"));
         }
-        if let Expr::Parameter(p) = e {
-            bindings.get(p.slot)?;
+        match node {
+            Node::Expr(expr) => {
+                if let Expr::Parameter(parameter) = expr {
+                    bindings.get(parameter.slot)?;
+                }
+                match expr {
+                    Expr::ScalarSubquery(query)
+                    | Expr::Exists(query)
+                    | Expr::InSubquery { query, .. } => {
+                        stack.push((Node::Statement(query), depth + 1))
+                    }
+                    _ => {}
+                }
+                stack.extend(
+                    crate::validate::children(expr)
+                        .into_iter()
+                        .map(|child| (Node::Expr(child), depth + 1)),
+                );
+            }
+            Node::Statement(stmt) => {
+                let mut roots = Vec::new();
+                statement_roots(stmt, &mut roots);
+                stack.extend(roots.into_iter().map(|root| (Node::Expr(root), depth + 1)));
+                if let Statement::With { ctes, body } = stmt {
+                    stack.push((Node::Statement(body), depth + 1));
+                    stack.extend(
+                        ctes.iter()
+                            .map(|cte| (Node::Statement(&cte.query), depth + 1)),
+                    );
+                }
+                if let Statement::InsertSelect { query, .. } = stmt {
+                    stack.push((Node::Statement(query), depth + 1));
+                }
+                if let Statement::Derived(query) = stmt {
+                    stack.push((Node::Statement(query), depth + 1));
+                }
+            }
         }
-        stack.extend(
-            crate::validate::children(e)
-                .into_iter()
-                .map(|e| (e, depth + 1)),
-        );
     }
     Ok(())
 }
-pub(crate) fn preflight(stmt: &Statement, bindings: &Bindings<'_>) -> Result<()> {
-    let mut roots: Vec<&Expr> = Vec::new();
+
+pub(crate) fn statement_roots<'a>(stmt: &'a Statement, roots: &mut Vec<&'a Expr>) {
     match stmt {
         Statement::Insert { rows, .. } => roots.extend(rows.iter().flatten()),
         Statement::Update {
@@ -131,26 +267,32 @@ pub(crate) fn preflight(stmt: &Statement, bindings: &Bindings<'_>) -> Result<()>
             roots.extend(where_clause);
         }
         Statement::Delete { where_clause, .. } => roots.extend(where_clause),
-        Statement::Select(s) => {
-            for item in &s.projections {
-                if let SelectItem::Expr { expr, .. } = item {
-                    roots.push(expr);
-                }
+        Statement::Select(s) => select_roots(s, roots),
+        Statement::CompoundSelect(s) => {
+            for operand in &s.operands {
+                select_roots(operand, roots);
             }
-            if let Some(from) = &s.from {
-                roots.extend(from.joins.iter().filter_map(|j| j.on.as_ref()));
-            }
-            roots.extend(&s.where_clause);
-            roots.extend(&s.group_by);
-            roots.extend(&s.having);
             roots.extend(s.order_by.iter().map(|o| &o.expr));
             roots.extend(&s.limit);
             roots.extend(&s.offset);
         }
         _ => {}
     }
-    for e in roots {
-        preflight_expr(e, bindings)?;
+}
+
+fn select_roots<'a>(select: &'a Select, roots: &mut Vec<&'a Expr>) {
+    for item in &select.projections {
+        if let SelectItem::Expr { expr, .. } = item {
+            roots.push(expr);
+        }
     }
-    Ok(())
+    if let Some(from) = &select.from {
+        roots.extend(from.joins.iter().filter_map(|join| join.on.as_ref()));
+    }
+    roots.extend(&select.where_clause);
+    roots.extend(&select.group_by);
+    roots.extend(&select.having);
+    roots.extend(select.order_by.iter().map(|order| &order.expr));
+    roots.extend(&select.limit);
+    roots.extend(&select.offset);
 }

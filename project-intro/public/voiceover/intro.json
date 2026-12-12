@@ -1,0 +1,346 @@
+{
+  "voice": "fa-IR-DilaraNeural",
+  "rate": "+0%",
+  "signature": "3dcb9aff3f3d3962acb64a262b95f39084a750dc24d23718bd432b90bf5160b6",
+  "captions": [
+    {
+      "text": "یک دستور SQL از چند مرحله عبور می‌کند تا به نتیجه‌ای",
+      "startMs": 150.0,
+      "endMs": 3475.0,
+      "timestampMs": null,
+      "confidence": null
+    },
+    {
+      "text": "قابل استفاده تبدیل شود روسیکوئل این مسیر را با یک موتور",
+      "startMs": 3512.5,
+      "endMs": 8062.5,
+      "timestampMs": null,
+      "confidence": null
+    },
+    {
+      "text": "پایگاه دادهٔ رابطه‌ای نوشته‌شده از صفر نشان می‌دهد در این ویدیو",
+      "startMs": 8075.0,
+      "endMs": 12962.5,
+      "timestampMs": null,
+      "confidence": null
+    },
+    {
+      "text": "روش استفاده معماری داخلی قابلیت‌های اصلی و تصمیم‌های فنی پروژه را",
+      "startMs": 12975.0,
+      "endMs": 17625.0,
+      "timestampMs": null,
+      "confidence": null
+    },
+    {
+      "text": "بررسی می‌کنیم در پایان هم محدودیت‌های نسخهٔ فعلی و قدم‌های بعدی",
+      "startMs": 17637.5,
+      "endMs": 23025.0,
+      "timestampMs": null,
+      "confidence": null
+    },
+    {
+      "text": "توسعه را خواهید شناخت",
+      "startMs": 23062.5,
+      "endMs": 24487.5,
+      "timestampMs": null,
+      "confidence": null
+    }
+  ],
+  "boundaries": [
+    {
+      "text": "یک",
+      "offset": 1500000,
+      "duration": 875000
+    },
+    {
+      "text": "دستور",
+      "offset": 3125000,
+      "duration": 4500000
+    },
+    {
+      "text": "SQL",
+      "offset": 7750000,
+      "duration": 2750000
+    },
+    {
+      "text": "از",
+      "offset": 10750000,
+      "duration": 1375000
+    },
+    {
+      "text": "چند",
+      "offset": 12375000,
+      "duration": 2625000
+    },
+    {
+      "text": "مرحله",
+      "offset": 15000000,
+      "duration": 4250000
+    },
+    {
+      "text": "عبور",
+      "offset": 19375000,
+      "duration": 3125000
+    },
+    {
+      "text": "می‌کند",
+      "offset": 22500000,
+      "duration": 4250000
+    },
+    {
+      "text": "تا",
+      "offset": 27000000,
+      "duration": 1000000
+    },
+    {
+      "text": "به",
+      "offset": 28125000,
+      "duration": 1000000
+    },
+    {
+      "text": "نتیجه‌ای",
+      "offset": 29250000,
+      "duration": 5500000
+    },
+    {
+      "text": "قابل",
+      "offset": 35125000,
+      "duration": 3500000
+    },
+    {
+      "text": "استفاده",
+      "offset": 38750000,
+      "duration": 4875000
+    },
+    {
+      "text": "تبدیل",
+      "offset": 43750000,
+      "duration": 4000000
+    },
+    {
+      "text": "شود",
+      "offset": 47750000,
+      "duration": 3875000
+    },
+    {
+      "text": "روسیکوئل",
+      "offset": 60875000,
+      "duration": 5375000
+    },
+    {
+      "text": "این",
+      "offset": 66875000,
+      "duration": 1000000
+    },
+    {
+      "text": "مسیر",
+      "offset": 67875000,
+      "duration": 3875000
+    },
+    {
+      "text": "را",
+      "offset": 71750000,
+      "duration": 1125000
+    },
+    {
+      "text": "با",
+      "offset": 73125000,
+      "duration": 1250000
+    },
+    {
+      "text": "یک",
+      "offset": 74750000,
+      "duration": 1750000
+    },
+    {
+      "text": "موتور",
+      "offset": 76750000,
+      "duration": 3875000
+    },
+    {
+      "text": "پایگاه",
+      "offset": 80750000,
+      "duration": 5125000
+    },
+    {
+      "text": "دادهٔ",
+      "offset": 86000000,
+      "duration": 3625000
+    },
+    {
+      "text": "رابطه‌ای",
+      "offset": 89750000,
+      "duration": 5125000
+    },
+    {
+      "text": "نوشته‌شده",
+      "offset": 95125000,
+      "duration": 6375000
+    },
+    {
+      "text": "از",
+      "offset": 101625000,
+      "duration": 1375000
+    },
+    {
+      "text": "صفر",
+      "offset": 103000000,
+      "duration": 2750000
+    },
+    {
+      "text": "نشان",
+      "offset": 105750000,
+      "duration": 3125000
+    },
+    {
+      "text": "می‌دهد",
+      "offset": 108875000,
+      "duration": 4500000
+    },
+    {
+      "text": "در",
+      "offset": 122750000,
+      "duration": 1250000
+    },
+    {
+      "text": "این",
+      "offset": 124500000,
+      "duration": 1375000
+    },
+    {
+      "text": "ویدیو",
+      "offset": 125875000,
+      "duration": 3750000
+    },
+    {
+      "text": "روش",
+      "offset": 129750000,
+      "duration": 3250000
+    },
+    {
+      "text": "استفاده",
+      "offset": 133125000,
+      "duration": 5125000
+    },
+    {
+      "text": "معماری",
+      "offset": 138500000,
+      "duration": 5000000
+    },
+    {
+      "text": "داخلی",
+      "offset": 143750000,
+      "duration": 4500000
+    },
+    {
+      "text": "قابلیت‌های",
+      "offset": 148625000,
+      "duration": 7250000
+    },
+    {
+      "text": "اصلی",
+      "offset": 156250000,
+      "duration": 3625000
+    },
+    {
+      "text": "و",
+      "offset": 160125000,
+      "duration": 625000
+    },
+    {
+      "text": "تصمیم‌های",
+      "offset": 161375000,
+      "duration": 6250000
+    },
+    {
+      "text": "فنی",
+      "offset": 167625000,
+      "duration": 3625000
+    },
+    {
+      "text": "پروژه",
+      "offset": 171375000,
+      "duration": 4000000
+    },
+    {
+      "text": "را",
+      "offset": 175375000,
+      "duration": 875000
+    },
+    {
+      "text": "بررسی",
+      "offset": 176375000,
+      "duration": 4625000
+    },
+    {
+      "text": "می‌کنیم",
+      "offset": 181125000,
+      "duration": 4375000
+    },
+    {
+      "text": "در",
+      "offset": 194250000,
+      "duration": 1375000
+    },
+    {
+      "text": "پایان",
+      "offset": 196000000,
+      "duration": 3875000
+    },
+    {
+      "text": "هم",
+      "offset": 200125000,
+      "duration": 1750000
+    },
+    {
+      "text": "محدودیت‌های",
+      "offset": 202000000,
+      "duration": 8625000
+    },
+    {
+      "text": "نسخهٔ",
+      "offset": 210750000,
+      "duration": 4500000
+    },
+    {
+      "text": "فعلی",
+      "offset": 215250000,
+      "duration": 3750000
+    },
+    {
+      "text": "و",
+      "offset": 219250000,
+      "duration": 625000
+    },
+    {
+      "text": "قدم‌های",
+      "offset": 220500000,
+      "duration": 5500000
+    },
+    {
+      "text": "بعدی",
+      "offset": 226125000,
+      "duration": 4125000
+    },
+    {
+      "text": "توسعه",
+      "offset": 230625000,
+      "duration": 4500000
+    },
+    {
+      "text": "را",
+      "offset": 235125000,
+      "duration": 1000000
+    },
+    {
+      "text": "خواهید",
+      "offset": 236125000,
+      "duration": 3750000
+    },
+    {
+      "text": "شناخت",
+      "offset": 240000000,
+      "duration": 4875000
+    }
+  ]
+}

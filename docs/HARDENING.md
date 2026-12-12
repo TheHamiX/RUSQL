@@ -1,97 +1,100 @@
-# Security, performance and concurrency
+> Primary development API/CLI now use [disk-backed SQL](DISK.md).
+> This document's resident catalog/file sections describe the explicit
+> `MemoryDatabase` reference engines. Disk storage uses private page roots,
+> descriptor recovery and external operators instead.
 
-## File ownership
+# Workload, storage and concurrency bounds
 
-`Database::open` acquires a nonblocking exclusive OS lock on a persistent
-`<database>.lock` sidecar before loading the catalog. A competing connection,
-including another process, receives an error. The handle owns this lock until
-it is dropped or a successful `save_as` moves it to another destination.
-The OS releases the lock after a process exits, including a crash; the empty
-sidecar remains and must not be deleted while connections may be active.
+## File ownership and recovery
 
-Parent directories are canonicalized. Database symlinks are rejected. Use a
-private, trusted directory: advisory locks do not prevent other programs from
-editing files, and hard-link aliases or untrusted directory replacement are
-outside this coordination contract. Low-level `Catalog::save_to` does not acquire
-connection locks. There is no WAL or MVCC. For threads, share one `Database` behind
-`Arc<Mutex<Database>>`, holding the guard across an entire transaction or using
-`execute_atomic` under one guard. Separate files can be used independently.
+Writable Database connections hold an exclusive OS lock; read-only connections
+hold shared locks. Multiple readers may coexist and exclude writers. The lock
+lasts until drop or successful save_as. Busy timeout defaults to zero, retries
+only WouldBlock, and sleeps at most 10ms per retry. Read-only opens may recover
+under a temporary exclusive lock before loading. CLI --read-only and
+--busy-timeout MS expose the same options.
 
-## Input bounds
+Use a trusted private directory, keep live lock sidecars, and coordinate all
+low-level Catalog saves yourself. Symlinks/nonregular paths are rejected; Unix
+main files with multiple hard links are rejected at open/save. Other-platform
+callers must avoid hardlink aliases. Advisory locks do not protect against
+uncooperative writers or directory replacement. save_as/export rejects own
+reserved main/sidecar aliases. Data is unencrypted and has no authentication.
 
-`Limits::default()` allows 16 MiB of SQL per batch and 256 MiB of storage input.
-SQL is checked before tokenization in both `execute_sql` and `execute_atomic`.
-Storage reads stop after the configured bound plus one byte, rejecting excess
-input before deserialization. Only regular database files are accepted.
+The [storage contract](STORAGE.md) specifies checksums, legacy migration, journal
+commit decisions and repeatable recovery. An ordinary predecision failure
+preserves state; an indeterminate postdecision outcome poisons the connection.
+Drop/reopen to recover before further data/transaction operations.
+
+## Input and source limits
+
+Limits defaults to 16 MiB SQL/CSV input and 256 MiB physical storage input.
+Checks run before parsing/deserialization, including prepared-handle execution.
+Storage metadata overhead counts toward the load limit. The storage bound is
+an input limit; it does not cap a growing database's saved output. A later reopen
+may require a raised bound. Direct parser/AST APIs bypass SQL byte bounds; direct catalog string parsing bypasses the file-input bound. CSV/dump exports materialize strings without a separate export-byte ceiling.
+
+QueryLimits defaults to 100,000 rows and 64 MiB value payload in each base/join
+source stage, plus 1,000,000 potential pair attempts across one SELECT. Index
+candidates count before scope construction; complete predicates still run.
+Hash joins charge the same full potential product as nested loops. LEFT NULL
+extensions have zero added payload. Each nested SELECT receives source limits.
+A SELECT without FROM needs one source row; zero bounds are valid.
+
+## Execution limits and cancellation
+
+ExecutionLimits defaults:
+
+| Field | Default | Coverage |
+| --- | --- | --- |
+| max_output_rows | 100,000 | Projected output, group count, DISTINCT aggregate keys and right hash build rows |
+| max_output_bytes | 64 MiB | Output, compound output, group/order keys, DISTINCT aggregate keys and hash key copies, separately per structure; scalar text expansion |
+| max_work_steps | 100,000,000 | Evaluated expressions, visited DML/source/join rows, index-build rows, reference checks and modeled string/LIKE work |
 
 ```rust
-use rusql::{Database, Limits};
-let limits = Limits {
-    max_sql_bytes: 1024 * 1024,
-    max_storage_bytes: 64 * 1024 * 1024,
-};
-let mut db = Database::with_limits(limits);
-db.execute_sql("SELECT 1")?;
-// File-backed equivalent: Database::open_with_limits("app.db", limits)?;
-# Ok::<(), rusql::Error>(())
-```
-
-These are input byte bounds, not total memory, row, CPU or query-intermediate
-quotas. Direct parser/executor APIs and constructed ASTs bypass SQL byte bounds.
-Applications accepting untrusted queries need additional isolation and workload
-controls. Data is not encrypted and the engine provides no authentication.
-
-## Query source budgets
-
-`QueryLimits` separately controls SELECT source construction. Defaults allow at
-most **100,000 source/intermediate rows** and **64 MiB of value payload** at
-each source/join stage, plus **1,000,000 attempted nested-loop join pairs**
-across a SELECT. A rejected `ON` predicate still consumes a pair attempt. A LEFT
-JOIN's unmatched NULL row consumes a row slot and no bytes. Base/index candidate
-rows are counted before scopes are constructed and charged bytes as each scope
-is built; each join output is checked before growing the next stage.
-
-```rust
-use rusql::{Database, QueryLimits};
+use rusql::{Database, ExecutionLimits, QueryLimits};
 let mut db = Database::new();
-db.set_query_limits(QueryLimits {
-    max_intermediate_rows: 10_000,
-    max_join_pairs: 50_000,
-    max_intermediate_bytes: 8 * 1024 * 1024,
-});
+db.set_query_limits(QueryLimits { max_intermediate_rows: 10_000, ..Default::default() });
+db.set_execution_limits(ExecutionLimits { max_work_steps: 1_000_000, ..Default::default() });
+let cancellation = db.cancellation_token();
+// Another thread may call cancellation.cancel(). Reset explicitly for reuse.
 db.execute_sql("SELECT 1")?;
 # Ok::<(), rusql::Error>(())
 ```
 
-Each SELECT gets a fresh budget. The executing database's configuration applies
-to plain SQL, direct AST execution, existing prepared handles and atomic batches.
-Low-level `exec::execute_stmt` uses the default budget. Exhaustion returns an
-error; the connection remains usable. Ordinary batches keep earlier successful
-statements, while `execute_atomic` restores the prior state, including within an
-active transaction. Zero limits are valid; a SELECT without FROM needs one source
-row. Raise limits explicitly when a trusted workload needs larger sources.
+A nested query shares its parent's work/cancellation control. An atomic batch
+gets per-statement controls and a bounded final reference-validation pass.
+Prepared handles use current connection limits; cursors capture limits/token at
+construction and retain one work balance through iteration. Cancellation stays
+set until reset. Failure publishes no candidate mutation; ordinary SQL batches
+retain earlier successful statements, ordinary atomic-batch errors publish no candidate changes. A postdecision indeterminate persistence error requires drop/reopen and may recover the new committed state.
 
-These budgets count source rows, join pairs and the payload bytes of the values
-held in each stage, not elapsed time. Text and blob contents count fully, scalars
-count 8 bytes and NULL counts zero, so wide values hit the byte limit even under
-the row limit. Shared table/column names and per-value overhead are not counted,
-making the byte figure a lower bound on real memory use. Projected results,
-grouping, functions, sort keys and index candidate construction can consume
-additional memory or work. COUNT and LIMIT do not bypass source
-limits. ORDER BY with LIMIT keeps at most OFFSET + LIMIT sort entries (capped by
-the actual row count), but the executor still materializes source and projected
-rows and evaluates all sort expressions. A huge OFFSET can require full sort
-retention. These controls are not a complete sandbox for untrusted SQL.
+The eager pipeline charges projected values before DISTINCT/LIMIT; LIMIT 0
+does not avoid output bounds or late errors. Scalar text expansion checks its
+result size before allocating growing CONCAT/REPLACE/case-conversion output.
+LIKE charges its dynamic-programming work before the inner matching loop.
+These are modeled-work bounds, not a precise CPU meter or interrupt deadline:
+parsing, sorting comparisons, catalog/index maintenance, allocations and file
+sync may run between cooperative checks.
 
-## Snapshot costs
+## Memory and iterator behavior
 
-Committed and transaction catalogs use `Arc` snapshots. `BEGIN` shares the
-committed catalog without copying rows or indexes; SELECT preserves sharing.
-The first mutation clones a shared catalog through `Arc::make_mut`. Rollback
-discards the transaction snapshot. Atomic batches retain their previous state
-until all statements and persistence succeed. Writes still clone a whole
-catalog when shared and file commits still serialize the whole database.
-Batch writes with `execute_atomic` or explicit transactions to reduce disk writes.
+Payload bytes count integers/reals as 8, booleans as 1, TEXT/BLOB contents fully
+and NULL as zero. They exclude Vec/HashMap overhead, shared names, ASTs, retained
+prepared handles, catalog/index copies and total simultaneous memory. Every
+materialized CTE/SELECT stage has its own bound. Index candidate vectors are
+still materialized. Large trusted workloads should set explicit limits and
+use process isolation where an all-process memory/time sandbox is required.
 
-Rust 1.89 or newer is required for standard-library file locking. No external
-dependencies or unsafe code were added. Existing storage files remain compatible.
+QueryCursor streams simple SELECT source evaluation, owns its snapshot and
+bindings, and yields errors once. Complex reads use bounded materialization;
+is_streaming() exposes the mode. Streaming rows count source/output payload
+cumulatively, preserving configured eager scan ceilings. Consume to exhaustion
+to observe errors outside the returned LIMIT/OFFSET range; drop to stop work.
+The caller may retain every yielded row, which is outside cursor memory control.
+
+BEGIN shares a snapshot until first mutation. Writes may clone the full catalog;
+file commits serialize the whole database and rewrite snapshots/journal. Use
+transactions or execute_atomic to batch writes. There is no MVCC, multiwriter,
+network server, encryption or compatibility promise with SQLite. The release
+contract and evidence are tracked in [READINESS.md](READINESS.md).

@@ -1,0 +1,373 @@
+{
+  "voice": "fa-IR-DilaraNeural",
+  "rate": "+0%",
+  "signature": "b04c8ccb86e13df09b206a40abfa900176e1c63d35a3c3eb3b81cf0e80f54201",
+  "captions": [
+    {
+      "text": "در این مثال یک جدول کاربران با شناسهٔ یکتا نام و",
+      "startMs": 125.0,
+      "endMs": 3225.0,
+      "timestampMs": null,
+      "confidence": null
+    },
+    {
+      "text": "تیم کاری می‌سازیم بعد سه کاربر را داخل یک تراکنش درج",
+      "startMs": 3275.0,
+      "endMs": 7837.5,
+      "timestampMs": null,
+      "confidence": null
+    },
+    {
+      "text": "می‌کنیم و تغییرها را با COMMIT ثبت می‌کنیم پرس‌وجوی اول نام",
+      "startMs": 7862.5,
+      "endMs": 12425.0,
+      "timestampMs": null,
+      "confidence": null
+    },
+    {
+      "text": "کاربران تیم موتور را مرتب برمی‌گرداند؛",
+      "startMs": 12437.5,
+      "endMs": 15075.0,
+      "timestampMs": null,
+      "confidence": null
+    },
+    {
+      "text": "در خروجی Ada و Grace دیده می‌شوند پرس‌وجوی بعدی با GROUP",
+      "startMs": 15087.5,
+      "endMs": 19900.0,
+      "timestampMs": null,
+      "confidence": null
+    },
+    {
+      "text": "BY اعضا را می‌شمارد تیم موتور دو نفر و تیم ابزار",
+      "startMs": 19912.5,
+      "endMs": 23175.0,
+      "timestampMs": null,
+      "confidence": null
+    },
+    {
+      "text": "یک نفر",
+      "startMs": 23175.0,
+      "endMs": 23750.0,
+      "timestampMs": null,
+      "confidence": null
+    }
+  ],
+  "boundaries": [
+    {
+      "text": "در",
+      "offset": 1250000,
+      "duration": 1125000
+    },
+    {
+      "text": "این",
+      "offset": 2875000,
+      "duration": 1250000
+    },
+    {
+      "text": "مثال",
+      "offset": 4125000,
+      "duration": 3750000
+    },
+    {
+      "text": "یک",
+      "offset": 8000000,
+      "duration": 1500000
+    },
+    {
+      "text": "جدول",
+      "offset": 9750000,
+      "duration": 4375000
+    },
+    {
+      "text": "کاربران",
+      "offset": 14250000,
+      "duration": 5750000
+    },
+    {
+      "text": "با",
+      "offset": 20250000,
+      "duration": 1000000
+    },
+    {
+      "text": "شناسهٔ",
+      "offset": 21375000,
+      "duration": 4750000
+    },
+    {
+      "text": "یکتا",
+      "offset": 26125000,
+      "duration": 3125000
+    },
+    {
+      "text": "نام",
+      "offset": 29500000,
+      "duration": 2125000
+    },
+    {
+      "text": "و",
+      "offset": 31750000,
+      "duration": 500000
+    },
+    {
+      "text": "تیم",
+      "offset": 32750000,
+      "duration": 2875000
+    },
+    {
+      "text": "کاری",
+      "offset": 35750000,
+      "duration": 3125000
+    },
+    {
+      "text": "می‌سازیم",
+      "offset": 38875000,
+      "duration": 5250000
+    },
+    {
+      "text": "بعد",
+      "offset": 53375000,
+      "duration": 2375000
+    },
+    {
+      "text": "سه",
+      "offset": 56125000,
+      "duration": 1500000
+    },
+    {
+      "text": "کاربر",
+      "offset": 57750000,
+      "duration": 4625000
+    },
+    {
+      "text": "را",
+      "offset": 62375000,
+      "duration": 1000000
+    },
+    {
+      "text": "داخل",
+      "offset": 63500000,
+      "duration": 4250000
+    },
+    {
+      "text": "یک",
+      "offset": 67875000,
+      "duration": 1625000
+    },
+    {
+      "text": "تراکنش",
+      "offset": 69625000,
+      "duration": 5500000
+    },
+    {
+      "text": "درج",
+      "offset": 75500000,
+      "duration": 2875000
+    },
+    {
+      "text": "می‌کنیم",
+      "offset": 78625000,
+      "duration": 4000000
+    },
+    {
+      "text": "و",
+      "offset": 82750000,
+      "duration": 500000
+    },
+    {
+      "text": "تغییرها",
+      "offset": 83750000,
+      "duration": 4875000
+    },
+    {
+      "text": "را",
+      "offset": 88625000,
+      "duration": 750000
+    },
+    {
+      "text": "با",
+      "offset": 89500000,
+      "duration": 1250000
+    },
+    {
+      "text": "COMMIT",
+      "offset": 91000000,
+      "duration": 4250000
+    },
+    {
+      "text": "ثبت",
+      "offset": 95250000,
+      "duration": 3250000
+    },
+    {
+      "text": "می‌کنیم",
+      "offset": 98625000,
+      "duration": 4250000
+    },
+    {
+      "text": "پرس‌وجوی",
+      "offset": 111875000,
+      "duration": 5250000
+    },
+    {
+      "text": "اول",
+      "offset": 117875000,
+      "duration": 3500000
+    },
+    {
+      "text": "نام",
+      "offset": 121625000,
+      "duration": 2625000
+    },
+    {
+      "text": "کاربران",
+      "offset": 124375000,
+      "duration": 5875000
+    },
+    {
+      "text": "تیم",
+      "offset": 130375000,
+      "duration": 2750000
+    },
+    {
+      "text": "موتور",
+      "offset": 133125000,
+      "duration": 3875000
+    },
+    {
+      "text": "را",
+      "offset": 137000000,
+      "duration": 1000000
+    },
+    {
+      "text": "مرتب",
+      "offset": 138000000,
+      "duration": 4375000
+    },
+    {
+      "text": "برمی‌گرداند؛",
+      "offset": 142500000,
+      "duration": 8250000
+    },
+    {
+      "text": "در",
+      "offset": 150875000,
+      "duration": 1500000
+    },
+    {
+      "text": "خروجی",
+      "offset": 152500000,
+      "duration": 4375000
+    },
+    {
+      "text": "Ada",
+      "offset": 157375000,
+      "duration": 3250000
+    },
+    {
+      "text": "و",
+      "offset": 160875000,
+      "duration": 375000
+    },
+    {
+      "text": "Grace",
+      "offset": 161375000,
+      "duration": 3750000
+    },
+    {
+      "text": "دیده",
+      "offset": 165250000,
+      "duration": 2500000
+    },
+    {
+      "text": "می‌شوند",
+      "offset": 167875000,
+      "duration": 5500000
+    },
+    {
+      "text": "پرس‌وجوی",
+      "offset": 182750000,
+      "duration": 5250000
+    },
+    {
+      "text": "بعدی",
+      "offset": 188750000,
+      "duration": 3500000
+    },
+    {
+      "text": "با",
+      "offset": 192625000,
+      "duration": 1250000
+    },
+    {
+      "text": "GROUP",
+      "offset": 194250000,
+      "duration": 4750000
+    },
+    {
+      "text": "BY",
+      "offset": 199125000,
+      "duration": 1750000
+    },
+    {
+      "text": "اعضا",
+      "offset": 201000000,
+      "duration": 3500000
+    },
+    {
+      "text": "را",
+      "offset": 204625000,
+      "duration": 875000
+    },
+    {
+      "text": "می‌شمارد",
+      "offset": 205500000,
+      "duration": 5875000
+    },
+    {
+      "text": "تیم",
+      "offset": 212125000,
+      "duration": 2750000
+    },
+    {
+      "text": "موتور",
+      "offset": 214875000,
+      "duration": 4125000
+    },
+    {
+      "text": "دو",
+      "offset": 219125000,
+      "duration": 1375000
+    },
+    {
+      "text": "نفر",
+      "offset": 220625000,
+      "duration": 3250000
+    },
+    {
+      "text": "و",
+      "offset": 224125000,
+      "duration": 500000
+    },
+    {
+      "text": "تیم",
+      "offset": 225000000,
+      "duration": 2750000
+    },
+    {
+      "text": "ابزار",
+      "offset": 227875000,
+      "duration": 3875000
+    },
+    {
+      "text": "یک",
+      "offset": 231750000,
+      "duration": 1875000
+    },
+    {
+      "text": "نفر",
+      "offset": 233875000,
+      "duration": 3625000
+    }
+  ]
+}

@@ -1,0 +1,346 @@
+{
+  "voice": "fa-IR-DilaraNeural",
+  "rate": "+0%",
+  "signature": "f2af909b683b16bb03ac11542e3485df661be7fec12ebba1e9884c69a4669fe9",
+  "captions": [
+    {
+      "text": "برای استفاده از پروژه سه مسیر دارید کتابخانهٔ Rust پوستهٔ تعاملی",
+      "startMs": 125.0,
+      "endMs": 4737.5,
+      "timestampMs": null,
+      "confidence": null
+    },
+    {
+      "text": "و اجرای فایل‌های SQL در کتابخانه یک Database می‌سازید و نتیجهٔ",
+      "startMs": 4762.5,
+      "endMs": 9825.0,
+      "timestampMs": null,
+      "confidence": null
+    },
+    {
+      "text": "پرس‌وجوها را به شکل مقدارهای تایپ‌شده دریافت می‌کنید در خط فرمان",
+      "startMs": 9837.5,
+      "endMs": 14950.0,
+      "timestampMs": null,
+      "confidence": null
+    },
+    {
+      "text": "می‌توانید دستور را مستقیم بدهید فایل بخوانید یا از ورودی استاندارد",
+      "startMs": 14950.0,
+      "endMs": 19100.0,
+      "timestampMs": null,
+      "confidence": null
+    },
+    {
+      "text": "استفاده کنید اگر مسیر پایگاه داده را مشخص نکنید اجرا فقط",
+      "startMs": 19125.0,
+      "endMs": 24100.0,
+      "timestampMs": null,
+      "confidence": null
+    },
+    {
+      "text": "در حافظه انجام می‌شود",
+      "startMs": 24100.0,
+      "endMs": 25462.5,
+      "timestampMs": null,
+      "confidence": null
+    }
+  ],
+  "boundaries": [
+    {
+      "text": "برای",
+      "offset": 1250000,
+      "duration": 2750000
+    },
+    {
+      "text": "استفاده",
+      "offset": 4375000,
+      "duration": 5125000
+    },
+    {
+      "text": "از",
+      "offset": 9625000,
+      "duration": 1125000
+    },
+    {
+      "text": "پروژه",
+      "offset": 11000000,
+      "duration": 3875000
+    },
+    {
+      "text": "سه",
+      "offset": 14875000,
+      "duration": 1625000
+    },
+    {
+      "text": "مسیر",
+      "offset": 16500000,
+      "duration": 4000000
+    },
+    {
+      "text": "دارید",
+      "offset": 20625000,
+      "duration": 3625000
+    },
+    {
+      "text": "کتابخانهٔ",
+      "offset": 27250000,
+      "duration": 6750000
+    },
+    {
+      "text": "Rust",
+      "offset": 34125000,
+      "duration": 3125000
+    },
+    {
+      "text": "پوستهٔ",
+      "offset": 37500000,
+      "duration": 4250000
+    },
+    {
+      "text": "تعاملی",
+      "offset": 41875000,
+      "duration": 5500000
+    },
+    {
+      "text": "و",
+      "offset": 47625000,
+      "duration": 625000
+    },
+    {
+      "text": "اجرای",
+      "offset": 49000000,
+      "duration": 4125000
+    },
+    {
+      "text": "فایل‌های",
+      "offset": 53125000,
+      "duration": 5000000
+    },
+    {
+      "text": "SQL",
+      "offset": 58625000,
+      "duration": 3750000
+    },
+    {
+      "text": "در",
+      "offset": 71250000,
+      "duration": 1250000
+    },
+    {
+      "text": "کتابخانه",
+      "offset": 72875000,
+      "duration": 6125000
+    },
+    {
+      "text": "یک",
+      "offset": 79125000,
+      "duration": 1750000
+    },
+    {
+      "text": "Database",
+      "offset": 81125000,
+      "duration": 5500000
+    },
+    {
+      "text": "می‌سازید",
+      "offset": 86625000,
+      "duration": 5375000
+    },
+    {
+      "text": "و",
+      "offset": 92375000,
+      "duration": 500000
+    },
+    {
+      "text": "نتیجهٔ",
+      "offset": 93500000,
+      "duration": 4750000
+    },
+    {
+      "text": "پرس‌وجوها",
+      "offset": 98375000,
+      "duration": 6500000
+    },
+    {
+      "text": "را",
+      "offset": 104875000,
+      "duration": 1000000
+    },
+    {
+      "text": "به",
+      "offset": 106000000,
+      "duration": 1125000
+    },
+    {
+      "text": "شکل",
+      "offset": 107125000,
+      "duration": 3375000
+    },
+    {
+      "text": "مقدارهای",
+      "offset": 110500000,
+      "duration": 5625000
+    },
+    {
+      "text": "تایپ‌شده",
+      "offset": 116250000,
+      "duration": 6375000
+    },
+    {
+      "text": "دریافت",
+      "offset": 122875000,
+      "duration": 4750000
+    },
+    {
+      "text": "می‌کنید",
+      "offset": 127625000,
+      "duration": 4500000
+    },
+    {
+      "text": "در",
+      "offset": 140875000,
+      "duration": 1250000
+    },
+    {
+      "text": "خط",
+      "offset": 142375000,
+      "duration": 2875000
+    },
+    {
+      "text": "فرمان",
+      "offset": 145375000,
+      "duration": 4125000
+    },
+    {
+      "text": "می‌توانید",
+      "offset": 149500000,
+      "duration": 5625000
+    },
+    {
+      "text": "دستور",
+      "offset": 155250000,
+      "duration": 3750000
+    },
+    {
+      "text": "را",
+      "offset": 159000000,
+      "duration": 1000000
+    },
+    {
+      "text": "مستقیم",
+      "offset": 160000000,
+      "duration": 5125000
+    },
+    {
+      "text": "بدهید",
+      "offset": 165375000,
+      "duration": 4125000
+    },
+    {
+      "text": "فایل",
+      "offset": 169625000,
+      "duration": 3000000
+    },
+    {
+      "text": "بخوانید",
+      "offset": 172875000,
+      "duration": 4625000
+    },
+    {
+      "text": "یا",
+      "offset": 177750000,
+      "duration": 1125000
+    },
+    {
+      "text": "از",
+      "offset": 179000000,
+      "duration": 1500000
+    },
+    {
+      "text": "ورودی",
+      "offset": 180625000,
+      "duration": 4250000
+    },
+    {
+      "text": "استاندارد",
+      "offset": 185125000,
+      "duration": 5875000
+    },
+    {
+      "text": "استفاده",
+      "offset": 191250000,
+      "duration": 4875000
+    },
+    {
+      "text": "کنید",
+      "offset": 196250000,
+      "duration": 3500000
+    },
+    {
+      "text": "اگر",
+      "offset": 208875000,
+      "duration": 2125000
+    },
+    {
+      "text": "مسیر",
+      "offset": 211500000,
+      "duration": 3875000
+    },
+    {
+      "text": "پایگاه",
+      "offset": 215500000,
+      "duration": 4875000
+    },
+    {
+      "text": "داده",
+      "offset": 220500000,
+      "duration": 2625000
+    },
+    {
+      "text": "را",
+      "offset": 223250000,
+      "duration": 875000
+    },
+    {
+      "text": "مشخص",
+      "offset": 224250000,
+      "duration": 5250000
+    },
+    {
+      "text": "نکنید",
+      "offset": 229875000,
+      "duration": 4500000
+    },
+    {
+      "text": "اجرا",
+      "offset": 234625000,
+      "duration": 3250000
+    },
+    {
+      "text": "فقط",
+      "offset": 237875000,
+      "duration": 3125000
+    },
+    {
+      "text": "در",
+      "offset": 241000000,
+      "duration": 1625000
+    },
+    {
+      "text": "حافظه",
+      "offset": 242625000,
+      "duration": 3875000
+    },
+    {
+      "text": "انجام",
+      "offset": 246625000,
+      "duration": 3500000
+    },
+    {
+      "text": "می‌شود",
+      "offset": 250125000,
+      "duration": 4500000
+    }
+  ]
+}

@@ -1,0 +1,371 @@
+{
+  "voice": "fa-IR-DilaraNeural",
+  "rate": "+0%",
+  "signature": "4cd96cd7f5e7b0cea75bf3dbe6d5a774d55ce2c58bf35da915dc612ea002ac34",
+  "captions": [
+    {
+      "text": "روسیکوئل یک گویش محدود SQL دارد و جایگزین کاملاً سازگار SQLite",
+      "startMs": 150.0,
+      "endMs": 4625.0,
+      "timestampMs": null,
+      "confidence": null
+    },
+    {
+      "text": "یا PostgreSQL محسوب نمی‌شود هنوز زیرپرس‌وجو UNION کلید خارجی قید",
+      "startMs": 4675.0,
+      "endMs": 10000.0,
+      "timestampMs": null,
+      "confidence": null
+    },
+    {
+      "text": "CHECK و تابع‌های پنجره‌ای در نسخهٔ فعلی وجود ندارند پایگاه باید",
+      "startMs": 10025.0,
+      "endMs": 15300.0,
+      "timestampMs": null,
+      "confidence": null
+    },
+    {
+      "text": "در حافظه جا شود؛ ذخیره‌سازی هم کل فایل را بازنویسی می‌کند",
+      "startMs": 15312.5,
+      "endMs": 19212.5,
+      "timestampMs": null,
+      "confidence": null
+    },
+    {
+      "text": "و WAL ندارد بودجهٔ ردیف‌ها حجم مقدارهای میانی و جفت‌های اتصال",
+      "startMs": 19237.5,
+      "endMs": 24625.0,
+      "timestampMs": null,
+      "confidence": null
+    },
+    {
+      "text": "قابل تنظیم است اما همهٔ مصرف حافظه را محدود نمی‌کند",
+      "startMs": 24637.5,
+      "endMs": 28512.5,
+      "timestampMs": null,
+      "confidence": null
+    }
+  ],
+  "boundaries": [
+    {
+      "text": "روسیکوئل",
+      "offset": 1500000,
+      "duration": 5375000
+    },
+    {
+      "text": "یک",
+      "offset": 7625000,
+      "duration": 1625000
+    },
+    {
+      "text": "گویش",
+      "offset": 9250000,
+      "duration": 2875000
+    },
+    {
+      "text": "محدود",
+      "offset": 12500000,
+      "duration": 4250000
+    },
+    {
+      "text": "SQL",
+      "offset": 16875000,
+      "duration": 3375000
+    },
+    {
+      "text": "دارد",
+      "offset": 20500000,
+      "duration": 3250000
+    },
+    {
+      "text": "و",
+      "offset": 23875000,
+      "duration": 625000
+    },
+    {
+      "text": "جایگزین",
+      "offset": 25000000,
+      "duration": 6375000
+    },
+    {
+      "text": "کاملاً",
+      "offset": 31500000,
+      "duration": 4625000
+    },
+    {
+      "text": "سازگار",
+      "offset": 36250000,
+      "duration": 5125000
+    },
+    {
+      "text": "SQLite",
+      "offset": 41500000,
+      "duration": 4750000
+    },
+    {
+      "text": "یا",
+      "offset": 46750000,
+      "duration": 1250000
+    },
+    {
+      "text": "PostgreSQL",
+      "offset": 48000000,
+      "duration": 6250000
+    },
+    {
+      "text": "محسوب",
+      "offset": 54500000,
+      "duration": 4250000
+    },
+    {
+      "text": "نمی‌شود",
+      "offset": 58875000,
+      "duration": 6000000
+    },
+    {
+      "text": "هنوز",
+      "offset": 73625000,
+      "duration": 2625000
+    },
+    {
+      "text": "زیرپرس‌وجو",
+      "offset": 76500000,
+      "duration": 7500000
+    },
+    {
+      "text": "UNION",
+      "offset": 84250000,
+      "duration": 3750000
+    },
+    {
+      "text": "کلید",
+      "offset": 88125000,
+      "duration": 3625000
+    },
+    {
+      "text": "خارجی",
+      "offset": 91750000,
+      "duration": 4750000
+    },
+    {
+      "text": "قید",
+      "offset": 97000000,
+      "duration": 3000000
+    },
+    {
+      "text": "CHECK",
+      "offset": 100250000,
+      "duration": 4125000
+    },
+    {
+      "text": "و",
+      "offset": 104500000,
+      "duration": 500000
+    },
+    {
+      "text": "تابع‌های",
+      "offset": 105625000,
+      "duration": 5625000
+    },
+    {
+      "text": "پنجره‌ای",
+      "offset": 111375000,
+      "duration": 5875000
+    },
+    {
+      "text": "در",
+      "offset": 117500000,
+      "duration": 1750000
+    },
+    {
+      "text": "نسخهٔ",
+      "offset": 119375000,
+      "duration": 4125000
+    },
+    {
+      "text": "فعلی",
+      "offset": 123500000,
+      "duration": 3375000
+    },
+    {
+      "text": "وجود",
+      "offset": 127125000,
+      "duration": 3375000
+    },
+    {
+      "text": "ندارند",
+      "offset": 130625000,
+      "duration": 5500000
+    },
+    {
+      "text": "پایگاه",
+      "offset": 145500000,
+      "duration": 4000000
+    },
+    {
+      "text": "باید",
+      "offset": 150000000,
+      "duration": 3000000
+    },
+    {
+      "text": "در",
+      "offset": 153125000,
+      "duration": 1750000
+    },
+    {
+      "text": "حافظه",
+      "offset": 154875000,
+      "duration": 4000000
+    },
+    {
+      "text": "جا",
+      "offset": 159125000,
+      "duration": 1500000
+    },
+    {
+      "text": "شود؛",
+      "offset": 160750000,
+      "duration": 3875000
+    },
+    {
+      "text": "ذخیره‌سازی",
+      "offset": 164750000,
+      "duration": 6875000
+    },
+    {
+      "text": "هم",
+      "offset": 171750000,
+      "duration": 1625000
+    },
+    {
+      "text": "کل",
+      "offset": 173750000,
+      "duration": 2625000
+    },
+    {
+      "text": "فایل",
+      "offset": 176500000,
+      "duration": 3500000
+    },
+    {
+      "text": "را",
+      "offset": 180125000,
+      "duration": 1125000
+    },
+    {
+      "text": "بازنویسی",
+      "offset": 181375000,
+      "duration": 6125000
+    },
+    {
+      "text": "می‌کند",
+      "offset": 187625000,
+      "duration": 4500000
+    },
+    {
+      "text": "و",
+      "offset": 192375000,
+      "duration": 625000
+    },
+    {
+      "text": "WAL",
+      "offset": 193375000,
+      "duration": 3500000
+    },
+    {
+      "text": "ندارد",
+      "offset": 197000000,
+      "duration": 4750000
+    },
+    {
+      "text": "بودجهٔ",
+      "offset": 210875000,
+      "duration": 4125000
+    },
+    {
+      "text": "ردیف‌ها",
+      "offset": 215875000,
+      "duration": 4875000
+    },
+    {
+      "text": "حجم",
+      "offset": 220875000,
+      "duration": 3875000
+    },
+    {
+      "text": "مقدارهای",
+      "offset": 224875000,
+      "duration": 6000000
+    },
+    {
+      "text": "میانی",
+      "offset": 231000000,
+      "duration": 3875000
+    },
+    {
+      "text": "و",
+      "offset": 235000000,
+      "duration": 625000
+    },
+    {
+      "text": "جفت‌های",
+      "offset": 236250000,
+      "duration": 5250000
+    },
+    {
+      "text": "اتصال",
+      "offset": 241625000,
+      "duration": 4625000
+    },
+    {
+      "text": "قابل",
+      "offset": 246375000,
+      "duration": 3750000
+    },
+    {
+      "text": "تنظیم",
+      "offset": 250250000,
+      "duration": 4375000
+    },
+    {
+      "text": "است",
+      "offset": 254750000,
+      "duration": 2375000
+    },
+    {
+      "text": "اما",
+      "offset": 259250000,
+      "duration": 2625000
+    },
+    {
+      "text": "همهٔ",
+      "offset": 262000000,
+      "duration": 3500000
+    },
+    {
+      "text": "مصرف",
+      "offset": 265750000,
+      "duration": 4250000
+    },
+    {
+      "text": "حافظه",
+      "offset": 270000000,
+      "duration": 4125000
+    },
+    {
+      "text": "را",
+      "offset": 274125000,
+      "duration": 875000
+    },
+    {
+      "text": "محدود",
+      "offset": 275125000,
+      "duration": 4125000
+    },
+    {
+      "text": "نمی‌کند",
+      "offset": 279375000,
+      "duration": 5750000
+    }
+  ]
+}

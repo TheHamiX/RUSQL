@@ -3,7 +3,7 @@ fn placeholders_parse_outside_quotes_and_comments() {
     assert!(rusql::parser::parse_statements("SELECT ?1, :name, @name, $name, '?'; -- ?").is_ok());
 }
 
-use rusql::{Database, QueryResult, Value};
+use rusql::{MemoryDatabase as Database, QueryResult, Value};
 fn rows(result: QueryResult) -> Vec<Vec<Value>> {
     match result {
         QueryResult::Select { rows, .. } => rows,

@@ -31,6 +31,7 @@ pub(crate) fn children(expr: &Expr) -> Vec<&Expr> {
         Expr::InList { expr, list, .. } => {
             std::iter::once(expr.as_ref()).chain(list.iter()).collect()
         }
+        Expr::InSubquery { expr, .. } => vec![expr],
         Expr::Like { expr, pattern, .. } => vec![expr, pattern],
         Expr::Case {
             operand,
@@ -57,7 +58,11 @@ pub(crate) fn expression(
             bindings.get(p.slot)?;
         }
         Expr::Column { table, name } => {
-            scope.get(table.as_deref(), name)?;
+            crate::query::column(scope, table.as_deref(), name, bindings)?;
+        }
+        Expr::ScalarSubquery(_) | Expr::Exists(_) | Expr::InSubquery { .. } => {
+            crate::query::validate_expr(expr, scope, allow_aggregate, bindings)?;
+            return Ok(());
         }
         Expr::Star => {
             return Err(Error::new(
@@ -102,7 +107,7 @@ pub(crate) fn source_scope(
         return Ok(Scope::default());
     };
     let label = tr.alias.as_deref().unwrap_or(&tr.name);
-    let mut scope = table_scope(cat.get_table(&tr.name)?, label);
+    let mut scope = table_scope(crate::query::table(cat, bindings, &tr.name)?, label);
     let mut labels = vec![label.to_ascii_lowercase()];
     for join in &tr.joins {
         let label = join.alias.as_deref().unwrap_or(&join.table);
@@ -112,7 +117,7 @@ pub(crate) fn source_scope(
         labels.push(label.to_ascii_lowercase());
         scope
             .entries
-            .extend(table_scope(cat.get_table(&join.table)?, label).entries);
+            .extend(table_scope(crate::query::table(cat, bindings, &join.table)?, label).entries);
         if let Some(on) = &join.on {
             expression(on, &scope, false, bindings)?;
         }
@@ -202,7 +207,12 @@ fn normalize_columns(expr: &mut Expr, scope: &Scope) {
     }
 }
 
-pub(crate) fn grouped(expr: &Expr, scope: &Scope, groups: &[Expr]) -> Result<()> {
+pub(crate) fn grouped(
+    expr: &Expr,
+    scope: &Scope,
+    groups: &[Expr],
+    bindings: &Bindings<'_>,
+) -> Result<()> {
     if groups
         .iter()
         .any(|g| normalized(g, scope) == normalized(expr, scope))
@@ -210,6 +220,12 @@ pub(crate) fn grouped(expr: &Expr, scope: &Scope, groups: &[Expr]) -> Result<()>
         return Ok(());
     }
     match expr {
+        Expr::ScalarSubquery(query) | Expr::Exists(query) => {
+            return crate::query::grouped_correlations(query, scope, groups, bindings);
+        }
+        Expr::InSubquery { query, .. } => {
+            crate::query::grouped_correlations(query, scope, groups, bindings)?;
+        }
         Expr::Function { name, .. } if is_aggregate_name(name) => return Ok(()),
         Expr::Column { name, .. } => {
             let position = column_position(expr, scope);
@@ -226,7 +242,7 @@ pub(crate) fn grouped(expr: &Expr, scope: &Scope, groups: &[Expr]) -> Result<()>
         _ => {}
     }
     for child in children(expr) {
-        grouped(child, scope, groups)?;
+        grouped(child, scope, groups, bindings)?;
     }
     Ok(())
 }
@@ -243,7 +259,7 @@ pub(crate) fn select_clauses(sel: &Select, scope: &Scope, bindings: &Bindings<'_
     }
     // LIMIT/OFFSET cannot refer to a row or an aggregate.
     for expr in sel.limit.iter().chain(sel.offset.iter()) {
-        expression(expr, &Scope::default(), false, bindings)?;
+        crate::query::validate_constant(expr, bindings)?;
     }
     Ok(())
 }

@@ -4,7 +4,7 @@ use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 fn command() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_rusql"))
+    Command::new(env!("CARGO_BIN_EXE_rusql-memory"))
 }
 
 fn stdin_sql(sql: &str) -> Output {

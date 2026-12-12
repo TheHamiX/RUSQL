@@ -174,6 +174,13 @@ pub(crate) fn alter_table(
     name: String,
     action: AlterTableAction,
 ) -> Result<QueryResult> {
+    let target = cat;
+    let mut staged = target.clone();
+    let cat = &mut staged;
+    if let AlterTableAction::DropColumn(column) = &action {
+        crate::constraints::guard_drop_column(cat, &name, column)?;
+    }
+    let metadata_action = action.clone();
     let old_key = identifier(&name, "table")?;
     let mut table = cat.get_table(&old_key)?.clone();
     let mut new_key = old_key.clone();
@@ -199,12 +206,16 @@ pub(crate) fn alter_table(
         }
         AlterTableAction::AddColumn(column) => add_column(&mut table, column)?,
         AlterTableAction::DropColumn(name) => drop_column(&mut table, &name)?,
+        AlterTableAction::AddConstrainedColumn { column, .. } => add_column(&mut table, column)?,
+        AlterTableAction::AddConstraint(_) | AlterTableAction::DropConstraint(_) => {}
     }
     table.rebuild_indexes()?;
     if new_key != old_key {
         cat.tables.remove(&old_key);
     }
     cat.tables.insert(new_key, table);
+    crate::constraints::alter_metadata(cat, &old_key, &metadata_action)?;
+    *target = staged;
     Ok(QueryResult::command("ALTER TABLE"))
 }
 

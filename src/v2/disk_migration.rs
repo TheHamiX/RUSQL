@@ -1,0 +1,1205 @@
+//! Streaming format migration and exact portable snapshots.
+use super::*;
+use std::{
+    collections::HashSet,
+    fs::{File, OpenOptions},
+    io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
+};
+
+const PORTABLE: &[u8; 8] = b"RUSQLX1\0";
+const MAX_LINE: usize = 64 * 1024 * 1024;
+fn corrupt(message: impl Into<String>) -> Error {
+    Error::new(ErrorKind::Corruption, message)
+}
+fn ioerr(error: io::Error) -> Error {
+    Error::new(ErrorKind::NotCommitted, error.to_string())
+}
+fn side(path: &Path, suffix: &str) -> PathBuf {
+    crate::storage::wal::sidecar(path, suffix)
+}
+fn directory_sync(path: &Path) -> Result<()> {
+    crate::storage::wal::sync_directory(
+        path.parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new(".")),
+    )
+    .map_err(ioerr)
+}
+
+#[derive(Clone, Copy)]
+struct Crc(u32, u32);
+impl Crc {
+    fn new() -> Self {
+        Self(!0, 0x82f63b78)
+    }
+    fn ieee() -> Self {
+        Self(!0, 0xedb8_8320)
+    }
+    fn add(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 ^= b as u32;
+            for _ in 0..8 {
+                self.0 = (self.0 >> 1) ^ (self.1 & (0u32.wrapping_sub(self.0 & 1)));
+            }
+        }
+    }
+    fn finish(self) -> u32 {
+        !self.0
+    }
+}
+fn regular(path: &Path) -> Result<()> {
+    let m = std::fs::symlink_metadata(path).map_err(ioerr)?;
+    if !m.is_file() {
+        return Err(corrupt("migration source must be a regular file"));
+    }
+    crate::storage::wal::reject_file_alias(&File::open(path).map_err(ioerr)?)?;
+    Ok(())
+}
+fn lock_source(path: &Path) -> Result<File> {
+    regular(path)?;
+    let p = side(path, ".lock");
+    if std::fs::symlink_metadata(&p).is_ok_and(|m| !m.is_file()) {
+        return Err(corrupt("source lock is not a regular file"));
+    }
+    let mut o = OpenOptions::new();
+    o.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    let f = o.open(p).map_err(ioerr)?;
+    crate::storage::wal::reject_file_alias(&f)?;
+    f.try_lock()
+        .map_err(|e| Error::new(ErrorKind::Busy, e.to_string()))?;
+    Ok(f)
+}
+fn create_private(path: &Path) -> Result<File> {
+    let mut o = OpenOptions::new();
+    o.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    o.open(path).map_err(ioerr)
+}
+fn fresh(path: &Path) -> Result<()> {
+    for suffix in [
+        "",
+        ".lock",
+        ".checkpoint",
+        ".pages",
+        ".pages.root",
+        ".pages.lock",
+        ".migration-incomplete",
+    ] {
+        if std::fs::symlink_metadata(side(path, suffix)).is_ok() {
+            return Err(Error::new(
+                ErrorKind::NotCommitted,
+                "migration destination must be fresh",
+            ));
+        }
+    }
+    Ok(())
+}
+
+struct Input<R> {
+    reader: R,
+    left: u64,
+    crc: Crc,
+    max: usize,
+}
+impl<R: Read> Input<R> {
+    fn new(reader: R, len: u64, max: usize) -> Self {
+        Self {
+            reader,
+            left: len,
+            crc: Crc::new(),
+            max,
+        }
+    }
+    fn bytes(&mut self, n: usize) -> Result<Vec<u8>> {
+        if n > self.max || n as u64 > self.left {
+            return Err(corrupt(
+                "logical value length exceeds record or configured bound",
+            ));
+        }
+        let mut b = vec![0; n];
+        self.exact(&mut b)?;
+        Ok(b)
+    }
+    fn exact(&mut self, b: &mut [u8]) -> Result<()> {
+        if b.len() as u64 > self.left {
+            return Err(corrupt("truncated logical record"));
+        }
+        self.reader
+            .read_exact(b)
+            .map_err(|_| corrupt("truncated migration input"))?;
+        self.left -= b.len() as u64;
+        self.crc.add(b);
+        Ok(())
+    }
+    fn byte(&mut self) -> Result<u8> {
+        let mut b = [0];
+        self.exact(&mut b)?;
+        Ok(b[0])
+    }
+    fn number(&mut self) -> Result<u64> {
+        let mut b = [0; 8];
+        self.exact(&mut b)?;
+        Ok(u64::from_le_bytes(b))
+    }
+    fn count(&mut self) -> Result<u64> {
+        let n = self.number()?;
+        if n > self.left {
+            return Err(corrupt("logical count exceeds record"));
+        }
+        Ok(n)
+    }
+    fn blob(&mut self) -> Result<Vec<u8>> {
+        let n = usize::try_from(self.number()?).map_err(|_| corrupt("logical length overflow"))?;
+        self.bytes(n)
+    }
+    fn text(&mut self) -> Result<String> {
+        String::from_utf8(self.blob()?).map_err(|_| corrupt("invalid UTF-8"))
+    }
+    fn value(&mut self) -> Result<Value> {
+        match self.byte()? {
+            0 => Ok(Value::Null),
+            1 => Ok(Value::Integer(self.number()? as i64)),
+            2 => Ok(Value::Real(f64::from_bits(self.number()?))),
+            3 => Ok(Value::Text(self.text()?)),
+            4 => Ok(Value::Blob(self.blob()?)),
+            5 => match self.byte()? {
+                0 => Ok(Value::Boolean(false)),
+                1 => Ok(Value::Boolean(true)),
+                _ => Err(corrupt("invalid boolean")),
+            },
+            _ => Err(corrupt("unknown value type")),
+        }
+    }
+    fn skip(&mut self) -> Result<()> {
+        let mut b = [0; 8192];
+        while self.left > 0 {
+            let n = self.left.min(b.len() as u64) as usize;
+            self.exact(&mut b[..n])?
+        }
+        Ok(())
+    }
+}
+
+fn read_line(input: &mut impl BufRead, max: usize) -> Result<Option<String>> {
+    let mut bytes = Vec::new();
+    loop {
+        let b = input.fill_buf().map_err(ioerr)?;
+        if b.is_empty() {
+            if bytes.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        let n = b
+            .iter()
+            .position(|&c| c == b'\n')
+            .map_or(b.len(), |i| i + 1);
+        if n > max.saturating_sub(bytes.len()) {
+            return Err(corrupt("migration line exceeds bound"));
+        }
+        bytes.extend_from_slice(&b[..n]);
+        let done = b[n - 1] == b'\n';
+        input.consume(n);
+        if done {
+            break;
+        }
+    }
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|_| corrupt("invalid UTF-8"))
+}
+fn line(input: &mut impl BufRead) -> Result<String> {
+    read_line(input, MAX_LINE)?.ok_or_else(|| corrupt("truncated migration envelope"))
+}
+fn parse_u64(s: &str) -> Result<u64> {
+    s.parse().map_err(|_| corrupt("invalid format number"))
+}
+
+struct Legacy {
+    path: PathBuf,
+    start: u64,
+    len: u64,
+    generation: u64,
+}
+fn legacy(path: &Path) -> Result<Legacy> {
+    regular(path)?;
+    let mut input = BufReader::new(File::open(path).map_err(ioerr)?);
+    if line(&mut input)? != "RUSQL\n" {
+        return Err(corrupt("invalid legacy header"));
+    }
+    let Some(second) = read_line(&mut input, MAX_LINE)? else {
+        return Ok(Legacy {
+            path: path.into(),
+            start: 6,
+            len: 0,
+            generation: 0,
+        });
+    };
+    if !second.starts_with("STORAGE\t") {
+        return Ok(Legacy {
+            path: path.into(),
+            start: 6,
+            len: std::fs::metadata(path).map_err(ioerr)?.len() - 6,
+            generation: 0,
+        });
+    }
+    let f: Vec<_> = second.trim_end_matches('\n').split('\t').collect();
+    if f.len() != 6 || f[1] != "1" {
+        return Err(corrupt("invalid legacy envelope"));
+    }
+    let generation = parse_u64(f[2])?;
+    let len = parse_u64(f[3])?;
+    let page = parse_u64(f[4])?;
+    let count = parse_u64(f[5])?;
+    if generation == 0 || page != crate::pager::PAGE_SIZE as u64 || count != len.div_ceil(page) {
+        return Err(corrupt("inconsistent legacy envelope"));
+    }
+    let directory_start = input.stream_position().map_err(ioerr)?;
+    let mut total = Crc::ieee();
+    total.add(b"RUSQL\n");
+    total.add(second.as_bytes());
+    for expected in 0..count {
+        let l = line(&mut input)?;
+        total.add(l.as_bytes());
+        let f: Vec<_> = l.trim_end_matches('\n').split('\t').collect();
+        if f.len() != 4 || f[0] != "PAGE" || parse_u64(f[1])? != expected {
+            return Err(corrupt("invalid legacy page directory"));
+        }
+    }
+    let data = line(&mut input)?;
+    if data != "DATA\n" {
+        return Err(corrupt("missing legacy payload marker"));
+    }
+    total.add(data.as_bytes());
+    let start = input.stream_position().map_err(ioerr)?;
+    let mut directory = BufReader::new(File::open(path).map_err(ioerr)?);
+    directory
+        .seek(SeekFrom::Start(directory_start))
+        .map_err(ioerr)?;
+    let mut buffer = vec![0; page as usize];
+    let mut remaining = len;
+    for expected in 0..count {
+        let l = line(&mut directory)?;
+        let f: Vec<_> = l.trim_end_matches('\n').split('\t').collect();
+        let n = remaining.min(page) as usize;
+        if parse_u64(f[1])? != expected || parse_u64(f[2])? != n as u64 {
+            return Err(corrupt("invalid legacy page size"));
+        }
+        input
+            .read_exact(&mut buffer[..n])
+            .map_err(|_| corrupt("truncated legacy payload"))?;
+        let mut crc = Crc::ieee();
+        crc.add(&buffer[..n]);
+        if u32::from_str_radix(f[3], 16).ok() != Some(crc.finish()) {
+            return Err(corrupt("legacy page checksum mismatch"));
+        }
+        total.add(&buffer[..n]);
+        remaining -= n as u64;
+    }
+    let footer = line(&mut input)?;
+    let f: Vec<_> = footer.trim_end_matches('\n').split('\t').collect();
+    if f.len() != 4
+        || f[0] != "COMPLETE"
+        || parse_u64(f[1])? != generation
+        || parse_u64(f[2])? != len
+        || u32::from_str_radix(f[3], 16).ok() != Some(total.finish())
+        || read_line(&mut input, 1)?.is_some()
+    {
+        return Err(corrupt("legacy completion checksum mismatch"));
+    }
+    Ok(Legacy {
+        path: path.into(),
+        start,
+        len,
+        generation,
+    })
+}
+fn same_files(a: &Path, b: &Path) -> Result<bool> {
+    let mut a = File::open(a).map_err(ioerr)?;
+    let mut b = File::open(b).map_err(ioerr)?;
+    if a.metadata().map_err(ioerr)?.len() != b.metadata().map_err(ioerr)?.len() {
+        return Ok(false);
+    }
+    let mut x = [0; 8192];
+    let mut y = [0; 8192];
+    loop {
+        let n = a.read(&mut x).map_err(ioerr)?;
+        if n == 0 {
+            return Ok(true);
+        }
+        b.read_exact(&mut y[..n]).map_err(ioerr)?;
+        if x[..n] != y[..n] {
+            return Ok(false);
+        }
+    }
+}
+fn legacy_source(path: &Path) -> Result<Legacy> {
+    let journal = side(path, ".journal");
+    if !journal.try_exists().map_err(ioerr)? {
+        return legacy(path);
+    }
+    let committed = legacy(&journal)?;
+    if committed.generation == 0 {
+        return Err(corrupt("legacy journal has no integrity envelope"));
+    }
+    match legacy(path) {
+        Ok(current) if current.generation > committed.generation => Ok(current),
+        Ok(current) if current.generation == committed.generation => {
+            if same_files(path, &journal)? {
+                Ok(current)
+            } else {
+                Err(corrupt("conflicting legacy journal generation"))
+            }
+        }
+        Ok(current) => {
+            if current.generation.checked_add(1) != Some(committed.generation) {
+                return Err(corrupt("noncontiguous legacy journal"));
+            }
+            Ok(committed)
+        }
+        Err(_) => Ok(committed),
+    }
+}
+
+fn install_schema(tx: &mut Transaction, mut state: State, options: &Options) -> Result<()> {
+    state.metadata = tx.state.metadata.clone();
+    let existing = view(tx, options, Config::default());
+    let new_ids: HashSet<_> = state.identities.values().map(|i| i.id).collect();
+    for (name, identity) in &tx.state.identities {
+        if !new_ids.contains(&identity.id) {
+            for item in existing.scan(name)? {
+                let (rid, _) = item?;
+                tx.rows.remove(row_key(identity.id, RowId(rid)))?;
+                tx.rows.remove(vec![Value::Integer(8), number(rid)])?;
+            }
+        }
+    }
+    tx.state = state;
+    Ok(())
+}
+
+fn schema_catalog(text: &str) -> Result<Catalog> {
+    if text
+        .lines()
+        .any(|line| line == "ROW" || line.starts_with("ROW\t"))
+    {
+        return Err(corrupt("data in schema record"));
+    }
+    Ok(Catalog::from_storage_string(text)?)
+}
+fn rebuild_indexes(tx: &mut Transaction, options: &Options) -> Result<()> {
+    let control = ExecutionControl::new(options.execution_limits, options.cancellation.clone());
+    let empty = Bindings::empty();
+    let bindings = Bindings::Controlled {
+        bindings: &empty,
+        control: &control,
+    };
+    super::rebuild_indexes(tx, options, Config::default(), &bindings)?;
+    Ok(())
+}
+
+fn import_legacy(plan: Legacy, tx: &mut Transaction, options: &Options) -> Result<u64> {
+    let control = ExecutionControl::new(options.execution_limits, options.cancellation.clone());
+    let mut f = File::open(&plan.path).map_err(ioerr)?;
+    f.seek(SeekFrom::Start(plan.start)).map_err(ioerr)?;
+    let mut schema = String::from("RUSQL\n");
+    if schema.len() > options.max_wal_payload_bytes {
+        return Err(corrupt("schema exceeds migration bound"));
+    }
+    let mut input = BufReader::new(f.take(plan.len));
+    let mut active = None;
+    let mut row_seen = false;
+    let mut index_seen = false;
+    while let Some(l) = read_line(
+        &mut input,
+        options
+            .pager_options
+            .max_value_bytes
+            .saturating_mul(3)
+            .max(4096),
+    )? {
+        control.step(1)?;
+        let record = l.trim_end_matches(['\n', '\r']);
+        if record.is_empty() {
+            continue;
+        }
+        let p: Vec<_> = record.split('\t').collect();
+        if p[0] != "ROW" && l.len() > options.max_wal_payload_bytes.saturating_sub(schema.len()) {
+            return Err(corrupt("schema exceeds migration bound"));
+        }
+        match p[0] {
+            "TABLE" => {
+                if active.is_some() || p.len() != 2 {
+                    return Err(corrupt("invalid legacy TABLE"));
+                }
+                let name = match Value::decode(p[1])? {
+                    Value::Text(s) if !s.is_empty() => s,
+                    _ => return Err(corrupt("invalid table name")),
+                };
+                active = Some(name);
+                row_seen = false;
+                index_seen = false;
+                schema.push_str(&l)
+            }
+            "COL" | "CONS" | "IDX" => {
+                if active.is_none() || row_seen || (p[0] == "COL" && index_seen) {
+                    return Err(corrupt("invalid legacy schema order"));
+                }
+                if p[0] == "IDX" {
+                    index_seen = true
+                }
+                schema.push_str(&l)
+            }
+            "ROW" => {
+                let name = active
+                    .as_ref()
+                    .ok_or_else(|| corrupt("ROW outside table"))?;
+                row_seen = true;
+                let tid = match tx.state.identities.get(&name.to_ascii_lowercase()) {
+                    Some(i) => i.id,
+                    None => {
+                        let id = TableId(next(&mut tx.state.next_table)?);
+                        tx.state.identities.insert(
+                            name.to_ascii_lowercase(),
+                            Identity {
+                                id,
+                                columns: vec![],
+                                rows: vec![],
+                            },
+                        );
+                        id
+                    }
+                };
+                let row = p[1..]
+                    .iter()
+                    .map(|s| Value::decode(s))
+                    .collect::<crate::Result<Row>>()?;
+                let rid = RowId(next(&mut tx.state.next_row)?);
+                tx.rows.put(
+                    row_key(tid, rid),
+                    encode_row(&row, options.pager_options.max_value_bytes)?,
+                )?;
+            }
+            "ENDTABLE" => {
+                if p.len() != 1 {
+                    return Err(corrupt("invalid ENDTABLE"));
+                }
+                let name = active
+                    .take()
+                    .ok_or_else(|| corrupt("ENDTABLE outside table"))?;
+                if !tx.state.identities.contains_key(&name.to_ascii_lowercase()) {
+                    let id = TableId(next(&mut tx.state.next_table)?);
+                    tx.state.identities.insert(
+                        name.to_ascii_lowercase(),
+                        Identity {
+                            id,
+                            columns: vec![],
+                            rows: vec![],
+                        },
+                    );
+                }
+                schema.push_str(&l)
+            }
+            _ => return Err(corrupt("unknown legacy record")),
+        }
+    }
+    if active.is_some() {
+        return Err(corrupt("unterminated legacy table"));
+    }
+    tx.state.catalog = Catalog::from_storage_string(&schema)?;
+    for (name, t) in &tx.state.catalog.tables {
+        let ids = tx
+            .state
+            .identities
+            .get_mut(name)
+            .ok_or_else(|| corrupt("missing legacy identity"))?;
+        for _ in &t.columns {
+            ids.columns.push(ColumnId(next(&mut tx.state.next_column)?));
+        }
+    }
+    tx.state.schema_version = tx.state.catalog.tables.len() as u64;
+    rebuild_indexes(tx, options)?;
+    Ok(1)
+}
+
+fn logical<R: Read>(
+    input: &mut Input<R>,
+    tx: &mut Transaction,
+    options: &Options,
+    epoch: u64,
+) -> Result<()> {
+    let prior_row = tx.state.next_row;
+    let control = ExecutionControl::new(options.execution_limits, options.cancellation.clone());
+    let magic = input.bytes(4)?;
+    if magic != b"R2B1" && magic != b"R2B2" {
+        return Err(corrupt("unsupported logical version"));
+    }
+    let front = [
+        input.number()?,
+        input.number()?,
+        input.number()?,
+        input.number()?,
+    ];
+    if front[0] < tx.state.schema_version
+        || front[1] < tx.state.next_table
+        || front[2] < tx.state.next_column
+        || front[3] < tx.state.next_row
+    {
+        return Err(corrupt("regressed logical frontier"));
+    }
+    match input.byte()? {
+        0 => {
+            if front[0] != tx.state.schema_version {
+                return Err(corrupt("changed schema without definition"));
+            }
+        }
+        1 => {
+            let n = input.count()?;
+            let mut schema_bytes = 0usize;
+            let mut names = Vec::new();
+            let mut schemas = Vec::new();
+            for _ in 0..n {
+                control.step(1)?;
+                let id = TableId(input.number()?);
+                let n = input.count()?;
+                if n as usize > options.max_wal_payload_bytes / 8 {
+                    return Err(corrupt("schema column bound"));
+                }
+                let mut columns = Vec::new();
+                for _ in 0..n {
+                    columns.push(ColumnId(input.number()?));
+                }
+                let text = input.text()?;
+                schema_bytes = schema_bytes
+                    .saturating_add(text.len())
+                    .saturating_add(columns.len().saturating_mul(8))
+                    .saturating_add(64);
+                if schema_bytes > options.max_wal_payload_bytes {
+                    return Err(corrupt("schema exceeds migration bound"));
+                }
+                let identity = Identity {
+                    id,
+                    columns,
+                    rows: vec![],
+                };
+                if magic == b"R2B1" {
+                    let mut cat = schema_catalog(&text)?;
+                    if cat.tables.len() != 1 || !cat.constraints.is_empty() {
+                        return Err(corrupt("invalid R2B1 schema"));
+                    }
+                    let table = cat.tables.pop_first().unwrap().1;
+                    if !table.rows.is_empty() {
+                        return Err(corrupt("rows in schema record"));
+                    }
+                    schemas.push(super::super::write_batch::TableSchema {
+                        table,
+                        identity,
+                        constraints: vec![],
+                    })
+                } else {
+                    names.push((text, identity))
+                }
+            }
+            if magic == b"R2B2" {
+                let text = input.text()?;
+                if text.len() > options.max_wal_payload_bytes.saturating_sub(schema_bytes) {
+                    return Err(corrupt("schema exceeds migration bound"));
+                }
+                let mut catalog = schema_catalog(&text)?;
+                if catalog.tables.len() != names.len() {
+                    return Err(corrupt("schema count mismatch"));
+                }
+                for (name, identity) in names {
+                    let table = catalog
+                        .tables
+                        .remove(&name)
+                        .ok_or_else(|| corrupt("missing/duplicate table"))?;
+                    if !table.rows.is_empty() {
+                        return Err(corrupt("rows in schema record"));
+                    }
+                    let constraints = catalog.constraints.remove(&name).unwrap_or_default();
+                    schemas.push(super::super::write_batch::TableSchema {
+                        table,
+                        identity,
+                        constraints,
+                    })
+                }
+            }
+            let mut state = tx.state.clone();
+            state.apply(WriteBatch {
+                schema: Some(schemas),
+                schema_version: front[0],
+                next_table: front[1],
+                next_column: front[2],
+                next_row: front[3],
+                ..Default::default()
+            })?;
+            install_schema(tx, state, options)?;
+        }
+        _ => return Err(corrupt("invalid schema flag")),
+    }
+    let mut index = 0u64;
+    let n = input.count()?;
+    for _ in 0..n {
+        control.step(1)?;
+        let t = TableId(input.number()?);
+        let r = RowId(input.number()?);
+        mark(tx, epoch, t, r)?;
+        if tx.rows.get(&row_key(t, r))?.is_none() {
+            return Err(corrupt("delete refers to missing row"));
+        }
+        tx.rows.remove(row_key(t, r))?;
+        tx.rows.remove(vec![Value::Integer(8), number(r.0)])?;
+        index += 1;
+    }
+    let n = input.count()?;
+    for _ in 0..n {
+        control.step(1)?;
+        let t = TableId(input.number()?);
+        let r = RowId(input.number()?);
+        mark(tx, epoch, t, r)?;
+        let count = input.count()?;
+        let name = tx
+            .state
+            .identities
+            .iter()
+            .find(|(_, i)| i.id == t)
+            .map(|(name, _)| name)
+            .ok_or_else(|| corrupt("put refers to missing table"))?;
+        if count as usize != tx.state.catalog.tables[name].columns.len()
+            || r.0 == 0
+            || r.0 > front[3]
+        {
+            return Err(corrupt("invalid row identity or width"));
+        }
+        let old = tx.rows.get(&row_key(t, r))?;
+        if r.0 <= prior_row && old.is_none() {
+            return Err(corrupt("reused row identity"));
+        }
+        if let Some(owner) = tx.rows.get(&[Value::Integer(8), number(r.0)])? {
+            if owner != t.0.to_le_bytes() {
+                return Err(corrupt("duplicate global row identity"));
+            }
+        }
+        let mut row = Vec::new();
+        let row_start = input.left;
+        let record_bound = input.max;
+        input.max = options.pager_options.max_value_bytes;
+        for _ in 0..count {
+            row.push(input.value()?);
+            if row_start - input.left > options.pager_options.max_value_bytes as u64 {
+                return Err(corrupt("decoded row exceeds pager bound"));
+            }
+        }
+        input.max = record_bound;
+        tx.rows.put(
+            row_key(t, r),
+            encode_row(&row, options.pager_options.max_value_bytes)?,
+        )?;
+        tx.rows.put(
+            vec![Value::Integer(8), number(r.0)],
+            t.0.to_le_bytes().to_vec(),
+        )?;
+        index += 1;
+    }
+    let n = input.count()?;
+    let mut seen = HashSet::new();
+    let mut seen_bytes = 0usize;
+    for _ in 0..n {
+        control.step(1)?;
+        let k = input.text()?;
+        seen_bytes = seen_bytes.saturating_add(k.len()).saturating_add(32);
+        if seen_bytes > options.max_metadata_bytes {
+            return Err(corrupt("metadata operation keys exceed migration bound"));
+        }
+        if k.is_empty() || !seen.insert(k.clone()) {
+            return Err(corrupt("empty/duplicate metadata key"));
+        }
+        match input.byte()? {
+            0 => {
+                tx.state.metadata.remove(&k);
+            }
+            1 => {
+                tx.state.metadata.insert(k, input.blob()?);
+            }
+            _ => return Err(corrupt("invalid metadata flag")),
+        }
+        super::super::check_metadata(&tx.state, options)?;
+    }
+    tx.state.schema_version = front[0];
+    tx.state.next_table = front[1];
+    tx.state.next_column = front[2];
+    tx.state.next_row = front[3];
+    if index > 0 {
+        let low = vec![Value::Integer(9), number(epoch)];
+        let high = vec![Value::Integer(9), number(epoch), Value::Blob(vec![255; 9])];
+        for item in tx.rows.scan(Some(low), Some(high)) {
+            let (k, _) = item?;
+            tx.rows.remove(k)?;
+        }
+    }
+    Ok(())
+}
+fn mark(tx: &mut Transaction, epoch: u64, t: TableId, r: RowId) -> Result<()> {
+    let k = vec![Value::Integer(9), number(epoch), number(t.0), number(r.0)];
+    if tx.rows.get(&k)?.is_some() {
+        return Err(corrupt("duplicate/conflicting logical operation"));
+    }
+    tx.rows.put(k, vec![])?;
+    Ok(())
+}
+
+fn import_portable(path: &Path, tx: &mut Transaction, options: &Options) -> Result<u64> {
+    let mut file = File::open(path).map_err(ioerr)?;
+    let len = file.metadata().map_err(ioerr)?.len();
+    if len < 44 {
+        return Err(corrupt("truncated portable snapshot"));
+    }
+    let mut header = [0; 32];
+    file.read_exact(&mut header).map_err(ioerr)?;
+    if &header[..8] != PORTABLE {
+        return Err(corrupt("invalid portable header"));
+    }
+    let sequence = u64::from_le_bytes(header[8..16].try_into().unwrap());
+    let n = u64::from_le_bytes(header[16..24].try_into().unwrap());
+    if n.checked_add(44) != Some(len)
+        || crate::storage::wal::checksum(&header[..24])
+            != u32::from_le_bytes(header[24..28].try_into().unwrap())
+        || header[28..] != [0; 4]
+    {
+        return Err(corrupt("invalid portable size/header"));
+    }
+    let mut input = Input::new(
+        &mut file,
+        n,
+        options
+            .max_wal_payload_bytes
+            .max(options.pager_options.max_value_bytes),
+    );
+    logical(&mut input, tx, options, 1)?;
+    if input.left != 0 {
+        return Err(corrupt("trailing portable payload"));
+    }
+    let sum = input.crc.finish();
+    let mut tail = [0; 12];
+    file.read_exact(&mut tail).map_err(ioerr)?;
+    if &tail[..8] != b"COMPLETE" || u32::from_le_bytes(tail[8..].try_into().unwrap()) != sum {
+        return Err(corrupt("portable checksum mismatch"));
+    }
+    rebuild_indexes(tx, options)?;
+    Ok(sequence)
+}
+
+fn import_v2(path: &Path, tx: &mut Transaction, options: &Options) -> Result<u64> {
+    let mut file = BufReader::new(File::open(path).map_err(ioerr)?);
+    let len = file.get_ref().metadata().map_err(ioerr)?.len();
+    let mut header = [0; 64];
+    file.read_exact(&mut header)
+        .map_err(|_| corrupt("truncated WAL header"))?;
+    if &header[..8] != b"RUSQLW2\0"
+        || u32::from_le_bytes(header[8..12].try_into().unwrap()) != 1
+        || u32::from_le_bytes(header[12..16].try_into().unwrap()) != 64
+        || crate::storage::wal::checksum(&header[..48])
+            != u32::from_le_bytes(header[48..52].try_into().unwrap())
+        || header[52..] != [0; 12]
+    {
+        return Err(corrupt("invalid WAL header"));
+    }
+    let mut sequence = u64::from_le_bytes(header[32..40].try_into().unwrap());
+    let mut checkpoint_seq = 0;
+    let checkpoint = side(path, ".checkpoint");
+    if checkpoint.try_exists().map_err(ioerr)? {
+        regular(&checkpoint)?;
+        let mut f = BufReader::new(File::open(&checkpoint).map_err(ioerr)?);
+        let length = f.get_ref().metadata().map_err(ioerr)?.len();
+        let mut h = [0; 40];
+        f.read_exact(&mut h)
+            .map_err(|_| corrupt("truncated checkpoint"))?;
+        let n = u64::from_le_bytes(h[32..40].try_into().unwrap());
+        checkpoint_seq = u64::from_le_bytes(h[24..32].try_into().unwrap());
+        if &h[..8] != b"RUSQLC2\0"
+            || h[8..24] != header[16..32]
+            || n.checked_add(48) != Some(length)
+        {
+            return Err(corrupt("checkpoint identity/length mismatch"));
+        }
+        let mut input = Input::new(
+            &mut f,
+            n,
+            options
+                .max_wal_payload_bytes
+                .max(options.pager_options.max_value_bytes),
+        );
+        input.crc.add(&h);
+        let snapshot = input.bytes(4)?;
+        if snapshot != b"R2S1" || input.number()? != checkpoint_seq {
+            return Err(corrupt("invalid logical snapshot"));
+        }
+        let _last_tx = input.number()?;
+        logical(&mut input, tx, options, 1)?;
+        if input.left != 0 {
+            return Err(corrupt("trailing checkpoint bytes"));
+        }
+        let sum = input.crc.finish();
+        let mut tail = [0; 8];
+        f.read_exact(&mut tail).map_err(ioerr)?;
+        if &tail[..4] != b"DONE" || u32::from_le_bytes(tail[4..].try_into().unwrap()) != sum {
+            return Err(corrupt("checkpoint checksum mismatch"));
+        }
+    }
+    if sequence > checkpoint_seq {
+        return Err(corrupt("WAL depends on missing checkpoint"));
+    }
+    let mut offset = 64u64;
+    let mut epoch = 2;
+    while offset < len {
+        if len - offset < 40 {
+            break;
+        }
+        let mut h = [0; 40];
+        file.read_exact(&mut h).map_err(ioerr)?;
+        if &h[..4] != b"TXN2"
+            || u32::from_le_bytes(h[4..8].try_into().unwrap()) != 1
+            || u32::from_le_bytes(h[32..36].try_into().unwrap())
+                != crate::storage::wal::checksum(&h[..32])
+            || h[36..] != [0; 4]
+        {
+            return Err(corrupt("invalid WAL frame"));
+        }
+        let n = u64::from_le_bytes(h[8..16].try_into().unwrap());
+        let frame = n
+            .checked_add(64)
+            .ok_or_else(|| corrupt("frame size overflow"))?;
+        if len - offset < frame {
+            break;
+        }
+        let seq = u64::from_le_bytes(h[24..32].try_into().unwrap());
+        if sequence.checked_add(1) != Some(seq) {
+            return Err(corrupt("noncontiguous WAL sequence"));
+        }
+        let mut input = Input::new(
+            &mut file,
+            n,
+            options
+                .max_wal_payload_bytes
+                .max(options.pager_options.max_value_bytes),
+        );
+        input.crc.add(&h);
+        if seq > checkpoint_seq {
+            logical(&mut input, tx, options, epoch)?;
+        } else {
+            input.skip()?
+        }
+        if input.left != 0 {
+            return Err(corrupt("trailing WAL logical bytes"));
+        }
+        let sum = input.crc.finish();
+        let mut tail = [0; 24];
+        file.read_exact(&mut tail).map_err(ioerr)?;
+        if &tail[..4] != b"CMIT"
+            || tail[4..12] != h[16..24]
+            || tail[12..20] != h[24..32]
+            || u32::from_le_bytes(tail[20..].try_into().unwrap()) != sum
+        {
+            return Err(corrupt("invalid WAL commit checksum"));
+        }
+        sequence = seq;
+        offset += frame;
+        epoch += 1;
+    }
+    if sequence < checkpoint_seq {
+        return Err(corrupt("incomplete WAL before checkpoint frontier"));
+    }
+    rebuild_indexes(tx, options)?;
+    Ok(sequence)
+}
+
+pub fn ensure_complete(path: &Path) -> Result<()> {
+    if crate::storage::wal::sidecar(path, ".migration-incomplete")
+        .try_exists()
+        .map_err(sql_error)?
+    {
+        return Err(Error::new(
+            ErrorKind::Corruption,
+            "migration destination is incomplete",
+        ));
+    }
+    Ok(())
+}
+
+pub fn migrate(
+    source: impl AsRef<Path>,
+    destination: impl AsRef<Path>,
+    options: Options,
+) -> Result<Database> {
+    let source = source.as_ref();
+    let destination = destination.as_ref();
+    let _lock = lock_source(source)?;
+    fresh(destination)?;
+    let marker = side(destination, ".migration-incomplete");
+    let mut mark = create_private(&marker)?;
+    mark.write_all(b"RUSQL disk migration incomplete\n")
+        .map_err(ioerr)?;
+    mark.sync_all().map_err(ioerr)?;
+    directory_sync(&marker)?;
+    let store = DiskStore::create_new(destination, options.pager_options)?;
+    let mut db = Database {
+        shared: Arc::new(Mutex::new(Shared {
+            store,
+            writer: None,
+            next_connection: 1,
+        })),
+        tx: None,
+        options: options.clone(),
+        spill: Config::default(),
+        connection: 1,
+    };
+    db.begin()?;
+    let mut magic = [0; 8];
+    let mut source_file = File::open(source).map_err(ioerr)?;
+    let magic_length = source_file.read(&mut magic).map_err(ioerr)?;
+    if magic_length < 6 {
+        return Err(corrupt("truncated source header"));
+    }
+    let sequence = if &magic == PORTABLE {
+        import_portable(source, db.tx.as_mut().unwrap(), &options)?
+    } else if &magic == b"RUSQLW2\0" {
+        import_v2(source, db.tx.as_mut().unwrap(), &options)?
+    } else {
+        import_legacy(legacy_source(source)?, db.tx.as_mut().unwrap(), &options)?
+    };
+    if sequence == 0 {
+        let tx = db.tx.as_ref().unwrap();
+        if !tx.state.catalog.tables.is_empty()
+            || !tx.state.identities.is_empty()
+            || !tx.state.metadata.is_empty()
+            || tx.state.schema_version != 0
+            || tx.state.next_table != 0
+            || tx.state.next_column != 0
+            || tx.state.next_row != 0
+        {
+            return Err(corrupt("nonempty source has zero commit sequence"));
+        }
+        db.rollback()?;
+        std::fs::remove_file(&marker).map_err(ioerr)?;
+        directory_sync(&marker)?;
+        return Ok(db);
+    }
+    let snapshot = db.snapshot()?;
+    let control = ExecutionControl::new(options.execution_limits, options.cancellation.clone());
+    let empty = Bindings::empty();
+    let bindings = Bindings::Controlled {
+        bindings: &empty,
+        control: &control,
+    };
+    validate(&snapshot, &bindings, db.spill, true)?;
+    let tx = db.tx.as_mut().unwrap();
+    tx.state.commit_seq = sequence;
+    tx.rows.put(
+        vec![Value::Integer(META)],
+        codec::checkpoint(&tx.state, 0, options.max_wal_payload_bytes)?,
+    )?;
+    let tx = db.tx.take().unwrap();
+    let mut shared = db
+        .shared
+        .lock()
+        .map_err(|_| corrupt("migration lock poisoned"))?;
+    shared.store.commit_migration(tx.rows, sequence)?;
+    shared.writer = None;
+    drop(shared);
+    std::fs::remove_file(&marker).map_err(ioerr)?;
+    directory_sync(&marker)?;
+    Ok(db)
+}
+
+pub fn export(snapshot: &Snapshot, destination: impl AsRef<Path>) -> Result<()> {
+    let path = destination.as_ref();
+    snapshot.validate_export_path(path)?;
+    let mut file = create_private(path)?;
+    let result = (|| {
+        let control = ExecutionControl::new(
+            snapshot.options.execution_limits,
+            snapshot.options.cancellation.clone(),
+        );
+        control.step(0)?;
+        let mut header = [0; 32];
+        header[..8].copy_from_slice(PORTABLE);
+        header[8..16].copy_from_slice(&snapshot.commit_seq().to_le_bytes());
+        file.write_all(&header).map_err(ioerr)?;
+        let batch = WriteBatch {
+            schema: Some(snapshot.state.schemas()),
+            schema_version: snapshot.state.schema_version,
+            next_table: snapshot.state.next_table,
+            next_column: snapshot.state.next_column,
+            next_row: snapshot.state.next_row,
+            ..Default::default()
+        };
+        let encoded = codec::encode(&batch, snapshot.options.max_wal_payload_bytes)?;
+        // The schema-only encoder ends with three empty counts. Write its prefix,
+        // then stream the exact row and metadata sequences without collecting them.
+        let mut out = Export {
+            file: &mut file,
+            crc: Crc::new(),
+            bytes: 0,
+        };
+        out.raw(&encoded[..encoded.len() - 16])?;
+        let mut count = 0u64;
+        for name in snapshot.state.catalog.tables.keys() {
+            for item in snapshot.scan(name)? {
+                control.step(1)?;
+                item?;
+                count = count
+                    .checked_add(1)
+                    .ok_or_else(|| corrupt("row count overflow"))?;
+            }
+        }
+        out.number(count)?;
+        for (name, identity) in &snapshot.state.identities {
+            for item in snapshot.scan(name)? {
+                control.step(1)?;
+                let (rid, row) = item?;
+                out.number(identity.id.0)?;
+                out.number(rid)?;
+                out.number(row.len() as u64)?;
+                for value in row {
+                    out.value(&value)?;
+                }
+            }
+        }
+        out.number(snapshot.state.metadata.len() as u64)?;
+        for (key, value) in &snapshot.state.metadata {
+            out.blob(key.as_bytes())?;
+            out.raw(&[1])?;
+            out.blob(value)?;
+        }
+        let bytes = out.bytes;
+        let sum = out.crc.finish();
+        file.write_all(b"COMPLETE").map_err(ioerr)?;
+        file.write_all(&sum.to_le_bytes()).map_err(ioerr)?;
+        header[16..24].copy_from_slice(&bytes.to_le_bytes());
+        let sum = crate::storage::wal::checksum(&header[..24]);
+        header[24..28].copy_from_slice(&sum.to_le_bytes());
+        file.seek(SeekFrom::Start(0)).map_err(ioerr)?;
+        file.write_all(&header).map_err(ioerr)?;
+        file.sync_all().map_err(ioerr)?;
+        directory_sync(path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+    }
+    result
+}
+
+/// Compatibility text export. Legacy text has no stable identities or metadata;
+/// metadata is rejected, while a subsequent import assigns fresh identities.
+/// Use `export` for an exact identity-preserving portable snapshot.
+pub fn export_legacy(snapshot: &Snapshot, destination: impl AsRef<Path>) -> Result<()> {
+    if !snapshot.state.metadata.is_empty() {
+        return Err(Error::new(
+            ErrorKind::NotCommitted,
+            "legacy export cannot represent metadata",
+        ));
+    }
+    let path = destination.as_ref();
+    snapshot.validate_export_path(path)?;
+    let mut file = create_private(path)?;
+    let result = (|| {
+        let control = ExecutionControl::new(
+            snapshot.options.execution_limits,
+            snapshot.options.cancellation.clone(),
+        );
+        control.step(0)?;
+        let schema = snapshot.state.catalog.to_storage_string();
+        let mut table = None;
+        for line in schema.lines() {
+            if let Some(encoded) = line.strip_prefix("TABLE\t") {
+                table = Some(match Value::decode(encoded)? {
+                    Value::Text(name) => name,
+                    _ => return Err(corrupt("invalid schema name")),
+                });
+            }
+            if line == "ENDTABLE" {
+                let name = table
+                    .take()
+                    .ok_or_else(|| corrupt("invalid schema table"))?;
+                for item in snapshot.scan(&name)? {
+                    control.step(1)?;
+                    let (_, row) = item?;
+                    file.write_all(b"ROW").map_err(ioerr)?;
+                    for value in row {
+                        file.write_all(b"\t").map_err(ioerr)?;
+                        file.write_all(value.encode().as_bytes()).map_err(ioerr)?;
+                    }
+                    file.write_all(b"\n").map_err(ioerr)?;
+                }
+            }
+            writeln!(file, "{line}").map_err(ioerr)?;
+        }
+        file.sync_all().map_err(ioerr)?;
+        directory_sync(path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+    }
+    result
+}
+
+struct Export<'a> {
+    file: &'a mut File,
+    crc: Crc,
+    bytes: u64,
+}
+impl Export<'_> {
+    fn raw(&mut self, bytes: &[u8]) -> Result<()> {
+        self.file.write_all(bytes).map_err(ioerr)?;
+        self.crc.add(bytes);
+        self.bytes = self
+            .bytes
+            .checked_add(bytes.len() as u64)
+            .ok_or_else(|| corrupt("export length overflow"))?;
+        Ok(())
+    }
+    fn number(&mut self, n: u64) -> Result<()> {
+        self.raw(&n.to_le_bytes())
+    }
+    fn blob(&mut self, bytes: &[u8]) -> Result<()> {
+        self.number(bytes.len() as u64)?;
+        self.raw(bytes)
+    }
+    fn value(&mut self, value: &Value) -> Result<()> {
+        match value {
+            Value::Null => self.raw(&[0]),
+            Value::Integer(n) => {
+                self.raw(&[1])?;
+                self.raw(&n.to_le_bytes())
+            }
+            Value::Real(n) => {
+                self.raw(&[2])?;
+                self.raw(&n.to_bits().to_le_bytes())
+            }
+            Value::Text(s) => {
+                self.raw(&[3])?;
+                self.blob(s.as_bytes())
+            }
+            Value::Blob(b) => {
+                self.raw(&[4])?;
+                self.blob(b)
+            }
+            Value::Boolean(b) => self.raw(&[5, u8::from(*b)]),
+        }
+    }
+}

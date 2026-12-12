@@ -1,4 +1,4 @@
-use rusql::{Database, QueryResult};
+use rusql::{MemoryDatabase as Database, QueryResult};
 
 #[test]
 fn binary_literal_is_not_text_or_null() {

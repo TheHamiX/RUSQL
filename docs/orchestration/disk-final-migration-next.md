@@ -1,0 +1,3 @@
+# Resume migration final acceptance
+
+Previous turn interrupted; current migration source/tests/report from disk_storage present and tiny tests green. Own disk_migration.rs/tests/disk_migration.rs + report and original wal/disk_store sequence hooks only; root owns disk.rs and CLI. Finish bounded-memory ignored streaming_migration_exceeds_process_memory (512MiB rows under128MiB) in release, plus corruption/crash/source-preservation and finalClippy/MSRV as needed. No need extend unrelated scope. Source currently no processes running. Existing full rootdebug/release passed before interruption but final changes need checks. Keep report truthful and exact. No commits.

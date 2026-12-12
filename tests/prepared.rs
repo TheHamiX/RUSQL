@@ -1,4 +1,4 @@
-use rusql::{Database, Limits, QueryResult, Value};
+use rusql::{Limits, MemoryDatabase as Database, QueryResult, Value};
 fn rows(result: QueryResult) -> Vec<Vec<Value>> {
     match result {
         QueryResult::Select { rows, .. } => rows,

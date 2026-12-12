@@ -9,6 +9,12 @@ pub enum Statement {
         if_not_exists: bool,
         columns: Vec<ColumnDef>,
     },
+    CreateConstrainedTable {
+        name: String,
+        if_not_exists: bool,
+        columns: Vec<ColumnDef>,
+        constraints: Vec<TableConstraint>,
+    },
     DropTable {
         name: String,
         if_exists: bool,
@@ -34,7 +40,23 @@ pub enum Statement {
         columns: Vec<String>,
         rows: Vec<Vec<Expr>>,
     },
+    InsertSelect {
+        table: String,
+        columns: Vec<String>,
+        query: Box<Statement>,
+    },
     Select(Box<Select>),
+    CompoundSelect(Box<CompoundSelect>),
+    /// A nonlateral derived source: retain lexical tables but hide outer rows.
+    /// Used inside generated WITH definitions without changing CTE struct literals.
+    Derived(Box<Statement>),
+    /// Nonrecursive lexical query definitions. Derived sources are represented
+    /// as definitions with generated, collision-free internal names and a
+    /// `Derived` query wrapper.
+    With {
+        ctes: Vec<CommonTableExpr>,
+        body: Box<Statement>,
+    },
     Update {
         table: String,
         assignments: Vec<(String, Expr)>,
@@ -52,9 +74,18 @@ pub enum Statement {
 #[derive(Debug, Clone, PartialEq)]
 pub enum AlterTableAction {
     RenameTo(String),
-    RenameColumn { old_name: String, new_name: String },
+    RenameColumn {
+        old_name: String,
+        new_name: String,
+    },
     AddColumn(ColumnDef),
     DropColumn(String),
+    AddConstrainedColumn {
+        column: ColumnDef,
+        constraints: Vec<TableConstraint>,
+    },
+    AddConstraint(TableConstraint),
+    DropConstraint(String),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -65,6 +96,39 @@ pub struct ColumnDef {
     pub primary_key: bool,
     pub unique: bool,
     pub default: Option<Value>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForeignKeyAction {
+    NoAction,
+    Restrict,
+    Cascade,
+    SetNull,
+    SetDefault,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum TableConstraint {
+    PrimaryKey {
+        columns: Vec<String>,
+    },
+    Unique {
+        columns: Vec<String>,
+    },
+    Check {
+        expr: Expr,
+    },
+    ForeignKey {
+        columns: Vec<String>,
+        referenced_table: String,
+        referenced_columns: Vec<String>,
+        on_delete: ForeignKeyAction,
+        on_update: ForeignKeyAction,
+    },
+    Named {
+        name: String,
+        constraint: Box<TableConstraint>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -78,6 +142,29 @@ pub struct Select {
     pub order_by: Vec<OrderBy>,
     pub limit: Option<Expr>,
     pub offset: Option<Expr>,
+}
+
+/// Flat, left-to-right UNION chain with one global result tail.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CompoundSelect {
+    pub operands: Vec<Select>,
+    pub operators: Vec<CompoundOperator>,
+    pub order_by: Vec<OrderBy>,
+    pub limit: Option<Expr>,
+    pub offset: Option<Expr>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CommonTableExpr {
+    pub name: String,
+    pub columns: Vec<String>,
+    pub query: Box<Statement>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompoundOperator {
+    Union,
+    UnionAll,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -141,6 +228,13 @@ pub enum BinaryOp {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Expr {
+    ScalarSubquery(Box<Statement>),
+    Exists(Box<Statement>),
+    InSubquery {
+        expr: Box<Expr>,
+        query: Box<Statement>,
+        negated: bool,
+    },
     Parameter(Parameter),
     Literal(Value),
     Column {

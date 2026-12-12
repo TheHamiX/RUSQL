@@ -1,0 +1,102 @@
+> Primary development API/CLI now use [disk-backed SQL](DISK.md).
+> This document's resident catalog/file sections describe the explicit
+> `MemoryDatabase` reference engines. Disk storage uses private page roots,
+> descriptor recovery and external operators instead.
+
+# Embedded database contract — 0.3
+
+Target accepted on 2026-12-07: finish the existing RUSQL engine as an embedded,
+file-backed database. This versioned contract defines the completion boundary;
+it does not claim every SQL feature, SQLite compatibility or universal hardware
+durability. Implementation ownership and commands are tracked in
+[IMPLEMENTATION.md](IMPLEMENTATION.md); fresh results belong in
+[VALIDATION.md](VALIDATION.md).
+
+The user expanded the delivery on 2026-12-10 to include integration of the
+existing v2 implementation and optional companion crates. That additive profile
+is defined in [V2.md](V2.md) and the [integration plan](orchestration/INTEGRATION.md).
+The legacy API and the embedded guarantees below remain applicable; v2 snapshot
+readers, WAL and page projection have their own documented semantics and limits.
+
+## Delivered feature gates
+
+| Gate | Implemented contract | Regression evidence |
+| --- | --- | --- |
+| Baseline integrity | Safe Rust, zero dependencies, existing dialect preserved; ASCII-case index identity; hash/general join equivalence | index_names, joins, existing parser/value/DML/schema/prepared suites |
+| Compound queries | Flat UNION/UNION ALL left fold; equal width, first-arm names, final named ordering/pages; all-arm validation and output ceilings | compound, execution_limits |
+| Interchange | Header/quoted UTF-8 CSV, NULL sentinel, BLOBs, typed defaults; atomic import; schema+data SQL dump and atomic restore | csv, dump, interchange_cli |
+| Relational integrity | Column/composite/named keys, CHECK and FK actions; atomic cascades; dependency-aware ALTER/drop; schema/storage replay | constraints, constraint_review, schema_changes, schema_export |
+| Query composition | Correlated scalar/EXISTS/IN, derived aliased nonlateral sources, nonrecursive CTEs, INSERT SELECT and WITH DML; full empty-input binding | subqueries, ctes, cursor |
+| Recoverable files | Versioned completion/checksum metadata, bounded byte pages, synced whole-file redo journal, repeatable recovery, poisoned indeterminate commits, legacy migration | storage unit failure/crash tests, recovery, storage, db health tests |
+| Coordination | Multiple shared read-only readers or one exclusive writer; bounded busy wait; lock release on drop/process death; read-only CLI | concurrency, connection_cli, hardening |
+| Workload control | Source/output/group/order/DISTINCT/hash payload and row ceilings, modeled work/cancel, simple SELECT streaming cursor and bounded fallback | query_limits, execution_limits, cursor, topk |
+| Integration | Rust 1.89, formatting, denied Clippy warnings, debug/release/doc suites, executable examples and CLI recovery/interchange smoke | VALIDATION.md and configured CI |
+
+## SQL and integrity rulings
+
+- UNION compares complete rows by Value equality, including NULL, and retains
+  types without cross-arm coercion. Mixed chains fold left to right. Compound
+  ORDER BY accepts unique unqualified first-arm output names; local tails,
+  parenthesized compound arms, INTERSECT and EXCEPT are rejected.
+- Scalar queries require one column and at most one row; zero rows yields NULL.
+  EXISTS validates and normally skips SELECT projections; DISTINCT with OFFSET
+  and compound queries with OFFSET retain value evaluation for row-count
+  semantics. CTE definitions still materialize. IN/NOT IN follows
+  SQL three-valued NULL semantics. Inner names shadow outer names; correlation
+  resolves nearest scope. LIMIT/OFFSET remain constant expressions.
+- CTEs materialize in declaration order and reject self/forward references,
+  including when unused. Derived sources require aliases and cannot correlate.
+  Materialized column names must be unique/nonempty. Parser nesting is bounded
+  at 64, constructed AST depth at 128 and runtime query nesting at 64.
+- Primary keys reject NULL in every component; UNIQUE permits keys containing
+  NULL. CHECK succeeds on true/NULL and rejects false; it accepts deterministic
+  scalar expressions, without parameters/aggregates/subqueries. Named
+  constraints support ALTER ADD/DROP, preserving dependency validation. Canonical
+  stored CHECK clauses are limited to 16 MiB and must replay within parser
+  nesting bounds; invalid candidates fail before schema publication.
+- Foreign keys require a matching complete primary/unique key or unique index.
+  Any NULL child component exempts that row. Actions are NO ACTION, RESTRICT,
+  CASCADE, SET NULL and SET DEFAULT on update/delete, with bounded cascades.
+  Ordinary statements/explicit transactions check references immediately;
+  atomic batches defer NO ACTION to final validation, while RESTRICT stays
+  immediate. Candidate errors publish no statement changes.
+- INSERT SELECT and correlated DML read a statement-start snapshot. Schema
+  replay emits foreign references after all tables/indexes; atomic dump restore
+  can therefore recreate cyclic relationships before final data validation.
+
+## Compatibility and operational limits
+
+The Rust library, SQL scripts/stdin and interactive shell remain supported.
+New public Statement/Expr/constraint variants may require exhaustive-match
+updates. Catalog gained a constraints field: use Default-based construction
+when adding fields to struct literals. QueryLimits' byte field also requires
+updating older struct literals. New options, controls and cursor APIs are
+additive. See the README for supported syntax and API examples.
+
+New saves retain the first RUSQL line and add a version 1 envelope/constraint
+records. Existing plain files load and migrate on successful save; old binaries
+cannot read new files. Keep a backup before migration. CRC-32 is accidental
+corruption detection, not authentication. Storage remains whole-file and
+in-memory; a bounded byte-page cache does not make it a disk-resident B-tree.
+[STORAGE.md](STORAGE.md) defines commit/recovery/platform behavior, including
+legacy-header truncation ambiguity and indeterminate errors.
+
+Connection locks are advisory and live for the connection lifetime. Readers
+exclude writers, so this is not MVCC. There are no concurrent writers. Trusted
+directories and cooperating callers remain required. Work/payload limits are
+not all-process memory or wall-clock quotas; complex queries/CTEs materialize,
+and index candidates/catalog copies retain memory. Cursors expose their mode.
+See [HARDENING.md](HARDENING.md) for the exact budget and cancellation model.
+
+Recursive CTEs, SQL windows, replication, network server protocols, savepoints,
+incremental disk pages and full SQLite SQL/API/file compatibility are outside
+the selected 0.3 contract. Each requires its own future acceptance target.
+
+## Verification scope
+
+Source and fresh execution are authoritative. graphify output predates these
+changes and is not conformance evidence. Local validation runs on Linux; the
+macOS/Windows CI matrix remains configured and must run on those hosts before
+claiming verified behavior there. Subprocess crash tests establish behavior at
+the exercised boundaries, without simulating every hardware/filesystem failure.
+No test-suite percentage is presented as a universal database-completeness score.

@@ -1,7 +1,7 @@
 //! Reusable statements with typed positional/named values and exact binary data.
 #![forbid(unsafe_code)]
 
-use rusql::{Database, QueryResult, Value};
+use rusql::{MemoryDatabase as Database, QueryResult, Value};
 
 fn main() -> rusql::Result<()> {
     let mut db = Database::new();

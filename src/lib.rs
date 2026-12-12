@@ -1,46 +1,69 @@
-//! rusql: a small SQL database engine written from scratch in safe Rust.
+//! rusql: a disk-backed SQL database engine written in safe Rust.
 //!
-//! ```
-//! use rusql::{Database, QueryResult, Value};
+//! [`Database`] stores rows and transaction changes in disk pages. Readers pin
+//! immutable snapshots, and blocking query operators use bounded buffers and
+//! temporary files. [`MemoryDatabase`] provides an explicit in-memory engine
+//! for ephemeral data and reference tests.
 //!
-//! let mut db = Database::new();
-//! let results = db.execute_atomic(
+//! ```no_run
+//! use rusql::{Database, DatabaseResult, Value};
+//!
+//! let mut db = Database::open("application.db")?;
+//! db.execute_atomic(
 //!     "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT);
-//!      INSERT INTO t VALUES (1, 'Ada');
-//!      SELECT name FROM t WHERE id = 1;"
+//!      INSERT INTO t VALUES (1, 'Ada');"
 //! )?;
-//! if let Some(QueryResult::Select { rows, .. }) = results.last() {
-//!     assert_eq!(rows[0][0], Value::Text("Ada".into()));
-//! }
-//! # Ok::<(), rusql::Error>(())
+//! let mut rows = db.query_params("SELECT name FROM t WHERE id = ?", &[Value::Integer(1)])?;
+//! assert_eq!(rows.next().transpose()?, Some(vec![Value::Text("Ada".into())]));
+//! assert_eq!(db.snapshot()?.resident_row_count(), 0);
+//! # Ok::<(), rusql::DatabaseError>(())
 //! ```
 //!
-//! Layers: `lexer` -> `parser` -> `ast` -> `exec` (with `eval`) over `catalog`
-//! storage, wrapped by `db` (transactions + persistence) and the `rusql` shell.
+//! Use [`DatabaseOptions`] to configure page cache, execution and query limits.
+//! [`DatabaseResult`] and [`DatabaseError`] describe the disk engine's fallible
+//! operations. The lower-level SQL modules retain [`Result`] and [`Error`].
 
 #![forbid(unsafe_code)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 pub mod ast;
 pub mod catalog;
+mod compound;
+mod constraints;
+mod csv;
+mod cursor;
 pub mod db;
+mod dump;
 pub mod error;
 pub mod eval;
 pub mod exec;
+mod execution;
 pub mod lexer;
+mod pager;
 mod params;
 pub mod parser;
+pub mod query;
 mod query_limits;
 mod schema;
 pub mod statement;
 mod statement_cache;
+pub mod storage;
 mod topk;
+pub mod v2;
 mod validate;
 pub mod value;
 
-pub use db::{Database, Limits};
+pub use cursor::QueryCursor;
+pub use db::{Database as MemoryDatabase, Limits, OpenOptions};
 pub use error::{Error, Result};
 pub use exec::QueryResult;
+pub use execution::{CancellationToken, ExecutionLimits};
 pub use query_limits::QueryLimits;
 pub use statement::PreparedStatement;
 pub use value::{DataType, Row, Value};
+
+/// Persistent disk-backed SQL with bounded caches and disk query operators.
+pub use v2::disk::Database;
+/// An explicit alias for the primary disk-backed engine.
+pub use v2::disk::Database as DiskDatabase;
+pub use v2::{Error as DatabaseError, Options as DatabaseOptions, Result as DatabaseResult};

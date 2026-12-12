@@ -1,4 +1,4 @@
-use rusql::{Database, QueryResult, Value};
+use rusql::{MemoryDatabase as Database, QueryResult, Value};
 
 fn select(db: &mut Database, sql: &str) -> (Vec<String>, Vec<Vec<Value>>) {
     match db.execute_sql(sql).unwrap().pop().unwrap() {

@@ -11,7 +11,7 @@ use std::hint::black_box;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use rusql::{Database, PreparedStatement, QueryResult, Value};
+use rusql::{MemoryDatabase as Database, PreparedStatement, QueryResult, Value};
 
 const ROWS: usize = 20_000;
 const TOP_K: usize = 10;

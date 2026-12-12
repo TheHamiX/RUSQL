@@ -1,11 +1,42 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 — 2026-12-12
 
-- Account for materialized value bytes in `QueryLimits` (`max_intermediate_bytes`, default 64 MiB per source/join stage) alongside the row and join-pair budgets, and add a nested-loop join benchmark. The new public field breaks existing `QueryLimits` struct literals; add it or finish the literal with `..Default::default()`.
-- Accumulate aggregates in one pass without materializing a value vector per aggregate or cloning scopes into groups, cutting GROUP BY time and per-group allocation (~40% faster here).
-- Restrict `<`, `<=`, `>` and `>=` predicates to a single-column index key range in SELECT, UPDATE and DELETE candidate lookup; the full predicate still decides every row.
-- Share table/column names between the row scopes of one source and move scopes into output rows instead of copying them (~2.5× faster full scans, grouping and sorting here).
+- Make `Database`, `v2::Database`, `rusql` and `rusql-v2` use authoritative disk
+  pages, fixed-size descriptor WAL/checkpoint recovery and immutable snapshot
+  roots. Persistent SQL no longer requires the database to fit in RAM.
+- Keep rows, index entries, private transaction changes and blocking SQL
+  intermediates on disk with bounded page caches, sort runs and merge readers.
+  Stream joins, grouping, DISTINCT, compounds, CTEs, constrained DML and cascades.
+- Add prepared/named owned row cursors, disk-backed batch cursors, streamed
+  CSV/SQL interchange and exact portable migration/export with source preservation.
+- Keep resident reference implementations under explicit `MemoryDatabase`,
+  `v2::MemoryDatabase`, `rusql-memory` and `rusql-memory-v2` names. Primary names,
+  error/configuration types and connection APIs change during development;
+  consumers must update imports. Disk SQL has no resident-engine fallback.
+- Preserve constraints, stable identities, metadata, transaction sequence and
+  exact REAL bits in streamed imports from earlier development formats.
+- Document per-record/schema bounds, scratch files, Unix persistence and
+  append-only page growth. Export/import provides offline live-row copying;
+  online page reclamation is not implemented.
+
+- Integrate the four opt-in acceleration, BwTree, Linux io_uring and replication companion crates, executable examples and bounded protocol models; keep their dependencies and unsafe boundaries outside the core.
+- Correct nonlateral derived-source scope barriers and self-referential/cyclic FK key swaps. Resolve cascade demands and local/index validation at the final surviving state while retaining immediate RESTRICT, rollback and stable removal identities.
+- Preserve connection work/output/cancellation controls across v2 reads, writes and page SQL; avoid unrelated FK scans for all-read atomic batches. Reject malformed identity frontiers and duplicate replay operations.
+- Add UNION/UNION ALL, nonrecursive CTEs, aliased derived tables, correlated scalar/EXISTS/IN subqueries, INSERT SELECT and WITH writes with statement snapshot semantics.
+- Enforce named/table/composite keys, CHECK and foreign keys with update/delete actions, bounded cascades, schema evolution and persisted validation.
+- Add strict atomic CSV import, exact CSV export and SQL dump/restore through library and CLI, including protection for database and recovery sidecars.
+- Add versioned checksummed snapshots, bounded page I/O, synced whole-file redo journals, repeatable recovery and explicit indeterminate-commit poisoning; preserve legacy read/migration support. Older binaries cannot read new saves.
+- Extend the explicitly resident reference engine with shared read-only opens, exclusive writers, busy timeouts, CLI connection options and process/crash coordination regressions. Disk primary connections use a shared coordinator and one writer.
+- Add ExecutionLimits, cooperative cancellation and snapshot QueryCursor APIs. Disk primary queries spool externally; the resident reference engine retains its bounded materialized complex-query implementation.
+- Public API: new AST variants and Catalog.constraints affect exhaustive matches/struct literals; use Catalog::default() and update matches. Primary database names now select disk storage. Reference OpenOptions/ExecutionLimits/QueryCursor APIs remain available under their explicit modules. The file format belongs to RUSQL, not SQLite.
+
+- Resolve CREATE INDEX collisions against loaded mixed-case index names using the same ASCII case-insensitive rules as storage and schema changes. Ordinary collisions leave the database unchanged; IF NOT EXISTS preserves the original index definition. Add file-reopen, direct-AST, transaction and atomic-batch regressions.
+- Cover reference-engine equality joins against general ON evaluation with hand-checked numeric-boundary, NULL, duplicate, composite BLOB, boolean and pair-budget regressions.
+- In the resident reference engine, account for materialized value bytes in `QueryLimits` (`max_intermediate_bytes`, default 64 MiB per source/join stage) alongside the row and join-pair budgets, and add a nested-loop join benchmark. The new public field breaks existing `QueryLimits` struct literals; add it or finish the literal with `..Default::default()`.
+- In the resident reference engine, accumulate aggregates in one pass without materializing a value vector per aggregate or cloning scopes into groups, cutting GROUP BY time and per-group allocation (~40% faster here).
+- In the resident reference engine, restrict `<`, `<=`, `>` and `>=` predicates to a single-column index key range in SELECT, UPDATE and DELETE candidate lookup; the full predicate still decides every row.
+- In the resident reference engine, share table/column names between the row scopes of one source and move scopes into output rows instead of copying them (~2.5× faster full scans, grouping and sorting here).
 - Decode storage values in place and reuse one field buffer per loaded record, removing per-field and per-record allocations.
 - Treat `a` and `t.a` as one `ORDER BY` name when repeated projections resolve to the same expression.
 - Reject a symlinked `.lock` sidecar as well as a symlinked database file.

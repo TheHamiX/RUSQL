@@ -1,0 +1,808 @@
+//! Versioned, checksummed redo log. Acknowledgements follow a successful sync.
+//!
+//! One owner holds the persistent sidecar lock. Checkpoint replacement precedes
+//! WAL rotation, so either old or new WAL is sufficient after an interruption.
+//! This layer stores opaque transaction bytes; SQL atomicity belongs to v2.
+use super::io::{write_all_at, FileIo, IoBackend};
+use std::fmt;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+const MAGIC: &[u8; 8] = b"RUSQLW2\0";
+const CHECKPOINT_MAGIC: &[u8; 8] = b"RUSQLC2\0";
+const HEADER: usize = 64;
+const FRAME: usize = 40;
+const TRAILER: usize = 24;
+static TEMP_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StorageErrorKind {
+    NotCommitted,
+    OutcomeUnknown,
+    Corruption,
+    Busy,
+    Limit,
+    Io,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StorageError {
+    pub kind: StorageErrorKind,
+    pub message: String,
+}
+impl StorageError {
+    pub fn new(kind: StorageErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+        }
+    }
+}
+impl fmt::Display for StorageError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:?}: {}", self.kind, self.message)
+    }
+}
+impl std::error::Error for StorageError {}
+impl From<io::Error> for StorageError {
+    fn from(e: io::Error) -> Self {
+        Self::new(StorageErrorKind::Io, e.to_string())
+    }
+}
+pub type StorageResult<T> = Result<T, StorageError>;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CommitReceipt {
+    pub tx_id: u64,
+    pub commit_seq: u64,
+    pub durable_lsn: u64,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommittedRecord {
+    pub tx_id: u64,
+    pub commit_seq: u64,
+    pub payload: Vec<u8>,
+}
+#[derive(Clone, Debug, Default)]
+pub struct Recovery {
+    pub checkpoint: Option<Vec<u8>>,
+    pub checkpoint_seq: u64,
+    pub commits: Vec<CommittedRecord>,
+}
+
+/// A per-instance hook used for deterministic fault/crash tests. It never
+/// changes process-global environment or the ordering of the actual barriers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WalBarrier {
+    BeforeWrite,
+    AfterHeader,
+    AfterPayload,
+    AfterMarker,
+    BeforeSync,
+    AfterSync,
+    BeforeCheckpointPublish,
+    Checkpoint(ReplaceBarrier),
+    AfterCheckpointPublish,
+    BeforeWalRotation,
+    Rotation(ReplaceBarrier),
+    AfterWalRotation,
+}
+/// Every physical boundary in an atomic sidecar replacement. Observers are
+/// local to the owning store; a callback error fences further mutation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplaceBarrier {
+    BeforeWrite,
+    AfterWrite,
+    BeforeSync,
+    AfterSync,
+    BeforeRename,
+    AfterRename,
+    BeforeDirectorySync,
+    AfterDirectorySync,
+}
+pub type IoFactory = Arc<dyn Fn(File) -> io::Result<Box<dyn IoBackend + Send>> + Send + Sync>;
+pub type Observer = Arc<dyn Fn(WalBarrier) -> io::Result<()> + Send + Sync>;
+type ReplayVisitor<'a> = dyn FnMut(u64, u64, u64, &[u8]) -> StorageResult<()> + 'a;
+
+pub struct DurableLog {
+    path: PathBuf,
+    file: File,
+    backend: Box<dyn IoBackend + Send>,
+    factory: IoFactory,
+    lock: File,
+    database_id: [u8; 16],
+    seq: u64,
+    durable_lsn: u64,
+    recovery_bytes: usize,
+    max_payload: usize,
+    poisoned: bool,
+    observer: Option<Observer>,
+}
+impl fmt::Debug for DurableLog {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DurableLog")
+            .field("path", &self.path)
+            .field("seq", &self.seq)
+            .field("poisoned", &self.poisoned)
+            .finish()
+    }
+}
+impl Drop for DurableLog {
+    fn drop(&mut self) {
+        let _ = self.lock.unlock();
+    }
+}
+
+impl DurableLog {
+    pub fn open(path: &Path, max_payload_bytes: usize) -> StorageResult<(Self, Recovery)> {
+        Self::open_mode(path, max_payload_bytes, false)
+    }
+    /// Replay records one at a time without retaining the log in memory. The
+    /// checkpoint remains bounded by `max_payload_bytes`; disk-root journals use
+    /// a constant-size descriptor for both it and every transaction record.
+    pub(crate) fn open_replay(
+        path: &Path,
+        max_payload_bytes: usize,
+        replay: &mut ReplayVisitor<'_>,
+    ) -> StorageResult<(Self, Recovery)> {
+        Self::open_mode_replay(path, max_payload_bytes, false, Some(replay))
+    }
+    /// Create under the ownership lock without ever adopting an existing file.
+    pub fn create_new(path: &Path, max_payload_bytes: usize) -> StorageResult<(Self, Recovery)> {
+        Self::open_mode(path, max_payload_bytes, true)
+    }
+    fn open_mode(
+        path: &Path,
+        max_payload_bytes: usize,
+        exclusive: bool,
+    ) -> StorageResult<(Self, Recovery)> {
+        Self::open_mode_replay(path, max_payload_bytes, exclusive, None)
+    }
+    fn open_mode_replay(
+        path: &Path,
+        max_payload_bytes: usize,
+        exclusive: bool,
+        mut replay: Option<&mut ReplayVisitor<'_>>,
+    ) -> StorageResult<(Self, Recovery)> {
+        ensure_persistent_platform()?;
+        if max_payload_bytes == 0 {
+            return Err(StorageError::new(
+                StorageErrorKind::Limit,
+                "WAL payload limit must be positive",
+            ));
+        }
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let parent = parent.canonicalize()?;
+        let path = parent.join(path.file_name().ok_or_else(|| {
+            StorageError::new(StorageErrorKind::Io, "database path needs a file name")
+        })?);
+        reject_symlink(&path)?;
+        let lock_path = sidecar(&path, ".lock");
+        reject_symlink(&lock_path)?;
+        let lock = private_options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(lock_path)?;
+        lock.try_lock().map_err(|e| {
+            StorageError::new(
+                StorageErrorKind::Busy,
+                format!("database lock unavailable: {e}"),
+            )
+        })?;
+        let result = (|| {
+            if exclusive && sidecar(&path, ".checkpoint").try_exists()? {
+                return Err(StorageError::new(
+                    StorageErrorKind::NotCommitted,
+                    "checkpoint destination already exists",
+                ));
+            }
+            let mut file = match private_options()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(mut f) => {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_err(|e| StorageError::new(StorageErrorKind::Io, e.to_string()))?
+                        .as_nanos();
+                    let id = (now
+                        ^ ((std::process::id() as u128) << 64)
+                        ^ TEMP_ID.fetch_add(1, Ordering::Relaxed) as u128)
+                        .to_le_bytes();
+                    f.write_all(&header(id, 0, HEADER as u64))?;
+                    f.sync_all()?;
+                    sync_directory(&parent)?;
+                    f
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists && !exclusive => {
+                    private_options().read(true).write(true).open(&path)?
+                }
+                Err(e) => return Err(e.into()),
+            };
+            reject_file_alias(&file)?;
+            if !file.metadata()?.is_file() {
+                return Err(corrupt("database must be a regular file"));
+            }
+            file.seek(SeekFrom::Start(0))?;
+            let mut bytes = [0; HEADER];
+            file.read_exact(&mut bytes)
+                .map_err(|_| corrupt("truncated or legacy WAL header"))?;
+            let (id, base_seq, base_lsn) = decode_header(&bytes)?;
+            let checkpoint_path = sidecar(&path, ".checkpoint");
+            reject_symlink(&checkpoint_path)?;
+            let mut recovery = read_checkpoint(&checkpoint_path, id, max_payload_bytes)?;
+            if base_seq > recovery.checkpoint_seq {
+                return Err(corrupt("WAL depends on a missing/older checkpoint"));
+            }
+            let length = file.metadata()?.len();
+            let mut offset = HEADER as u64;
+            let mut seq = base_seq;
+            let mut recovered_bytes = 0usize;
+            let recovery_limit = max_payload_bytes
+                .saturating_mul(64)
+                .clamp(1024 * 1024, 256 * 1024 * 1024);
+            while offset < length {
+                if length - offset < FRAME as u64 {
+                    break;
+                }
+                let mut h = [0; FRAME];
+                file.read_exact(&mut h)?;
+                if &h[..4] != b"TXN2"
+                    || u32_at(&h, 4) != 1
+                    || u32_at(&h, 32) != checksum(&h[..32])
+                    || u32_at(&h, 36) != 0
+                {
+                    return Err(corrupt("invalid WAL frame header"));
+                }
+                let n =
+                    usize::try_from(u64_at(&h, 8)).map_err(|_| corrupt("frame length overflow"))?;
+                if n > max_payload_bytes {
+                    return Err(StorageError::new(
+                        StorageErrorKind::Limit,
+                        "WAL frame exceeds payload limit",
+                    ));
+                }
+                let full = (FRAME as u64)
+                    .checked_add(n as u64)
+                    .and_then(|v| v.checked_add(TRAILER as u64))
+                    .ok_or_else(|| corrupt("frame size overflow"))?;
+                if length - offset < full {
+                    break;
+                }
+                let tx_id = u64_at(&h, 16);
+                let commit_seq = u64_at(&h, 24);
+                if seq.checked_add(1) != Some(commit_seq) {
+                    return Err(corrupt("noncontiguous WAL commit sequence"));
+                }
+                recovered_bytes = recovered_bytes.checked_add(full as usize).ok_or_else(|| {
+                    StorageError::new(StorageErrorKind::Limit, "recovery size overflow")
+                })?;
+                if replay.is_none() && recovered_bytes > recovery_limit {
+                    return Err(StorageError::new(
+                        StorageErrorKind::Limit,
+                        "WAL recovery budget exceeded; checkpoint more frequently",
+                    ));
+                }
+                let mut payload = vec![0; n];
+                file.read_exact(&mut payload)?;
+                let mut tail = [0; TRAILER];
+                file.read_exact(&mut tail)?;
+                if &tail[..4] != b"CMIT"
+                    || u64_at(&tail, 4) != tx_id
+                    || u64_at(&tail, 12) != commit_seq
+                    || u32_at(&tail, 20) != checksum_parts(&[&h, &payload])
+                {
+                    return Err(corrupt("invalid WAL commit marker/checksum"));
+                }
+                if commit_seq > recovery.checkpoint_seq {
+                    if let Some(replay) = replay.as_mut() {
+                        let lsn = base_lsn
+                            .checked_add(offset + full - HEADER as u64)
+                            .ok_or_else(|| corrupt("LSN overflow"))?;
+                        replay(tx_id, commit_seq, lsn, &payload)?;
+                    } else {
+                        recovery.commits.push(CommittedRecord {
+                            tx_id,
+                            commit_seq,
+                            payload,
+                        });
+                    }
+                }
+                seq = commit_seq;
+                offset += full;
+            }
+            if seq < recovery.checkpoint_seq {
+                return Err(corrupt("incomplete WAL before checkpoint frontier"));
+            }
+            if offset < length {
+                file.set_len(offset)?;
+                file.sync_all()?;
+            }
+            file.seek(SeekFrom::Start(offset))?;
+            Ok((
+                file,
+                id,
+                seq.max(recovery.checkpoint_seq),
+                base_lsn
+                    .checked_add(offset - HEADER as u64)
+                    .ok_or_else(|| corrupt("LSN overflow"))?,
+                recovered_bytes,
+                recovery,
+            ))
+        })();
+        match result {
+            Ok((file, database_id, seq, durable_lsn, recovery_bytes, recovery)) => {
+                let factory: IoFactory = Arc::new(|file| Ok(Box::new(FileIo::new(file))));
+                let backend = factory(file.try_clone()?)?;
+                Ok((
+                    Self {
+                        path,
+                        file,
+                        backend,
+                        factory,
+                        lock,
+                        database_id,
+                        seq,
+                        durable_lsn,
+                        recovery_bytes,
+                        max_payload: max_payload_bytes,
+                        poisoned: false,
+                        observer: None,
+                    },
+                    recovery,
+                ))
+            }
+            Err(error) => {
+                let _ = lock.unlock();
+                Err(error)
+            }
+        }
+    }
+    /// Select a backend only while no operation is in flight. The factory must
+    /// preserve the supplied file's identity and complete operations before return.
+    pub fn set_backend_factory(&mut self, factory: IoFactory) -> StorageResult<()> {
+        if self.poisoned {
+            return Err(StorageError::new(
+                StorageErrorKind::OutcomeUnknown,
+                "connection requires recovery",
+            ));
+        }
+        let backend = factory(self.file.try_clone()?)?;
+        self.backend = backend;
+        self.factory = factory;
+        Ok(())
+    }
+    pub fn set_observer(&mut self, observer: Option<Observer>) {
+        self.observer = observer;
+    }
+    pub fn last_commit_seq(&self) -> u64 {
+        self.seq
+    }
+    pub fn durable_lsn(&self) -> u64 {
+        self.durable_lsn
+    }
+    pub fn needs_checkpoint(&self, payload_len: usize) -> bool {
+        self.recovery_bytes
+            .saturating_add(payload_len)
+            .saturating_add(FRAME + TRAILER)
+            > self
+                .max_payload
+                .saturating_mul(64)
+                .clamp(1024 * 1024, 256 * 1024 * 1024)
+    }
+    pub fn database_id(&self) -> [u8; 16] {
+        self.database_id
+    }
+    pub fn is_poisoned(&self) -> bool {
+        self.poisoned
+    }
+    fn observe(&self, barrier: WalBarrier) -> io::Result<()> {
+        if let Some(f) = &self.observer {
+            f(barrier)?;
+        }
+        Ok(())
+    }
+    pub fn append(&mut self, tx_id: u64, payload: &[u8]) -> StorageResult<CommitReceipt> {
+        if self.poisoned {
+            return Err(StorageError::new(
+                StorageErrorKind::OutcomeUnknown,
+                "connection requires reopen/recovery",
+            ));
+        }
+        if payload.len() > self.max_payload {
+            return Err(StorageError::new(
+                StorageErrorKind::Limit,
+                "transaction exceeds WAL payload limit",
+            ));
+        }
+        if self.needs_checkpoint(payload.len()) {
+            return Err(StorageError::new(
+                StorageErrorKind::Limit,
+                "checkpoint required before accepting more WAL data",
+            ));
+        }
+        let next_lsn = self
+            .durable_lsn
+            .checked_add((FRAME + TRAILER + payload.len()) as u64)
+            .ok_or_else(|| StorageError::new(StorageErrorKind::NotCommitted, "LSN exhausted"))?;
+        let seq = self.seq.checked_add(1).ok_or_else(|| {
+            StorageError::new(StorageErrorKind::NotCommitted, "commit sequence exhausted")
+        })?;
+        let mut h = [0u8; FRAME];
+        h[..4].copy_from_slice(b"TXN2");
+        h[4..8].copy_from_slice(&1u32.to_le_bytes());
+        h[8..16].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+        h[16..24].copy_from_slice(&tx_id.to_le_bytes());
+        h[24..32].copy_from_slice(&seq.to_le_bytes());
+        let crc = checksum(&h[..32]);
+        h[32..36].copy_from_slice(&crc.to_le_bytes());
+        let mut tail = [0u8; TRAILER];
+        tail[..4].copy_from_slice(b"CMIT");
+        tail[4..12].copy_from_slice(&tx_id.to_le_bytes());
+        tail[12..20].copy_from_slice(&seq.to_le_bytes());
+        tail[20..24].copy_from_slice(&checksum_parts(&[&h, payload]).to_le_bytes());
+        self.observe(WalBarrier::BeforeWrite)
+            .map_err(|e| StorageError::new(StorageErrorKind::NotCommitted, e.to_string()))?;
+        let position = self.file.metadata()?.len();
+        self.poisoned = true;
+        let result = (|| -> io::Result<()> {
+            write_all_at(self.backend.as_mut(), position, &h)?;
+            self.observe(WalBarrier::AfterHeader)?;
+            write_all_at(self.backend.as_mut(), position + FRAME as u64, payload)?;
+            self.observe(WalBarrier::AfterPayload)?;
+            write_all_at(
+                self.backend.as_mut(),
+                position + FRAME as u64 + payload.len() as u64,
+                &tail,
+            )?;
+            self.observe(WalBarrier::AfterMarker)?;
+            self.observe(WalBarrier::BeforeSync)?;
+            self.backend.sync_all()?;
+            self.observe(WalBarrier::AfterSync)?;
+            Ok(())
+        })();
+        result.map_err(|e| StorageError::new(StorageErrorKind::OutcomeUnknown, e.to_string()))?;
+        self.seq = seq;
+        self.durable_lsn = next_lsn;
+        self.recovery_bytes += FRAME + TRAILER + payload.len();
+        self.poisoned = false;
+        Ok(CommitReceipt {
+            tx_id,
+            commit_seq: seq,
+            durable_lsn: self.durable_lsn,
+        })
+    }
+    pub fn checkpoint(&mut self, payload: &[u8]) -> StorageResult<()> {
+        if self.poisoned {
+            return Err(StorageError::new(
+                StorageErrorKind::OutcomeUnknown,
+                "connection requires recovery",
+            ));
+        }
+        if payload.len() > self.max_payload {
+            return Err(StorageError::new(
+                StorageErrorKind::Limit,
+                "checkpoint exceeds payload limit",
+            ));
+        }
+        let mut data = Vec::with_capacity(48 + payload.len());
+        data.extend_from_slice(CHECKPOINT_MAGIC);
+        data.extend_from_slice(&self.database_id);
+        data.extend_from_slice(&self.seq.to_le_bytes());
+        data.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        data.extend_from_slice(payload);
+        let crc = checksum(&data);
+        data.extend_from_slice(b"DONE");
+        data.extend_from_slice(&crc.to_le_bytes());
+        self.observe(WalBarrier::BeforeCheckpointPublish)
+            .map_err(StorageError::from)?;
+        // From this point a failed rename/directory barrier can have committed a
+        // new root. Preserve the old log and require recovery on any uncertainty.
+        self.poisoned = true;
+        let result = (|| -> io::Result<()> {
+            atomic_replace_with(
+                &sidecar(&self.path, ".checkpoint"),
+                &data,
+                &self.factory,
+                &|barrier| self.observe(WalBarrier::Checkpoint(barrier)),
+            )?;
+            self.observe(WalBarrier::AfterCheckpointPublish)?;
+            self.observe(WalBarrier::BeforeWalRotation)?;
+            atomic_replace_with(
+                &self.path,
+                &header(self.database_id, self.seq, self.durable_lsn),
+                &self.factory,
+                &|barrier| self.observe(WalBarrier::Rotation(barrier)),
+            )?;
+            self.file = private_options().read(true).write(true).open(&self.path)?;
+            self.backend = (self.factory)(self.file.try_clone()?)?;
+            self.observe(WalBarrier::AfterWalRotation)?;
+            Ok(())
+        })();
+        result.map_err(|e| StorageError::new(StorageErrorKind::OutcomeUnknown, e.to_string()))?;
+        self.recovery_bytes = 0;
+        self.poisoned = false;
+        Ok(())
+    }
+}
+impl DurableLog {
+    /// One-time offline initialization at an imported source frontier.
+    pub(crate) fn initialize_checkpoint(
+        &mut self,
+        sequence: u64,
+        payload: &[u8],
+    ) -> StorageResult<()> {
+        if self.seq != 0
+            || self.recovery_bytes != 0
+            || self.file.metadata()?.len() != HEADER as u64
+            || sidecar(&self.path, ".checkpoint").try_exists()?
+            || sequence == 0
+        {
+            return Err(StorageError::new(
+                StorageErrorKind::NotCommitted,
+                "migration initialization requires a fresh log and positive sequence",
+            ));
+        }
+        self.seq = sequence;
+        self.checkpoint(payload)
+    }
+}
+fn read_checkpoint(path: &Path, id: [u8; 16], max: usize) -> StorageResult<Recovery> {
+    let file = match File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Recovery::default()),
+        Err(e) => return Err(e.into()),
+    };
+    let length = file.metadata()?.len();
+    if length > max as u64 + 48 {
+        return Err(StorageError::new(
+            StorageErrorKind::Limit,
+            "checkpoint exceeds load limit",
+        ));
+    }
+    let mut data = Vec::new();
+    file.take(max as u64 + 49).read_to_end(&mut data)?;
+    if data.len() < 48 || &data[..8] != CHECKPOINT_MAGIC || data[8..24] != id {
+        return Err(corrupt("checkpoint identity/header mismatch"));
+    }
+    let n = usize::try_from(u64_at(&data, 32)).map_err(|_| corrupt("checkpoint size overflow"))?;
+    if n > max
+        || n.checked_add(48) != Some(data.len())
+        || &data[40 + n..44 + n] != b"DONE"
+        || u32_at(&data, 44 + n) != checksum(&data[..40 + n])
+    {
+        return Err(corrupt("incomplete/corrupt checkpoint"));
+    }
+    Ok(Recovery {
+        checkpoint: Some(data[40..40 + n].to_vec()),
+        checkpoint_seq: u64_at(&data, 24),
+        commits: Vec::new(),
+    })
+}
+fn header(id: [u8; 16], seq: u64, base_lsn: u64) -> [u8; HEADER] {
+    let mut b = [0; HEADER];
+    b[..8].copy_from_slice(MAGIC);
+    b[8..12].copy_from_slice(&1u32.to_le_bytes());
+    b[12..16].copy_from_slice(&(HEADER as u32).to_le_bytes());
+    b[16..32].copy_from_slice(&id);
+    b[32..40].copy_from_slice(&seq.to_le_bytes());
+    b[40..48].copy_from_slice(&base_lsn.to_le_bytes());
+    let crc = checksum(&b[..48]);
+    b[48..52].copy_from_slice(&crc.to_le_bytes());
+    b
+}
+fn decode_header(b: &[u8; HEADER]) -> StorageResult<([u8; 16], u64, u64)> {
+    if &b[..8] != MAGIC
+        || u32_at(b, 8) != 1
+        || u32_at(b, 12) != HEADER as u32
+        || u32_at(b, 48) != checksum(&b[..48])
+        || b[52..] != [0; 12]
+    {
+        return Err(corrupt("unsupported or corrupt WAL header"));
+    }
+    let mut id = [0; 16];
+    id.copy_from_slice(&b[16..32]);
+    Ok((id, u64_at(b, 32), u64_at(b, 40)))
+}
+fn u32_at(b: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(b[at..at + 4].try_into().expect("checked frame layout"))
+}
+fn u64_at(b: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(b[at..at + 8].try_into().expect("checked frame layout"))
+}
+fn corrupt(message: &str) -> StorageError {
+    StorageError::new(StorageErrorKind::Corruption, message)
+}
+pub fn checksum(bytes: &[u8]) -> u32 {
+    checksum_parts(&[bytes])
+}
+fn checksum_parts(parts: &[&[u8]]) -> u32 {
+    let mut crc = !0u32;
+    for part in parts {
+        for &byte in *part {
+            crc ^= byte as u32;
+            for _ in 0..8 {
+                crc = (crc >> 1) ^ ((0u32.wrapping_sub(crc & 1)) & 0x82f63b78);
+            }
+        }
+    }
+    !crc
+}
+pub fn sidecar(path: &Path, suffix: &str) -> PathBuf {
+    let mut p = path.as_os_str().to_os_string();
+    p.push(suffix);
+    p.into()
+}
+fn reject_symlink(path: &Path) -> StorageResult<()> {
+    if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(StorageError::new(
+            StorageErrorKind::Io,
+            "database sidecars/sources must not be symlinks",
+        ));
+    }
+    Ok(())
+}
+fn private_options() -> OpenOptions {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut o = OpenOptions::new();
+        o.mode(0o600);
+        o
+    }
+    #[cfg(not(unix))]
+    {
+        OpenOptions::new()
+    }
+}
+pub fn sync_directory(path: &Path) -> io::Result<()> {
+    File::open(path)?.sync_all()
+}
+fn ensure_persistent_platform() -> StorageResult<()> {
+    #[cfg(windows)]
+    {
+        Err(StorageError::new(
+            StorageErrorKind::Io,
+            "durable v2 persistence requires a platform with directory sync support; use Database::new on Windows",
+        ))
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(())
+    }
+}
+/// Create exclusively in the same directory, sync, replace, then sync metadata.
+/// After rename an error is an uncertain publication, never proof of rollback.
+pub fn atomic_replace(path: &Path, data: &[u8]) -> io::Result<()> {
+    let factory: IoFactory = Arc::new(|file| Ok(Box::new(FileIo::new(file))));
+    atomic_replace_with(path, data, &factory, &|_| Ok(()))
+}
+pub(crate) fn atomic_replace_with(
+    path: &Path,
+    data: &[u8],
+    factory: &IoFactory,
+    observe: &dyn Fn(ReplaceBarrier) -> io::Result<()>,
+) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let (temp, file) = loop {
+        let mut name = std::ffi::OsString::from(".");
+        name.push(
+            path.file_name()
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing filename"))?,
+        );
+        name.push(format!(
+            ".{}.{}.next",
+            std::process::id(),
+            TEMP_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        let p = parent.join(name);
+        match private_options().write(true).create_new(true).open(&p) {
+            Ok(f) => break (p, f),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
+    let result = (|| {
+        if let Ok(meta) = fs::metadata(path) {
+            file.set_permissions(meta.permissions())?;
+        }
+        let mut backend = factory(file.try_clone()?)?;
+        observe(ReplaceBarrier::BeforeWrite)?;
+        write_all_at(backend.as_mut(), 0, data)?;
+        observe(ReplaceBarrier::AfterWrite)?;
+        observe(ReplaceBarrier::BeforeSync)?;
+        backend.sync_all()?;
+        observe(ReplaceBarrier::AfterSync)?;
+        drop(backend);
+        drop(file);
+        observe(ReplaceBarrier::BeforeRename)?;
+        fs::rename(&temp, path)?;
+        observe(ReplaceBarrier::AfterRename)?;
+        observe(ReplaceBarrier::BeforeDirectorySync)?;
+        factory(File::open(parent)?)?.sync_all()?;
+        observe(ReplaceBarrier::AfterDirectorySync)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(temp);
+    }
+    result
+}
+
+/// Publish a new export without replacing a destination created concurrently.
+/// A sibling temporary file is synced before its inode is linked into place.
+pub fn atomic_create(path: &Path, data: &[u8]) -> StorageResult<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let (temp, mut file) = loop {
+        let mut name = std::ffi::OsString::from(".");
+        name.push(path.file_name().ok_or_else(|| {
+            StorageError::new(StorageErrorKind::NotCommitted, "missing filename")
+        })?);
+        name.push(format!(
+            ".{}.{}.new",
+            std::process::id(),
+            TEMP_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        let temp = parent.join(name);
+        match private_options().write(true).create_new(true).open(&temp) {
+            Ok(file) => break (temp, file),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(StorageError::new(
+                    StorageErrorKind::NotCommitted,
+                    e.to_string(),
+                ))
+            }
+        }
+    };
+    let mut published = false;
+    let result = (|| -> io::Result<()> {
+        file.write_all(data)?;
+        file.sync_all()?;
+        drop(file);
+        fs::hard_link(&temp, path)?;
+        published = true;
+        sync_directory(parent)
+    })();
+    let _ = fs::remove_file(temp);
+    result.map_err(|e| {
+        StorageError::new(
+            if published {
+                StorageErrorKind::OutcomeUnknown
+            } else {
+                StorageErrorKind::NotCommitted
+            },
+            e.to_string(),
+        )
+    })
+}
+
+/// Path sidecars coordinate owners, so Unix hard-link aliases are unsupported.
+pub(crate) fn reject_file_alias(file: &File) -> StorageResult<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if file.metadata()?.nlink() != 1 {
+            return Err(StorageError::new(
+                StorageErrorKind::Busy,
+                "hard-linked storage files are not supported",
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = file;
+    Ok(())
+}

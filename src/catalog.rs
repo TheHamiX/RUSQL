@@ -1,17 +1,13 @@
 //! Catalog: tables, indexes, constraint validation and durable storage.
 
 use std::collections::{BTreeMap, HashSet};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::ast::ColumnDef;
+use crate::ast::{ColumnDef, TableConstraint};
 use crate::error::{Error, Result};
 use crate::value::{DataType, Row, Value};
 
 const MAGIC: &str = "RUSQL";
-static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// `(index name, [(row offset, key)])` for rows waiting to be appended.
 type PendingKeys = (String, Vec<(usize, Vec<Value>)>);
@@ -38,6 +34,8 @@ pub struct Table {
 #[derive(Debug, Clone, Default)]
 pub struct Catalog {
     pub tables: BTreeMap<String, Table>,
+    /// Table constraints are separate to preserve existing Table/ColumnDef literals.
+    pub constraints: BTreeMap<String, Vec<TableConstraint>>,
 }
 
 /// Map a list of column names to column positions, case-insensitively.
@@ -263,6 +261,7 @@ impl Table {
                 kept.push(row);
             }
         }
+        crate::v2::identity_tracking::removed(&self.name, removed);
         self.rows = kept;
 
         // Index entries are position-keyed: drop removed positions, then shift
@@ -388,6 +387,9 @@ impl Catalog {
                         .unwrap_or_else(|| "-".to_string())
                 ));
             }
+            for clause in crate::constraints::schema_lines(self, t) {
+                s.push_str(&format!("CONS\t{}\n", Value::Text(clause).encode()));
+            }
             for idx in t.indexes.values() {
                 s.push_str(&format!(
                     "IDX\t{}\t{}",
@@ -416,7 +418,8 @@ impl Catalog {
     /// Read the RUSQL storage format. Malformed files
     /// fail before a Catalog is returned; constraints are revalidated on load.
     pub fn from_storage_string(data: &str) -> Result<Catalog> {
-        let mut lines = data.lines();
+        let decoded = crate::storage::decode(data)?;
+        let mut lines = decoded.catalog.lines();
         match lines.next() {
             Some(MAGIC) => {}
             Some(_) => return Err(Error::new("invalid database file header")),
@@ -488,6 +491,28 @@ impl Catalog {
                         default,
                     });
                 }
+                "CONS" => {
+                    if parts.len() != 2 {
+                        return Err(invalid());
+                    }
+                    let t = current
+                        .as_ref()
+                        .ok_or_else(|| Error::new("CONS outside a table"))?;
+                    if t.columns.is_empty() || !t.rows.is_empty() {
+                        return Err(Error::new(
+                            "constraint must follow columns and precede rows",
+                        ));
+                    }
+                    let sql = match Value::decode(parts[1])? {
+                        Value::Text(sql) => sql,
+                        _ => return Err(Error::new("constraint must use text encoding")),
+                    };
+                    let constraint = crate::constraints::decode_clause(&sql)?;
+                    cat.constraints
+                        .entry(t.name.to_ascii_lowercase())
+                        .or_default()
+                        .push(constraint);
+                }
                 "IDX" => {
                     if parts.len() < 4 {
                         return Err(invalid());
@@ -544,62 +569,17 @@ impl Catalog {
         if current.is_some() {
             return Err(Error::new("unexpected end of database file"));
         }
+        crate::constraints::validate_catalog(&cat)?;
         Ok(cat)
     }
 
-    /// Write to an exclusively-created temporary file in the target directory,
-    /// sync it, then atomically rename it over the target. The target remains
-    /// untouched if writing, syncing or renaming fails. No cross-process lock
-    /// is provided; independent writers must be coordinated by the caller.
+    /// Save a checksummed snapshot through a synced redo journal and atomic
+    /// replacement. The caller must coordinate writers in a trusted directory.
+    /// An ordinary error preserves the previous commit; an error beginning with
+    /// `commit outcome indeterminate:` requires closing and reopening before
+    /// further use, since restart may replay the new commit.
     pub fn save_to(&self, path: &Path) -> Result<()> {
-        let name = path
-            .file_name()
-            .ok_or_else(|| Error::new("database path needs a file name"))?;
-        let dir = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let data = self.to_storage_string();
-        let (tmp, mut f) = loop {
-            let seq = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-            let mut temp_name = std::ffi::OsString::from(".");
-            temp_name.push(name);
-            temp_name.push(format!(".{}.{}.tmp", std::process::id(), seq));
-            let tmp = dir.join(temp_name);
-            let mut options = OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            match options.open(&tmp) {
-                Ok(f) => break (tmp, f),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(e.into()),
-            }
-        };
-        let result = (|| -> std::io::Result<()> {
-            // Preserve existing permissions when replacing an existing file.
-            if let Ok(meta) = fs::metadata(path) {
-                f.set_permissions(meta.permissions())?;
-            }
-            f.write_all(data.as_bytes())?;
-            f.sync_all()?;
-            drop(f);
-            fs::rename(&tmp, path)?;
-            Ok(())
-        })();
-        if let Err(e) = result {
-            let _ = fs::remove_file(&tmp);
-            return Err(e.into());
-        }
-        // The rename has already committed: a directory sync error cannot be
-        // rolled back. Best effort here matches the original durability policy.
-        if let Ok(d) = fs::File::open(dir) {
-            let _ = d.sync_all();
-        }
-        Ok(())
+        crate::storage::save(path, &self.to_storage_string())
     }
 
     pub fn load_from(path: &Path) -> Result<Catalog> {
@@ -607,20 +587,7 @@ impl Catalog {
     }
 
     pub fn load_from_limited(path: &Path, max_bytes: u64) -> Result<Catalog> {
-        use std::io::Read;
-        if !fs::metadata(path)?.is_file() {
-            return Err(Error::new("database must be a regular file"));
-        }
-        let file = fs::File::open(path)?;
-        if !file.metadata()?.is_file() {
-            return Err(Error::new("database must be a regular file"));
-        }
-        let mut data = String::new();
-        file.take(max_bytes.saturating_add(1))
-            .read_to_string(&mut data)?;
-        if data.len() as u64 > max_bytes {
-            return Err(Error::new("storage input exceeds byte limit"));
-        }
+        let data = crate::storage::read(path, max_bytes)?;
         Catalog::from_storage_string(&data)
     }
 }

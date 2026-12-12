@@ -6,9 +6,9 @@ use std::sync::Arc;
 /// Preparation resolves no schema. Every execution validates the current schema
 /// and supplied bindings; cached handles retain neither values nor query results.
 ///
-/// ```
+/// ```no_run
 /// use rusql::{Database, QueryResult, Value};
-/// let mut db = Database::new();
+/// let mut db = Database::open("application.db")?;
 /// let statement = db.prepare("SELECT :bytes, :bytes")?;
 /// assert_eq!(statement.parameter_count(), 1);
 /// assert_eq!(statement.parameter_name(1), Some(":bytes"));
@@ -17,7 +17,7 @@ use std::sync::Arc;
 ///     &statement, &[(":bytes", Value::Blob(vec![0, 255]))],
 /// )? else { panic!("expected SELECT") };
 /// assert_eq!(rows, vec![vec![Value::Blob(vec![0, 255]); 2]]);
-/// # Ok::<(), rusql::Error>(())
+/// # Ok::<(), rusql::DatabaseError>(())
 /// ```
 #[derive(Debug, Clone)]
 pub struct PreparedStatement {

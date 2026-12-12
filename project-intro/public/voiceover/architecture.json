@@ -1,0 +1,356 @@
+{
+  "voice": "fa-IR-DilaraNeural",
+  "rate": "+0%",
+  "signature": "d16cb4ee9e504043430b019b799522d9388cb86f95f5f606bd1a0d26e5f3defa",
+  "captions": [
+    {
+      "text": "ابتدا lexer متن SQL را به توکن‌هایی مثل نام عدد عملگر",
+      "startMs": 137.5,
+      "endMs": 4025.0,
+      "timestampMs": null,
+      "confidence": null
+    },
+    {
+      "text": "و کلیدواژه تقسیم می‌کند سپس parser ساختار دستور را می‌خواند و",
+      "startMs": 4062.5,
+      "endMs": 9037.5,
+      "timestampMs": null,
+      "confidence": null
+    },
+    {
+      "text": "یک درخت نحوی یا همان AST می‌سازد پیش از پیمایش داده‌ها",
+      "startMs": 9087.5,
+      "endMs": 13500.0,
+      "timestampMs": null,
+      "confidence": null
+    },
+    {
+      "text": "نام ستون‌ها تابع‌ها و قواعد گروه‌بندی بررسی می‌شوند تا خطاها زود",
+      "startMs": 13525.0,
+      "endMs": 17975.0,
+      "timestampMs": null,
+      "confidence": null
+    },
+    {
+      "text": "مشخص شوند در نهایت executor با کمک ارزیاب عبارت‌ها و کاتالوگ",
+      "startMs": 17987.5,
+      "endMs": 23425.0,
+      "timestampMs": null,
+      "confidence": null
+    },
+    {
+      "text": "جدول‌ها نتیجهٔ پرس‌وجو را تولید می‌کند",
+      "startMs": 23475.0,
+      "endMs": 25975.0,
+      "timestampMs": null,
+      "confidence": null
+    }
+  ],
+  "boundaries": [
+    {
+      "text": "ابتدا",
+      "offset": 1375000,
+      "duration": 3375000
+    },
+    {
+      "text": "lexer",
+      "offset": 5500000,
+      "duration": 4875000
+    },
+    {
+      "text": "متن",
+      "offset": 10500000,
+      "duration": 3625000
+    },
+    {
+      "text": "SQL",
+      "offset": 14250000,
+      "duration": 3250000
+    },
+    {
+      "text": "را",
+      "offset": 17625000,
+      "duration": 1000000
+    },
+    {
+      "text": "به",
+      "offset": 18750000,
+      "duration": 875000
+    },
+    {
+      "text": "توکن‌هایی",
+      "offset": 19750000,
+      "duration": 6000000
+    },
+    {
+      "text": "مثل",
+      "offset": 25875000,
+      "duration": 3250000
+    },
+    {
+      "text": "نام",
+      "offset": 29125000,
+      "duration": 2375000
+    },
+    {
+      "text": "عدد",
+      "offset": 31750000,
+      "duration": 3125000
+    },
+    {
+      "text": "عملگر",
+      "offset": 35250000,
+      "duration": 5000000
+    },
+    {
+      "text": "و",
+      "offset": 40625000,
+      "duration": 500000
+    },
+    {
+      "text": "کلیدواژه",
+      "offset": 41750000,
+      "duration": 5750000
+    },
+    {
+      "text": "تقسیم",
+      "offset": 47750000,
+      "duration": 4125000
+    },
+    {
+      "text": "می‌کند",
+      "offset": 51875000,
+      "duration": 4375000
+    },
+    {
+      "text": "سپس",
+      "offset": 65750000,
+      "duration": 3000000
+    },
+    {
+      "text": "parser",
+      "offset": 69375000,
+      "duration": 4625000
+    },
+    {
+      "text": "ساختار",
+      "offset": 74000000,
+      "duration": 5125000
+    },
+    {
+      "text": "دستور",
+      "offset": 79250000,
+      "duration": 4125000
+    },
+    {
+      "text": "را",
+      "offset": 83375000,
+      "duration": 1000000
+    },
+    {
+      "text": "می‌خواند",
+      "offset": 84375000,
+      "duration": 4875000
+    },
+    {
+      "text": "و",
+      "offset": 89500000,
+      "duration": 875000
+    },
+    {
+      "text": "یک",
+      "offset": 90875000,
+      "duration": 1750000
+    },
+    {
+      "text": "درخت",
+      "offset": 92875000,
+      "duration": 3625000
+    },
+    {
+      "text": "نحوی",
+      "offset": 96750000,
+      "duration": 3500000
+    },
+    {
+      "text": "یا",
+      "offset": 100500000,
+      "duration": 1250000
+    },
+    {
+      "text": "همان",
+      "offset": 101750000,
+      "duration": 3000000
+    },
+    {
+      "text": "AST",
+      "offset": 104875000,
+      "duration": 3000000
+    },
+    {
+      "text": "می‌سازد",
+      "offset": 107875000,
+      "duration": 5125000
+    },
+    {
+      "text": "پیش",
+      "offset": 122125000,
+      "duration": 1125000
+    },
+    {
+      "text": "از",
+      "offset": 124000000,
+      "duration": 1000000
+    },
+    {
+      "text": "پیمایش",
+      "offset": 125250000,
+      "duration": 5125000
+    },
+    {
+      "text": "داده‌ها",
+      "offset": 130500000,
+      "duration": 4500000
+    },
+    {
+      "text": "نام",
+      "offset": 135250000,
+      "duration": 2750000
+    },
+    {
+      "text": "ستون‌ها",
+      "offset": 138000000,
+      "duration": 5125000
+    },
+    {
+      "text": "تابع‌ها",
+      "offset": 143500000,
+      "duration": 5000000
+    },
+    {
+      "text": "و",
+      "offset": 148625000,
+      "duration": 500000
+    },
+    {
+      "text": "قواعد",
+      "offset": 149750000,
+      "duration": 5000000
+    },
+    {
+      "text": "گروه‌بندی",
+      "offset": 155000000,
+      "duration": 6375000
+    },
+    {
+      "text": "بررسی",
+      "offset": 161625000,
+      "duration": 4625000
+    },
+    {
+      "text": "می‌شوند",
+      "offset": 166375000,
+      "duration": 5125000
+    },
+    {
+      "text": "تا",
+      "offset": 171750000,
+      "duration": 1000000
+    },
+    {
+      "text": "خطاها",
+      "offset": 172750000,
+      "duration": 4500000
+    },
+    {
+      "text": "زود",
+      "offset": 177375000,
+      "duration": 2375000
+    },
+    {
+      "text": "مشخص",
+      "offset": 179875000,
+      "duration": 5375000
+    },
+    {
+      "text": "شوند",
+      "offset": 185250000,
+      "duration": 4250000
+    },
+    {
+      "text": "در",
+      "offset": 198500000,
+      "duration": 1500000
+    },
+    {
+      "text": "نهایت",
+      "offset": 200375000,
+      "duration": 4500000
+    },
+    {
+      "text": "executor",
+      "offset": 205250000,
+      "duration": 5500000
+    },
+    {
+      "text": "با",
+      "offset": 210875000,
+      "duration": 1250000
+    },
+    {
+      "text": "کمک",
+      "offset": 212375000,
+      "duration": 3750000
+    },
+    {
+      "text": "ارزیاب",
+      "offset": 216250000,
+      "duration": 5375000
+    },
+    {
+      "text": "عبارت‌ها",
+      "offset": 222000000,
+      "duration": 5750000
+    },
+    {
+      "text": "و",
+      "offset": 227875000,
+      "duration": 500000
+    },
+    {
+      "text": "کاتالوگ",
+      "offset": 229000000,
+      "duration": 5250000
+    },
+    {
+      "text": "جدول‌ها",
+      "offset": 234750000,
+      "duration": 5250000
+    },
+    {
+      "text": "نتیجهٔ",
+      "offset": 240250000,
+      "duration": 4875000
+    },
+    {
+      "text": "پرس‌وجو",
+      "offset": 245125000,
+      "duration": 5125000
+    },
+    {
+      "text": "را",
+      "offset": 250250000,
+      "duration": 875000
+    },
+    {
+      "text": "تولید",
+      "offset": 251375000,
+      "duration": 3875000
+    },
+    {
+      "text": "می‌کند",
+      "offset": 255375000,
+      "duration": 4375000
+    }
+  ]
+}

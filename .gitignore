@@ -1,4 +1,5 @@
 /target/
+/experimental/*/target/
 /graphify-out/
 /.freebuff/
 /.superpowers/
