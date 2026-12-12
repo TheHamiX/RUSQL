@@ -71,12 +71,14 @@ fn temporary() -> Result<(Arc<Lease>, File)> {
             std::process::id(),
             NEXT.fetch_add(1, AtomicOrdering::Relaxed)
         ));
-        let mut options = std::fs::DirBuilder::new();
+        let options = std::fs::DirBuilder::new();
         #[cfg(unix)]
-        {
+        let options = {
             use std::os::unix::fs::DirBuilderExt;
+            let mut options = options;
             options.mode(0o700);
-        }
+            options
+        };
         match options.create(&directory) {
             Ok(()) => {
                 let lease = Arc::new(Lease {

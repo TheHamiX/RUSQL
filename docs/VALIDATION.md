@@ -16,10 +16,17 @@ all checks below without executable-source changes during the run.
 Exact receipts and before/after manifests are retained locally under
 `.freebuff/orchestration/2026-12-12-disk-final/stable/`. Combined source digest:
 `a759c1f501b142ffb359c4d0fcbd2aeb8c7c1fa16d5e04ee0d01fb7bfa335ea6`.
-This digest covers root Rust sources, tests, examples, manifests and lockfile;
+This pre-CI-fix digest covers root Rust sources, tests, examples, manifests and lockfile;
 see the manifest for exact paths. The ignored tests are explicit subprocess or
 large acceptance drivers, not silently passing cases. Regular suites execute
 small hard-limit controls and parent-driven crash tests.
+
+GitHub's first matrix found a Windows-only `unused_mut` lint in spill directory
+setup. The follow-up scopes mutability inside the existing Unix branch and
+preserves its 0700 mode. Local Linux and Windows-target denied-warning Clippy,
+13 focused spill/memory tests and Rust 1.89 checks pass after the change. The
+successor GitHub matrix is authoritative for completed platform jobs; see
+[release CI](orchestration/release-ci.md). No operator/storage algorithm changed.
 
 The expanded 512 MiB / 128 MiB hard-address-limit evidence has completed wide
 reads, external operators and all-row writes/indexes/delete. Constraints,
