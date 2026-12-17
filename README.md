@@ -228,3 +228,17 @@ cargo +1.89.0 check --all-targets
 Historical reference-engine timing records remain under [docs/benchmarks](docs/benchmarks/2026-12-07-topk.md); they do not establish disk-engine performance. [ROADMAP.md](docs/ROADMAP.md), [CHANGELOG.md](CHANGELOG.md) and [architecture notes](docs/ARCHITECTURE.md) track implementation and remaining operational limits.
 
 Bug reports and reproducible test cases are welcome through [issues](https://github.com/TheHamiX/RUSQL/issues) and pull requests. Licensed under [GPL-3.0-only](LICENSE).
+
+---
+
+<h3 align="center">☕ Support my work</h3>
+
+<p align="center">
+  If you find this project useful, you can buy me a coffee. Your support helps me keep building and maintaining free and open-source software.
+</p>
+
+<p align="center">
+  <a href="https://buymeacoffee.com/thehamix" target="_blank">
+    <img src="https://img.shields.io/badge/Buy%20Me%20a%20Coffee-thehamix-FFDD00?style=for-the-badge&logo=buymeacoffee&logoColor=black" alt="Buy Me a Coffee" />
+  </a>
+</p>
