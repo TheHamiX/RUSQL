@@ -151,6 +151,7 @@ Prepare one statement, then supply Rust `Value`s without SQL interpolation. Hand
 | Queries | SELECT, aliases, `*` / `table.*`, DISTINCT, WHERE, INNER/LEFT/CROSS JOIN, GROUP BY/HAVING, ORDER BY, LIMIT/OFFSET |
 | Composition | UNION / UNION ALL, nonrecursive CTEs, nonlateral derived sources, scalar / EXISTS / IN subqueries with correlation |
 | Expressions | arithmetic, comparison, three-valued AND/OR/NOT, concatenation, IS NULL, BETWEEN/IN/LIKE, CASE, CAST |
+| Aggregates | COUNT, SUM, AVG, MIN, MAX; DISTINCT arguments and COUNT(*) |
 | Functions | COALESCE/IFNULL/NULLIF/TYPEOF; text case/length/trim/substring/replace/concat; ABS/FLOOR/CEIL/ROUND/SQRT/POWER |
 | Transactions | BEGIN / START TRANSACTION, COMMIT / END, ROLLBACK |
 | Comments | line comments and nested block comments |
@@ -237,6 +238,6 @@ Bug reports and reproducible test cases are welcome through [issues](https://git
 </p>
 
 <p align="center">
-  <b>BNB Smart Chain (BEP20)</b><br/>
+  <b>USDT on BNB Smart Chain (BEP20)</b> / <b>Ethereum (ERC20)</b><br/>
   <code>0xAA1Ecc4985f8b5060116E1438014B3fe4640d3Be</code>
 </p>
