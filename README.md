@@ -151,7 +151,6 @@ Prepare one statement, then supply Rust `Value`s without SQL interpolation. Hand
 | Queries | SELECT, aliases, `*` / `table.*`, DISTINCT, WHERE, INNER/LEFT/CROSS JOIN, GROUP BY/HAVING, ORDER BY, LIMIT/OFFSET |
 | Composition | UNION / UNION ALL, nonrecursive CTEs, nonlateral derived sources, scalar / EXISTS / IN subqueries with correlation |
 | Expressions | arithmetic, comparison, three-valued AND/OR/NOT, concatenation, IS NULL, BETWEEN/IN/LIKE, CASE, CAST |
-| Aggregates | COUNT, SUM, AVG, MIN, MAX; DISTINCT arguments and COUNT(*) |
 | Functions | COALESCE/IFNULL/NULLIF/TYPEOF; text case/length/trim/substring/replace/concat; ABS/FLOOR/CEIL/ROUND/SQRT/POWER |
 | Transactions | BEGIN / START TRANSACTION, COMMIT / END, ROLLBACK |
 | Comments | line comments and nested block comments |
@@ -228,3 +227,16 @@ cargo +1.89.0 check --all-targets
 Historical reference-engine timing records remain under [docs/benchmarks](docs/benchmarks/2026-12-07-topk.md); they do not establish disk-engine performance. [ROADMAP.md](docs/ROADMAP.md), [CHANGELOG.md](CHANGELOG.md) and [architecture notes](docs/ARCHITECTURE.md) track implementation and remaining operational limits.
 
 Bug reports and reproducible test cases are welcome through [issues](https://github.com/TheHamiX/RUSQL/issues) and pull requests. Licensed under [GPL-3.0-only](LICENSE).
+
+---
+
+<h3 align="center">☕ Support my work</h3>
+
+<p align="center">
+  If you find this project useful, you can support me with crypto. Thank you!
+</p>
+
+<p align="center">
+  <b>BNB Smart Chain (BEP20)</b><br/>
+  <code>0xAA1Ecc4985f8b5060116E1438014B3fe4640d3Be</code>
+</p>
