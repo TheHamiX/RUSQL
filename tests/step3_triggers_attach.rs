@@ -24,6 +24,7 @@ fn v2_rows(db: &mut rusql::v2::MemoryDatabase, sql: &str) -> Vec<Vec<Value>> {
     rows
 }
 
+#[cfg(unix)]
 fn disk_rows(db: &rusql::v2::disk::Database, sql: &str) -> Vec<Vec<Value>> {
     db.query(sql)
         .unwrap_or_else(|e| panic!("{sql}: {e}"))
