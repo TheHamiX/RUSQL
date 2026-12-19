@@ -24,10 +24,24 @@ struct Options {
 }
 
 fn main() -> ExitCode {
-    match run() {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("error: {e}");
+    let worker = std::thread::Builder::new()
+        .name("rusql-memory".into())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(run);
+    match worker {
+        Ok(handle) => match handle.join() {
+            Ok(Ok(())) => ExitCode::SUCCESS,
+            Ok(Err(error)) => {
+                eprintln!("error: {error}");
+                ExitCode::FAILURE
+            }
+            Err(_) => {
+                eprintln!("error: shell thread panicked");
+                ExitCode::FAILURE
+            }
+        },
+        Err(error) => {
+            eprintln!("error: spawning shell thread: {error}");
             ExitCode::FAILURE
         }
     }
