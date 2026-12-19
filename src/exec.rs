@@ -56,20 +56,39 @@ pub(crate) fn execute_stmt_bound(
     bindings: &Bindings<'_>,
     query_limits: QueryLimits,
 ) -> Result<QueryResult> {
+    execute_stmt_depth(cat, stmt, bindings, query_limits, 0)
+}
+
+pub(crate) fn execute_stmt_depth(
+    cat: &mut Catalog,
+    stmt: &Statement,
+    bindings: &Bindings<'_>,
+    query_limits: QueryLimits,
+    depth: usize,
+) -> Result<QueryResult> {
     crate::params::preflight(stmt, bindings)?;
     bindings.step(0)?;
+    let expanded = crate::query::expand_views(cat, stmt)?;
+    let stmt = &expanded;
     if crate::query::is_read(stmt) {
         return crate::query::execute(cat, stmt, bindings, query_limits);
     }
-    if let Statement::With { ctes, body } = stmt {
+    if let Statement::With { ctes, body } | Statement::WithRecursive { ctes, body } = stmt {
+        let recursive = matches!(stmt, Statement::WithRecursive { .. });
         let mut staged = cat.clone();
-        let result = crate::query::with_definitions(cat, ctes, bindings, query_limits, |bound| {
-            execute_stmt_bound(&mut staged, body, bound, query_limits)
-        })?;
+        let result = crate::query::with_definitions(
+            cat,
+            ctes,
+            recursive,
+            bindings,
+            query_limits,
+            |bound| execute_stmt_depth(&mut staged, body, bound, query_limits, depth),
+        )?;
         *cat = staged;
         return Ok(result);
     }
     if !cat.constraints.is_empty()
+        || !cat.triggers.is_empty()
         || matches!(
             stmt,
             Statement::CreateConstrainedTable { .. } | Statement::AlterTable { .. }
@@ -78,7 +97,7 @@ pub(crate) fn execute_stmt_bound(
     {
         let mut staged = cat.clone();
         let result = crate::query::with_catalog(cat, bindings, query_limits, |bound| {
-            execute_raw(&mut staged, stmt, bound, query_limits)
+            execute_raw(&mut staged, stmt, bound, query_limits, depth)
         })?;
         if matches!(
             stmt,
@@ -96,7 +115,7 @@ pub(crate) fn execute_stmt_bound(
         *cat = staged;
         return Ok(result);
     }
-    execute_raw(cat, stmt, bindings, query_limits)
+    execute_raw(cat, stmt, bindings, query_limits, depth)
 }
 
 fn execute_raw(
@@ -104,6 +123,7 @@ fn execute_raw(
     stmt: &Statement,
     bindings: &Bindings<'_>,
     query_limits: QueryLimits,
+    depth: usize,
 ) -> Result<QueryResult> {
     match stmt {
         Statement::CreateConstrainedTable {
@@ -118,6 +138,36 @@ fn execute_raw(
             columns,
         } => create_table(cat, name.clone(), *if_not_exists, columns.clone()),
         Statement::DropTable { name, if_exists } => drop_table(cat, name.clone(), *if_exists),
+        Statement::CreateView {
+            name,
+            if_not_exists,
+            columns,
+            query,
+        } => create_view(cat, name, *if_not_exists, columns, query),
+        Statement::DropView { name, if_exists } => drop_view(cat, name, *if_exists),
+        Statement::CreateTrigger {
+            name,
+            if_not_exists,
+            timing,
+            event,
+            table,
+            when,
+            body,
+        } => create_trigger(
+            cat,
+            name,
+            *if_not_exists,
+            *timing,
+            event.clone(),
+            table,
+            when.clone(),
+            body.clone(),
+            bindings,
+        ),
+        Statement::DropTrigger { name, if_exists } => drop_trigger(cat, name, *if_exists),
+        Statement::Attach { path, name } => attach_database(cat, path, name),
+        Statement::Detach { name } => detach_database(cat, name),
+        Statement::Pragma { .. } => crate::query::execute(cat, stmt, bindings, query_limits),
         Statement::CreateIndex {
             name,
             table,
@@ -145,7 +195,7 @@ fn execute_raw(
             table,
             columns,
             rows,
-        } => insert_rows(cat, table, columns, rows, bindings),
+        } => insert_rows(cat, table, columns, rows, bindings, query_limits, depth),
         Statement::InsertSelect {
             table,
             columns,
@@ -156,22 +206,56 @@ fn execute_raw(
             let Statement::Insert { rows, .. } = statement else {
                 unreachable!()
             };
-            insert_rows(cat, table, columns, &rows, bindings)
+            insert_rows(cat, table, columns, &rows, bindings, query_limits, depth)
         }
         Statement::Update {
             table,
             assignments,
             where_clause,
-        } => update_rows(cat, table, assignments, where_clause, bindings),
+            order_by,
+            limit,
+            offset,
+        } => update_rows(
+            cat,
+            table,
+            assignments,
+            where_clause,
+            order_by,
+            limit,
+            offset,
+            bindings,
+            query_limits,
+            depth,
+        ),
         Statement::Delete {
             table,
             where_clause,
-        } => delete_rows(cat, table, where_clause, bindings),
+            order_by,
+            limit,
+            offset,
+        } => delete_rows(
+            cat,
+            table,
+            where_clause,
+            order_by,
+            limit,
+            offset,
+            bindings,
+            query_limits,
+            depth,
+        ),
+        Statement::Values { .. } => crate::query::execute(cat, stmt, bindings, query_limits),
         Statement::Select(_)
         | Statement::CompoundSelect(_)
         | Statement::With { .. }
+        | Statement::WithRecursive { .. }
         | Statement::Derived(_) => crate::query::execute(cat, stmt, bindings, query_limits),
-        Statement::Begin | Statement::Commit | Statement::Rollback => {
+        Statement::Begin
+        | Statement::Commit
+        | Statement::Rollback
+        | Statement::Savepoint(_)
+        | Statement::ReleaseSavepoint(_)
+        | Statement::RollbackTo(_) => {
             Err(Error::new("transaction statement handled by the database"))
         }
     }
@@ -186,6 +270,9 @@ pub(crate) fn create_table(
     let key = name.to_ascii_lowercase();
     if key.is_empty() {
         return Err(Error::new("table name cannot be empty"));
+    }
+    if cat.views.contains_key(&key) {
+        return Err(Error::new(format!("view '{name}' already exists")));
     }
     if cat.tables.contains_key(&key) {
         if if_not_exists {
@@ -203,6 +290,11 @@ pub(crate) fn create_table(
             return Err(Error::new("column name cannot be empty"));
         }
         c.not_null |= c.primary_key;
+        if c.autoincrement && (!c.primary_key || c.data_type != crate::value::DataType::Integer) {
+            return Err(Error::new(
+                "AUTOINCREMENT is only allowed on an INTEGER PRIMARY KEY column",
+            ));
+        }
         if let Some(value) = &c.default {
             let default = value.coerce_to(c.data_type)?;
             if c.not_null && default.is_null() {
@@ -239,6 +331,62 @@ pub(crate) fn create_table(
     Ok(QueryResult::command("CREATE TABLE"))
 }
 
+fn create_view(
+    cat: &mut Catalog,
+    name: &str,
+    if_not_exists: bool,
+    columns: &[String],
+    query: &Statement,
+) -> Result<QueryResult> {
+    let key = name.to_ascii_lowercase();
+    if key.is_empty() {
+        return Err(Error::new("view name cannot be empty"));
+    }
+    if cat.tables.contains_key(&key) {
+        return Err(Error::new(format!("table '{name}' already exists")));
+    }
+    if cat.views.contains_key(&key) {
+        if if_not_exists {
+            return Ok(QueryResult::command("CREATE VIEW"));
+        }
+        return Err(Error::new(format!("view '{name}' already exists")));
+    }
+    if !crate::query::is_read(query) {
+        return Err(Error::new("view definition must be a read query"));
+    }
+    if columns
+        .iter()
+        .enumerate()
+        .any(|(i, c)| c.is_empty() || columns[..i].iter().any(|o| o.eq_ignore_ascii_case(c)))
+    {
+        return Err(Error::new("duplicate or empty view column"));
+    }
+    let mut query = query.clone();
+    if let Statement::Derived(inner) = query {
+        query = *inner;
+    }
+    cat.views.insert(
+        key.clone(),
+        crate::catalog::ViewDef {
+            name: key,
+            columns: columns.to_vec(),
+            query: Box::new(query),
+        },
+    );
+    Ok(QueryResult::command("CREATE VIEW"))
+}
+
+fn drop_view(cat: &mut Catalog, name: &str, if_exists: bool) -> Result<QueryResult> {
+    let key = name.to_ascii_lowercase();
+    if cat.views.remove(&key).is_none() {
+        if if_exists {
+            return Ok(QueryResult::command("DROP VIEW"));
+        }
+        return Err(Error::new(format!("no such view: {name}")));
+    }
+    Ok(QueryResult::command("DROP VIEW"))
+}
+
 fn drop_table(cat: &mut Catalog, name: String, if_exists: bool) -> Result<QueryResult> {
     let key = name.to_ascii_lowercase();
     if cat.tables.contains_key(&key) {
@@ -251,6 +399,8 @@ fn drop_table(cat: &mut Catalog, name: String, if_exists: bool) -> Result<QueryR
         return Err(Error::new(format!("no such table: {name}")));
     }
     cat.constraints.remove(&key);
+    cat.autoincrement.remove(&key);
+    cat.triggers.retain(|_, trigger| trigger.table != key);
     Ok(QueryResult::command("DROP TABLE"))
 }
 
@@ -311,29 +461,256 @@ fn create_index(
     Ok(QueryResult::command("CREATE INDEX"))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn create_trigger(
+    cat: &mut Catalog,
+    name: &str,
+    if_not_exists: bool,
+    timing: TriggerTiming,
+    event: TriggerEvent,
+    table: &str,
+    when: Option<Expr>,
+    body: Vec<Statement>,
+    bindings: &Bindings<'_>,
+) -> Result<QueryResult> {
+    let def = crate::catalog::trigger_from_create(name, timing, event, table, when, body)?;
+    if cat.triggers.contains_key(&def.name) {
+        if if_not_exists {
+            return Ok(QueryResult::command("CREATE TRIGGER"));
+        }
+        return Err(Error::new(format!("trigger '{}' already exists", name)));
+    }
+    let target = cat.get_table(&def.table)?;
+    if let TriggerEvent::Update(columns) = &def.event {
+        for column in columns {
+            if target.column_index(column).is_none() {
+                return Err(Error::new(format!("no such column: {column}")));
+            }
+        }
+    }
+    let columns = target.columns.clone();
+    for stmt in &def.body {
+        if !matches!(
+            stmt,
+            Statement::Insert { .. }
+                | Statement::InsertSelect { .. }
+                | Statement::Update { .. }
+                | Statement::Delete { .. }
+        ) {
+            return Err(Error::new(
+                "trigger body supports INSERT, UPDATE and DELETE",
+            ));
+        }
+    }
+    if let Some(when) = &def.when {
+        let scope = trigger_scope(&columns, None, None);
+        validate::expression(when, &scope, false, bindings)?;
+    }
+    cat.triggers.insert(def.name.clone(), def);
+    Ok(QueryResult::command("CREATE TRIGGER"))
+}
+
+fn drop_trigger(cat: &mut Catalog, name: &str, if_exists: bool) -> Result<QueryResult> {
+    let key = name.to_ascii_lowercase();
+    if cat.triggers.remove(&key).is_none() && !if_exists {
+        return Err(Error::new(format!("no such trigger: {name}")));
+    }
+    Ok(QueryResult::command("DROP TRIGGER"))
+}
+
+fn attach_database(cat: &mut Catalog, path: &str, name: &str) -> Result<QueryResult> {
+    let key = name.to_ascii_lowercase();
+    if key.is_empty() {
+        return Err(Error::new("database name cannot be empty"));
+    }
+    if key == "main" || key == "temp" {
+        return Err(Error::new(format!("cannot attach database as {name}")));
+    }
+    if cat.attached.contains_key(&key) {
+        return Err(Error::new(format!("database {name} is already attached")));
+    }
+    if cat.tables.contains_key(&key) || cat.views.contains_key(&key) {
+        return Err(Error::new(format!(
+            "database name {name} conflicts with an existing table or view"
+        )));
+    }
+    let file = std::path::PathBuf::from(path);
+    let (loaded, writable) = if file.exists() {
+        match Catalog::load_from(&file) {
+            Ok(catalog) => (catalog, true),
+            Err(catalog_error) => match crate::v2::disk::attached_catalog_from_paged(&file) {
+                Ok(catalog) => (catalog, false),
+                Err(_) => return Err(catalog_error),
+            },
+        }
+    } else {
+        (Catalog::default(), true)
+    };
+    cat.attached.insert(key.clone(), loaded);
+    cat.attached_files.insert(key, (file, writable));
+    Ok(QueryResult::command("ATTACH"))
+}
+
+fn detach_database(cat: &mut Catalog, name: &str) -> Result<QueryResult> {
+    let key = name.to_ascii_lowercase();
+    if cat.attached.remove(&key).is_none() {
+        return Err(Error::new(format!("no such database: {name}")));
+    }
+    cat.attached_files.remove(&key);
+    Ok(QueryResult::command("DETACH"))
+}
+
+pub(crate) fn trigger_scope(columns: &[ColumnDef], old: Option<&Row>, new: Option<&Row>) -> Scope {
+    let mut entries = Vec::new();
+    for (label, row) in [("old", old), ("new", new)] {
+        let Some(row) = row else {
+            continue;
+        };
+        let table: Rc<str> = Rc::from(label);
+        for (column, value) in columns.iter().zip(row.iter()) {
+            entries.push((table.clone(), Rc::from(column.name.as_str()), value.clone()));
+        }
+    }
+    if old.is_none() {
+        let table: Rc<str> = Rc::from("old");
+        for column in columns {
+            entries.push((table.clone(), Rc::from(column.name.as_str()), Value::Null));
+        }
+    }
+    if new.is_none() {
+        let table: Rc<str> = Rc::from("new");
+        for column in columns {
+            entries.push((table.clone(), Rc::from(column.name.as_str()), Value::Null));
+        }
+    }
+    Scope { entries }
+}
+
+pub(crate) fn matching_triggers(
+    cat: &Catalog,
+    table: &str,
+    timing: TriggerTiming,
+    event: TriggerEvent,
+    changed: Option<&[String]>,
+) -> Vec<crate::catalog::TriggerDef> {
+    cat.triggers
+        .values()
+        .filter(|trigger| {
+            if trigger.timing != timing || !trigger.table.eq_ignore_ascii_case(table) {
+                return false;
+            }
+            match (&trigger.event, &event) {
+                (TriggerEvent::Insert, TriggerEvent::Insert)
+                | (TriggerEvent::Delete, TriggerEvent::Delete) => true,
+                (TriggerEvent::Update(columns), TriggerEvent::Update(_)) => {
+                    columns.is_empty()
+                        || columns.iter().any(|column| {
+                            changed.is_none_or(|names| {
+                                names.iter().any(|name| name.eq_ignore_ascii_case(column))
+                            })
+                        })
+                }
+                _ => false,
+            }
+        })
+        .cloned()
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fire_triggers(
+    cat: &mut Catalog,
+    triggers: &[crate::catalog::TriggerDef],
+    columns: &[ColumnDef],
+    old: Option<&Row>,
+    new: Option<&Row>,
+    bindings: &Bindings<'_>,
+    query_limits: QueryLimits,
+    depth: usize,
+) -> Result<()> {
+    if triggers.is_empty() {
+        return Ok(());
+    }
+    if depth >= 64 {
+        return Err(Error::new("trigger recursion depth exceeded"));
+    }
+    for trigger in triggers {
+        let scope = trigger_scope(columns, old, new);
+        if let Some(when) = &trigger.when {
+            validate::expression(when, &scope, false, bindings)?;
+            let value = eval_expr_bound(when, &scope, None, bindings)?;
+            if !sql_truthy(&value)? {
+                continue;
+            }
+        }
+        for statement in &trigger.body {
+            let snapshot = cat.clone();
+            crate::query::with_catalog(&snapshot, bindings, query_limits, |bound| {
+                crate::query::with_outer(bound, Some(&scope), false, |outer_bound| {
+                    execute_stmt_depth(cat, statement, outer_bound, query_limits, depth + 1)
+                })
+            })?;
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn insert_rows(
     cat: &mut Catalog,
     table: &str,
     columns: &[String],
     value_rows: &[Vec<Expr>],
     bindings: &Bindings<'_>,
+    query_limits: QueryLimits,
+    depth: usize,
 ) -> Result<QueryResult> {
-    let t = cat.get_table_mut(table)?;
-    let col_indices: Vec<usize> = if columns.is_empty() {
-        (0..t.columns.len()).collect()
-    } else {
-        let mut out = Vec::new();
-        let mut seen = BTreeMap::new();
-        for c in columns {
-            let i = t
-                .column_index(c)
-                .ok_or_else(|| Error::new(format!("no such column: {c}")))?;
-            if seen.insert(i, ()).is_some() {
-                return Err(Error::new(format!("duplicate column: {c}")));
+    cat.ensure_writable(table)?;
+    let auto_col = cat
+        .get_table(table)?
+        .columns
+        .iter()
+        .position(|c| c.autoincrement);
+    let mut auto_base = cat.get_autoincrement(table).unwrap_or(0);
+    if let Some(ci) = auto_col {
+        for row in &cat.get_table(table)?.rows {
+            if let Some(Value::Integer(value)) = row.get(ci) {
+                auto_base = auto_base.max(*value);
             }
-            out.push(i);
         }
-        out
+    }
+    let (col_indices, table_columns, defaults, data_types): (
+        Vec<usize>,
+        Vec<ColumnDef>,
+        Vec<Value>,
+        Vec<crate::value::DataType>,
+    ) = {
+        let t = cat.get_table(table)?;
+        let col_indices: Vec<usize> = if columns.is_empty() {
+            (0..t.columns.len()).collect()
+        } else {
+            let mut out = Vec::new();
+            let mut seen = BTreeMap::new();
+            for c in columns {
+                let i = t
+                    .column_index(c)
+                    .ok_or_else(|| Error::new(format!("no such column: {c}")))?;
+                if seen.insert(i, ()).is_some() {
+                    return Err(Error::new(format!("duplicate column: {c}")));
+                }
+                out.push(i);
+            }
+            out
+        };
+        (
+            col_indices,
+            t.columns.clone(),
+            t.columns
+                .iter()
+                .map(|c| c.default.clone().unwrap_or(Value::Null))
+                .collect(),
+            t.columns.iter().map(|c| c.data_type).collect(),
+        )
     };
 
     let empty = Scope::default();
@@ -347,116 +724,444 @@ fn insert_rows(
                 col_indices.len()
             )));
         }
-        let mut full: Row = t
-            .columns
-            .iter()
-            .map(|c| c.default.clone().unwrap_or(Value::Null))
-            .collect();
+        let mut full: Row = defaults.clone();
         for (expr, &ci) in exprs.iter().zip(col_indices.iter()) {
             validate::expression(expr, &empty, false, bindings)?;
             let v = eval_expr_bound(expr, &empty, None, bindings)?;
-            full[ci] = v.coerce_to(t.columns[ci].data_type)?;
+            full[ci] = v.coerce_to(data_types[ci])?;
+        }
+        if let Some(ci) = auto_col {
+            match &full[ci] {
+                Value::Null => {
+                    auto_base = auto_base
+                        .checked_add(1)
+                        .ok_or_else(|| Error::new("AUTOINCREMENT counter exhausted"))?;
+                    full[ci] = Value::Integer(auto_base);
+                }
+                Value::Integer(value) => auto_base = auto_base.max(*value),
+                _ => {}
+            }
         }
         new_rows.push(full);
     }
 
+    let before = matching_triggers(
+        cat,
+        table,
+        TriggerTiming::Before,
+        TriggerEvent::Insert,
+        None,
+    );
+    for row in &new_rows {
+        fire_triggers(
+            cat,
+            &before,
+            &table_columns,
+            None,
+            Some(row),
+            bindings,
+            query_limits,
+            depth,
+        )?;
+    }
     let n = new_rows.len();
-    t.append_rows(new_rows)?;
+    cat.get_table_mut(table)?.append_rows(new_rows.clone())?;
+    if auto_col.is_some() {
+        cat.set_autoincrement(table, auto_base);
+    }
+    let after = matching_triggers(cat, table, TriggerTiming::After, TriggerEvent::Insert, None);
+    for row in &new_rows {
+        fire_triggers(
+            cat,
+            &after,
+            &table_columns,
+            None,
+            Some(row),
+            bindings,
+            query_limits,
+            depth,
+        )?;
+    }
     Ok(QueryResult::Command {
         tag: "INSERT".to_string(),
         affected: n,
     })
 }
 
+fn limit_offset(
+    limit: &Option<Expr>,
+    offset: &Option<Expr>,
+    bindings: &Bindings<'_>,
+) -> Result<(usize, usize)> {
+    for expr in limit.iter().chain(offset.iter()) {
+        crate::query::validate_constant(expr, bindings)?;
+    }
+    let offset = offset
+        .as_ref()
+        .map(|e| eval_const_int_bound(e, bindings))
+        .transpose()?
+        .unwrap_or(0);
+    let limit = limit
+        .as_ref()
+        .map(|e| eval_const_int_bound(e, bindings))
+        .transpose()?
+        .unwrap_or(usize::MAX);
+    Ok((offset, limit))
+}
+
+/// Order matched row positions by evaluated keys and keep the LIMIT/OFFSET slice.
+fn ordered_matches(
+    mut matched: Vec<(usize, Vec<Value>)>,
+    order_by: &[OrderBy],
+    offset: usize,
+    limit: usize,
+) -> Vec<usize> {
+    if !order_by.is_empty() {
+        matched.sort_by(|a, b| {
+            for (i, order) in order_by.iter().enumerate() {
+                let cmp = a.1[i].cmp(&b.1[i]);
+                if cmp != Ordering::Equal {
+                    return if order.desc { cmp.reverse() } else { cmp };
+                }
+            }
+            Ordering::Equal
+        });
+    }
+    matched
+        .into_iter()
+        .skip(offset)
+        .take(limit)
+        .map(|(ri, _)| ri)
+        .collect()
+}
+
+type UpdatePlan<'a> = (
+    Vec<(usize, &'a Expr)>,
+    String,
+    Vec<(Rc<str>, Rc<str>)>,
+    Vec<ColumnDef>,
+    Vec<crate::value::DataType>,
+    Vec<(usize, Row, Row)>,
+);
+
+#[allow(clippy::too_many_arguments)]
 fn update_rows(
     cat: &mut Catalog,
     table: &str,
     assignments: &[(String, Expr)],
     where_clause: &Option<Expr>,
+    order_by: &[OrderBy],
+    limit: &Option<Expr>,
+    offset: &Option<Expr>,
     bindings: &Bindings<'_>,
+    query_limits: QueryLimits,
+    depth: usize,
 ) -> Result<QueryResult> {
-    let t = cat.get_table_mut(table)?;
-    let binding = validate::table_scope(t, &t.name);
-    if let Some(expr) = &where_clause {
-        validate::expression(expr, &binding, false, bindings)?;
-    }
-    let mut resolved = Vec::with_capacity(assignments.len());
-    let mut assigned = HashSet::new();
-    for (col, expr) in assignments {
-        let ci = t
-            .column_index(col)
-            .ok_or_else(|| Error::new(format!("no such column: {col}")))?;
-        if !assigned.insert(ci) {
-            return Err(Error::new(format!("duplicate assignment: {col}")));
+    cat.ensure_writable(table)?;
+    let (resolved, label, names, table_columns, data_types, updates): UpdatePlan<'_> = {
+        let t = cat.get_table(table)?;
+        let binding = validate::table_scope(t, &t.name);
+        if let Some(expr) = &where_clause {
+            validate::expression(expr, &binding, false, bindings)?;
         }
-        validate::expression(expr, &binding, false, bindings)?;
-        resolved.push((ci, expr));
-    }
-    let label = t.name.clone();
-    let names = column_names(&label, &t.columns);
-    let positions: Vec<usize> = match lookup_index(t, &label, where_clause, bindings) {
-        Some(p) => p.into_iter().filter(|&i| i < t.rows.len()).collect(),
-        None => (0..t.rows.len()).collect(),
-    };
-    let mut updates = Vec::new();
-    for ri in positions {
-        bindings.step(1)?;
-        let row = &t.rows[ri];
-        let scope = scope_from_row(&names, row);
-        let keep = match &where_clause {
-            Some(e) => sql_truthy(&eval_expr_bound(e, &scope, None, bindings)?)?,
-            None => true,
+        for order in order_by {
+            validate::expression(&order.expr, &binding, false, bindings)?;
+        }
+        let (offset, limit) = limit_offset(limit, offset, bindings)?;
+        let mut resolved: Vec<(usize, &Expr)> = Vec::with_capacity(assignments.len());
+        let mut assigned = HashSet::new();
+        for (col, expr) in assignments {
+            let ci = t
+                .column_index(col)
+                .ok_or_else(|| Error::new(format!("no such column: {col}")))?;
+            if !assigned.insert(ci) {
+                return Err(Error::new(format!("duplicate assignment: {col}")));
+            }
+            validate::expression(expr, &binding, false, bindings)?;
+            resolved.push((ci, expr));
+        }
+        let label = t.name.clone();
+        let names = column_names(&label, &t.columns);
+        let positions: Vec<usize> = match lookup_index(t, &label, where_clause, bindings) {
+            Some(p) => p.into_iter().filter(|&i| i < t.rows.len()).collect(),
+            None => (0..t.rows.len()).collect(),
         };
-        if !keep {
-            continue;
+        let mut matched = Vec::new();
+        for ri in positions {
+            bindings.step(1)?;
+            let row = &t.rows[ri];
+            let scope = scope_from_row(&names, row);
+            let keep = match &where_clause {
+                Some(e) => sql_truthy(&eval_expr_bound(e, &scope, None, bindings)?)?,
+                None => true,
+            };
+            if !keep {
+                continue;
+            }
+            let mut keys = Vec::with_capacity(order_by.len());
+            for order in order_by {
+                keys.push(eval_expr_bound(&order.expr, &scope, None, bindings)?);
+            }
+            matched.push((ri, keys));
         }
-        let mut new_row = row.clone();
-        for (ci, expr) in &resolved {
-            let v = eval_expr_bound(expr, &scope, None, bindings)?;
-            new_row[*ci] = v.coerce_to(t.columns[*ci].data_type)?;
+        let chosen = ordered_matches(matched, order_by, offset, limit);
+        let mut updates = Vec::with_capacity(chosen.len());
+        for ri in chosen {
+            let row = &t.rows[ri];
+            let scope = scope_from_row(&names, row);
+            let mut new_row = row.clone();
+            for (ci, expr) in &resolved {
+                let v = eval_expr_bound(expr, &scope, None, bindings)?;
+                new_row[*ci] = v.coerce_to(t.columns[*ci].data_type)?;
+            }
+            updates.push((ri, row.clone(), new_row));
         }
-        updates.push((ri, new_row));
+        let table_columns = t.columns.clone();
+        let data_types = t.columns.iter().map(|c| c.data_type).collect();
+        (resolved, label, names, table_columns, data_types, updates)
+    };
+    let _ = (label, names, data_types);
+    let mut after_rows = Vec::with_capacity(updates.len());
+    for (_, old_row, new_row) in &updates {
+        let changed: Vec<String> = resolved
+            .iter()
+            .filter(|(ci, _)| old_row[*ci] != new_row[*ci])
+            .map(|(ci, _)| table_columns[*ci].name.clone())
+            .collect();
+        let before = matching_triggers(
+            cat,
+            table,
+            TriggerTiming::Before,
+            TriggerEvent::Update(Vec::new()),
+            Some(&changed),
+        );
+        fire_triggers(
+            cat,
+            &before,
+            &table_columns,
+            Some(old_row),
+            Some(new_row),
+            bindings,
+            query_limits,
+            depth,
+        )?;
+        after_rows.push((old_row.clone(), new_row.clone(), changed));
     }
     let affected = updates.len();
-    t.apply_updates(updates)?;
+    cat.get_table_mut(table)?
+        .apply_updates(updates.into_iter().map(|(ri, _, new)| (ri, new)).collect())?;
+    for (old_row, new_row, changed) in &after_rows {
+        let after = matching_triggers(
+            cat,
+            table,
+            TriggerTiming::After,
+            TriggerEvent::Update(Vec::new()),
+            Some(changed),
+        );
+        fire_triggers(
+            cat,
+            &after,
+            &table_columns,
+            Some(old_row),
+            Some(new_row),
+            bindings,
+            query_limits,
+            depth,
+        )?;
+    }
     Ok(QueryResult::Command {
         tag: "UPDATE".to_string(),
         affected,
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn delete_rows(
     cat: &mut Catalog,
     table: &str,
     where_clause: &Option<Expr>,
+    order_by: &[OrderBy],
+    limit: &Option<Expr>,
+    offset: &Option<Expr>,
     bindings: &Bindings<'_>,
+    query_limits: QueryLimits,
+    depth: usize,
 ) -> Result<QueryResult> {
-    let t = cat.get_table_mut(table)?;
-    let binding = validate::table_scope(t, &t.name);
-    if let Some(expr) = &where_clause {
-        validate::expression(expr, &binding, false, bindings)?;
-    }
-    let names = column_names(&t.name, &t.columns);
-    let positions = lookup_index(t, &t.name, where_clause, bindings)
-        .unwrap_or_else(|| (0..t.rows.len()).collect());
-    let mut removed = HashSet::new();
-    for ri in positions {
-        bindings.step(1)?;
-        let scope = scope_from_row(&names, &t.rows[ri]);
-        let matched = match &where_clause {
-            Some(expr) => sql_truthy(&eval_expr_bound(expr, &scope, None, bindings)?)?,
-            None => true,
-        };
-        if matched {
-            removed.insert(ri);
+    cat.ensure_writable(table)?;
+    let (removed, old_rows, table_columns): (HashSet<usize>, Vec<Row>, Vec<ColumnDef>) = {
+        let t = cat.get_table(table)?;
+        let binding = validate::table_scope(t, &t.name);
+        if let Some(expr) = &where_clause {
+            validate::expression(expr, &binding, false, bindings)?;
         }
-    }
+        for order in order_by {
+            validate::expression(&order.expr, &binding, false, bindings)?;
+        }
+        let (offset, limit) = limit_offset(limit, offset, bindings)?;
+        let names = column_names(&t.name, &t.columns);
+        let positions = lookup_index(t, &t.name, where_clause, bindings)
+            .unwrap_or_else(|| (0..t.rows.len()).collect());
+        let mut matched = Vec::new();
+        for ri in positions {
+            bindings.step(1)?;
+            let scope = scope_from_row(&names, &t.rows[ri]);
+            let keep = match &where_clause {
+                Some(expr) => sql_truthy(&eval_expr_bound(expr, &scope, None, bindings)?)?,
+                None => true,
+            };
+            if !keep {
+                continue;
+            }
+            let mut keys = Vec::with_capacity(order_by.len());
+            for order in order_by {
+                keys.push(eval_expr_bound(&order.expr, &scope, None, bindings)?);
+            }
+            matched.push((ri, keys));
+        }
+        let removed: HashSet<usize> = ordered_matches(matched, order_by, offset, limit)
+            .into_iter()
+            .collect();
+        let mut indices: Vec<usize> = removed.iter().copied().collect();
+        indices.sort_unstable();
+        let old_rows: Vec<Row> = indices.iter().map(|ri| t.rows[*ri].clone()).collect();
+        (removed, old_rows, t.columns.clone())
+    };
     let affected = removed.len();
-    t.remove_rows(&removed)?;
+    let before = matching_triggers(
+        cat,
+        table,
+        TriggerTiming::Before,
+        TriggerEvent::Delete,
+        None,
+    );
+    for row in &old_rows {
+        fire_triggers(
+            cat,
+            &before,
+            &table_columns,
+            Some(row),
+            None,
+            bindings,
+            query_limits,
+            depth,
+        )?;
+    }
+    cat.get_table_mut(table)?.remove_rows(&removed)?;
+    let after = matching_triggers(cat, table, TriggerTiming::After, TriggerEvent::Delete, None);
+    for row in &old_rows {
+        fire_triggers(
+            cat,
+            &after,
+            &table_columns,
+            Some(row),
+            None,
+            bindings,
+            query_limits,
+            depth,
+        )?;
+    }
     Ok(QueryResult::Command {
         tag: "DELETE".to_string(),
         affected,
     })
+}
+
+pub(crate) fn values_schema(rows: &[Vec<Expr>], bindings: &Bindings<'_>) -> Result<Vec<String>> {
+    let empty = Scope::default();
+    let first = rows
+        .first()
+        .ok_or_else(|| Error::new("VALUES needs at least one row"))?;
+    if first.is_empty() {
+        return Err(Error::new("VALUES row needs at least one column"));
+    }
+    for row in rows {
+        if row.len() != first.len() {
+            return Err(Error::new(
+                "all VALUES rows must have the same number of columns",
+            ));
+        }
+        for expr in row {
+            validate::expression(expr, &empty, false, bindings)?;
+        }
+    }
+    Ok((1..=first.len()).map(|i| format!("column{i}")).collect())
+}
+
+pub(crate) fn values_rows(
+    rows: &[Vec<Expr>],
+    order_by: &[OrderBy],
+    limit: &Option<Expr>,
+    offset: &Option<Expr>,
+    bindings: &Bindings<'_>,
+) -> Result<QueryResult> {
+    let columns = values_schema(rows, bindings)?;
+    let names: Vec<(Rc<str>, Rc<str>)> = columns
+        .iter()
+        .map(|name| (Rc::from(""), Rc::from(name.as_str())))
+        .collect();
+    let scope = Scope {
+        entries: names
+            .iter()
+            .map(|(t, c)| (t.clone(), c.clone(), Value::Null))
+            .collect(),
+    };
+    let mut resolved = Vec::with_capacity(order_by.len());
+    for order in order_by {
+        validate::expression(&order.expr, &scope, false, bindings)?;
+        let expr = match &order.expr {
+            Expr::Literal(Value::Integer(k)) => {
+                if *k < 1 || *k as usize > columns.len() {
+                    return Err(Error::new(format!(
+                        "ORDER BY term out of range - should be between 1 and {}",
+                        columns.len()
+                    )));
+                }
+                Expr::Column {
+                    table: None,
+                    name: columns[*k as usize - 1].clone(),
+                }
+            }
+            other => other.clone(),
+        };
+        resolved.push(OrderBy {
+            expr,
+            desc: order.desc,
+        });
+    }
+    let (offset, limit) = limit_offset(limit, offset, bindings)?;
+    let empty = Scope::default();
+    let mut evaluated: Vec<(Vec<Value>, Row)> = Vec::with_capacity(rows.len());
+    for row in rows {
+        bindings.step(1)?;
+        let mut values = Vec::with_capacity(row.len());
+        for expr in row {
+            values.push(eval_expr_bound(expr, &empty, None, bindings)?);
+        }
+        let row_scope = scope_from_row(&names, &values);
+        let mut keys = Vec::with_capacity(resolved.len());
+        for order in &resolved {
+            keys.push(eval_expr_bound(&order.expr, &row_scope, None, bindings)?);
+        }
+        evaluated.push((keys, values));
+    }
+    if !resolved.is_empty() {
+        evaluated.sort_by(|a, b| {
+            for (i, order) in resolved.iter().enumerate() {
+                let cmp = a.0[i].cmp(&b.0[i]);
+                if cmp != Ordering::Equal {
+                    return if order.desc { cmp.reverse() } else { cmp };
+                }
+            }
+            Ordering::Equal
+        });
+    }
+    let rows = evaluated
+        .into_iter()
+        .skip(offset)
+        .take(limit)
+        .map(|(_, values)| values)
+        .collect();
+    Ok(QueryResult::Select { columns, rows })
 }
 
 // ----- SELECT -----
@@ -489,7 +1194,38 @@ pub(crate) struct SelectPlan<'a> {
     pub(crate) projections: Vec<Proj<'a>>,
     pub(crate) names: Vec<String>,
     pub(crate) aggregated: bool,
+    pub(crate) group_by: Vec<Expr>,
+    pub(crate) having: Option<Expr>,
+    pub(crate) order_by: Vec<OrderBy>,
     layout: Vec<(String, String)>,
+}
+
+impl SelectPlan<'_> {
+    /// Replace window calls in projections and ORDER BY expressions with
+    /// lookup columns. Window calls are appended to `windows` in slot order:
+    /// projection slots first, then ORDER BY slots. Returns the rewritten
+    /// ORDER BY expressions (one per input order term).
+    pub(crate) fn rewrite_windows(
+        &mut self,
+        order_by: &[OrderBy],
+        windows: &mut Vec<WindowExpr>,
+    ) -> Vec<Expr> {
+        let projections = std::mem::take(&mut self.projections);
+        self.projections = projections
+            .into_iter()
+            .map(|projection| Proj {
+                expr: Cow::Owned(crate::eval::extract_windows(
+                    projection.expr.as_ref(),
+                    windows,
+                )),
+                name: projection.name,
+            })
+            .collect();
+        order_by
+            .iter()
+            .map(|order| crate::eval::extract_windows(&order.expr, windows))
+            .collect()
+    }
 }
 
 pub(crate) fn plan_select<'a>(
@@ -498,7 +1234,6 @@ pub(crate) fn plan_select<'a>(
     bindings: &Bindings<'_>,
 ) -> Result<SelectPlan<'a>> {
     let binding = validate::source_scope(cat, &sel.from, bindings)?;
-    validate::select_clauses(sel, &binding, bindings)?;
     let layout: Vec<_> = binding
         .entries
         .iter()
@@ -506,61 +1241,56 @@ pub(crate) fn plan_select<'a>(
         .collect();
     let projections = plan_projections(&sel.projections, &layout)?;
     let names: Vec<String> = projections.iter().map(|p| p.name.clone()).collect();
-    let aggregated = !sel.group_by.is_empty()
+    let group_by = plan_group_by(&sel.group_by, &projections, &binding)?;
+    let having = plan_having(sel.having.as_ref(), &projections, &binding)?;
+    validate::select_clauses(sel, &group_by, having.as_ref(), &binding, bindings)?;
+    for group in &group_by {
+        if contains_aggregate(group) {
+            return Err(Error::new(
+                "aggregate functions are not allowed in GROUP BY",
+            ));
+        }
+    }
+    let mut order_by = Vec::with_capacity(sel.order_by.len());
+    for order in &sel.order_by {
+        order_by.push(OrderBy {
+            expr: plan_order_expr(&order.expr, &projections, &binding)?,
+            desc: order.desc,
+        });
+    }
+    let aggregated = !group_by.is_empty()
         || projections.iter().any(|p| contains_aggregate(&p.expr))
-        || sel.having.as_ref().is_some_and(contains_aggregate)
-        || sel.order_by.iter().any(|o| contains_aggregate(&o.expr));
-    if sel.having.is_some() && !aggregated {
+        || having.as_ref().is_some_and(contains_aggregate)
+        || order_by.iter().any(|o| contains_aggregate(&o.expr));
+    if having.is_some() && !aggregated {
         return Err(Error::new("HAVING requires GROUP BY or an aggregate"));
     }
+    let has_window = projections
+        .iter()
+        .any(|projection| crate::eval::contains_window(&projection.expr))
+        || order_by
+            .iter()
+            .any(|order| crate::eval::contains_window(&order.expr));
+    if has_window && aggregated {
+        return Err(Error::new(
+            "window functions cannot be combined with GROUP BY or aggregate functions",
+        ));
+    }
     for p in &projections {
-        validate::expression(&p.expr, &binding, true, bindings)?;
+        validate::expression_with_window(&p.expr, &binding, true, true, bindings)?;
         if aggregated {
-            validate::grouped(&p.expr, &binding, &sel.group_by, bindings)?;
+            validate::grouped(&p.expr, &binding, &group_by, bindings)?;
         }
     }
     if aggregated {
-        if let Some(having) = &sel.having {
-            validate::grouped(having, &binding, &sel.group_by, bindings)?;
+        if let Some(having) = &having {
+            validate::grouped(having, &binding, &group_by, bindings)?;
         }
     }
-    for ob in &sel.order_by {
-        if matches!(&ob.expr, Expr::Literal(Value::Integer(_))) {
-            return Err(Error::new(
-                "ORDER BY ordinal positions are not supported; use a column or alias",
-            ));
-        }
-        let order_expr = match &ob.expr {
-            Expr::Column { table: None, name } => {
-                let mut matches = projections
-                    .iter()
-                    .filter(|p| p.name.eq_ignore_ascii_case(name));
-                match matches.next() {
-                    // Repeating one expression under one name yields the same
-                    // values, so it is not an ambiguous reference. Resolving
-                    // unqualified names first also unifies `a` with `t.a`.
-                    Some(first)
-                        if matches.all(|p| {
-                            validate::same_expression(
-                                p.expr.as_ref(),
-                                first.expr.as_ref(),
-                                &binding,
-                            )
-                        }) =>
-                    {
-                        first.expr.as_ref()
-                    }
-                    Some(_) => {
-                        return Err(Error::new(format!("ambiguous ORDER BY alias: {name}")));
-                    }
-                    None => &ob.expr,
-                }
-            }
-            _ => &ob.expr,
-        };
-        validate::expression(order_expr, &binding, true, bindings)?;
+    for ob in &order_by {
+        validate::expression_with_window(&ob.expr, &binding, true, true, bindings)?;
         if aggregated {
-            validate::grouped(order_expr, &binding, &sel.group_by, bindings)?;
+            validate::grouped(&ob.expr, &binding, &group_by, bindings)?;
         }
         // DISTINCT keeps one representative row per value, so ordering by an
         // expression outside the result set would silently depend on which
@@ -568,7 +1298,7 @@ pub(crate) fn plan_select<'a>(
         if sel.distinct
             && !projections
                 .iter()
-                .any(|p| validate::same_expression(order_expr, &p.expr, &binding))
+                .any(|p| validate::same_expression(&ob.expr, &p.expr, &binding))
         {
             return Err(Error::new(
                 "ORDER BY expressions must appear in the select list when DISTINCT is used",
@@ -579,8 +1309,214 @@ pub(crate) fn plan_select<'a>(
         projections,
         names,
         aggregated,
+        group_by,
+        having,
+        order_by,
         layout,
     })
+}
+
+/// Resolve HAVING references to output aliases anywhere in the expression.
+/// A real source column always wins over an alias.
+fn plan_having(
+    having: Option<&Expr>,
+    projections: &[Proj<'_>],
+    binding: &Scope,
+) -> Result<Option<Expr>> {
+    fn resolve(expr: &Expr, projections: &[Proj<'_>], binding: &Scope) -> Result<Expr> {
+        let recurse = |e: &Expr| resolve(e, projections, binding);
+        Ok(match expr {
+            Expr::Column { table: None, name } => {
+                let is_source = binding
+                    .entries
+                    .iter()
+                    .any(|(_, column, _)| column.eq_ignore_ascii_case(name));
+                if is_source {
+                    return Ok(expr.clone());
+                }
+                let mut matches = projections
+                    .iter()
+                    .filter(|p| p.name.eq_ignore_ascii_case(name));
+                match matches.next() {
+                    Some(first)
+                        if matches.all(|p| {
+                            validate::same_expression(p.expr.as_ref(), first.expr.as_ref(), binding)
+                        }) =>
+                    {
+                        first.expr.as_ref().clone()
+                    }
+                    Some(_) => return Err(Error::new(format!("ambiguous HAVING alias: {name}"))),
+                    None => expr.clone(),
+                }
+            }
+            Expr::Unary { op, expr: inner } => Expr::Unary {
+                op: *op,
+                expr: Box::new(recurse(inner)?),
+            },
+            Expr::Binary { left, op, right } => Expr::Binary {
+                left: Box::new(recurse(left)?),
+                op: *op,
+                right: Box::new(recurse(right)?),
+            },
+            Expr::IsNull {
+                expr: inner,
+                negated,
+            } => Expr::IsNull {
+                expr: Box::new(recurse(inner)?),
+                negated: *negated,
+            },
+            Expr::Cast { expr: inner, to } => Expr::Cast {
+                expr: Box::new(recurse(inner)?),
+                to: *to,
+            },
+            Expr::Between {
+                expr: inner,
+                low,
+                high,
+                negated,
+            } => Expr::Between {
+                expr: Box::new(recurse(inner)?),
+                low: Box::new(recurse(low)?),
+                high: Box::new(recurse(high)?),
+                negated: *negated,
+            },
+            Expr::InList {
+                expr: inner,
+                list,
+                negated,
+            } => Expr::InList {
+                expr: Box::new(recurse(inner)?),
+                list: list
+                    .iter()
+                    .map(|item| resolve(item, projections, binding))
+                    .collect::<Result<Vec<_>>>()?,
+                negated: *negated,
+            },
+            Expr::Like {
+                expr: inner,
+                pattern,
+                negated,
+            } => Expr::Like {
+                expr: Box::new(recurse(inner)?),
+                pattern: Box::new(recurse(pattern)?),
+                negated: *negated,
+            },
+            Expr::Function {
+                name,
+                args,
+                distinct,
+            } => Expr::Function {
+                name: name.clone(),
+                args: args
+                    .iter()
+                    .map(|arg| resolve(arg, projections, binding))
+                    .collect::<Result<Vec<_>>>()?,
+                distinct: *distinct,
+            },
+            Expr::Case {
+                operand,
+                branches,
+                else_expr,
+            } => Expr::Case {
+                operand: operand
+                    .as_ref()
+                    .map(|e| resolve(e, projections, binding).map(Box::new))
+                    .transpose()?,
+                branches: branches
+                    .iter()
+                    .map(|(when, then)| {
+                        Ok((
+                            resolve(when, projections, binding)?,
+                            resolve(then, projections, binding)?,
+                        ))
+                    })
+                    .collect::<Result<Vec<_>>>()?,
+                else_expr: else_expr
+                    .as_ref()
+                    .map(|e| resolve(e, projections, binding).map(Box::new))
+                    .transpose()?,
+            },
+            other => other.clone(),
+        })
+    }
+    having
+        .map(|expr| resolve(expr, projections, binding))
+        .transpose()
+}
+
+/// Resolve GROUP BY ordinals and output aliases into projection expressions.
+fn plan_group_by(groups: &[Expr], projections: &[Proj<'_>], binding: &Scope) -> Result<Vec<Expr>> {
+    let mut out = Vec::with_capacity(groups.len());
+    for group in groups {
+        if let Expr::Literal(Value::Integer(k)) = group {
+            if *k < 1 || *k as usize > projections.len() {
+                return Err(Error::new(format!(
+                    "GROUP BY term out of range - should be between 1 and {}",
+                    projections.len()
+                )));
+            }
+            out.push(projections[*k as usize - 1].expr.as_ref().clone());
+            continue;
+        }
+        if let Expr::Column { table: None, name } = group {
+            // A real source column wins over an output alias.
+            let is_source = binding
+                .entries
+                .iter()
+                .any(|(_, column, _)| column.eq_ignore_ascii_case(name));
+            if !is_source {
+                let mut matches = projections
+                    .iter()
+                    .filter(|p| p.name.eq_ignore_ascii_case(name));
+                if let Some(first) = matches.next() {
+                    if matches.all(|p| {
+                        validate::same_expression(p.expr.as_ref(), first.expr.as_ref(), binding)
+                    }) {
+                        out.push(first.expr.as_ref().clone());
+                        continue;
+                    }
+                    return Err(Error::new(format!("ambiguous GROUP BY alias: {name}")));
+                }
+            }
+        }
+        out.push(group.clone());
+    }
+    Ok(out)
+}
+
+/// Resolve one ORDER BY term: a 1-based output ordinal or an output alias.
+fn plan_order_expr(expr: &Expr, projections: &[Proj<'_>], binding: &Scope) -> Result<Expr> {
+    match expr {
+        Expr::Literal(Value::Integer(k)) => {
+            if *k < 1 || *k as usize > projections.len() {
+                return Err(Error::new(format!(
+                    "ORDER BY term out of range - should be between 1 and {}",
+                    projections.len()
+                )));
+            }
+            Ok(projections[*k as usize - 1].expr.as_ref().clone())
+        }
+        Expr::Column { table: None, name } => {
+            let mut matches = projections
+                .iter()
+                .filter(|p| p.name.eq_ignore_ascii_case(name));
+            match matches.next() {
+                // Repeating one expression under one name yields the same
+                // values, so it is not an ambiguous reference. Resolving
+                // unqualified names first also unifies `a` with `t.a`.
+                Some(first)
+                    if matches.all(|p| {
+                        validate::same_expression(p.expr.as_ref(), first.expr.as_ref(), binding)
+                    }) =>
+                {
+                    Ok(first.expr.as_ref().clone())
+                }
+                Some(_) => Err(Error::new(format!("ambiguous ORDER BY alias: {name}"))),
+                None => Ok(expr.clone()),
+            }
+        }
+        _ => Ok(expr.clone()),
+    }
 }
 
 pub(crate) fn run_select(
@@ -591,9 +1527,12 @@ pub(crate) fn run_select(
     query_limits: QueryLimits,
 ) -> Result<QueryResult> {
     let SelectPlan {
-        projections,
+        mut projections,
         names,
         aggregated,
+        group_by,
+        having,
+        order_by,
         layout,
     } = plan;
     let execution = bindings.execution_limits();
@@ -614,18 +1553,79 @@ pub(crate) fn run_select(
         }
     }
 
+    // Evaluate window functions once over the filtered rows and append their
+    // values as synthetic scope columns. Rewritten projections and ORDER BY
+    // terms then read those columns like ordinary fields.
+    let has_windows = projections
+        .iter()
+        .any(|projection| crate::eval::contains_window(&projection.expr))
+        || order_by
+            .iter()
+            .any(|order| crate::eval::contains_window(&order.expr));
+    let mut order_exprs = Vec::new();
+    if has_windows {
+        let mut windows = Vec::new();
+        let mut rewritten = SelectPlan {
+            projections: std::mem::take(&mut projections),
+            names: Vec::new(),
+            aggregated,
+            group_by: Vec::new(),
+            having: None,
+            order_by: Vec::new(),
+            layout: layout.clone(),
+        };
+        order_exprs = rewritten.rewrite_windows(&order_by, &mut windows);
+        projections = rewritten.projections;
+        let label: Rc<str> = Rc::from("__rusql_window");
+        for (slot, window) in windows.iter().enumerate() {
+            let mut inputs = Vec::with_capacity(filtered.len());
+            for scope in &filtered {
+                bindings.step(1)?;
+                let partition = window
+                    .partition_by
+                    .iter()
+                    .map(|e| eval_expr_bound(e, scope, None, bindings))
+                    .collect::<Result<Vec<_>>>()?;
+                let order = window
+                    .order_by
+                    .iter()
+                    .map(|o| eval_expr_bound(&o.expr, scope, None, bindings))
+                    .collect::<Result<Vec<_>>>()?;
+                let args = if matches!(window.args.as_slice(), [Expr::Star]) {
+                    Vec::new()
+                } else {
+                    window
+                        .args
+                        .iter()
+                        .map(|e| eval_expr_bound(e, scope, None, bindings))
+                        .collect::<Result<Vec<_>>>()?
+                };
+                inputs.push(crate::eval::WindowInput {
+                    partition,
+                    order,
+                    args,
+                });
+            }
+            let values = crate::eval::window_column(window, &inputs)?;
+            let column: Rc<str> = Rc::from(format!("w{slot}"));
+            for (scope, value) in filtered.iter_mut().zip(values) {
+                scope.entries.push((label.clone(), column.clone(), value));
+            }
+        }
+    }
+
     let mut out: Vec<OutRow> = Vec::new();
     if aggregated {
         let mut groups: BTreeMap<Vec<Value>, Vec<Scope>> = BTreeMap::new();
         let mut group_key_bytes = 0;
-        if sel.group_by.is_empty() {
+        if group_by.is_empty() {
             groups.insert(Vec::new(), filtered);
         } else {
             // Move each filtered scope into its group instead of cloning it;
             // `filtered` is not used afterwards in the aggregated branch.
             for s in filtered {
-                let mut key = Vec::with_capacity(sel.group_by.len());
-                for g in &sel.group_by {
+                let mut key = Vec::with_capacity(group_by.len());
+                for g in &group_by {
                     key.push(eval_expr_bound(g, &s, None, bindings)?);
                 }
                 if !groups.contains_key(&key) {
@@ -640,7 +1640,7 @@ pub(crate) fn run_select(
                 .first()
                 .cloned()
                 .unwrap_or_else(|| null_scope(&layout));
-            if let Some(having) = &sel.having {
+            if let Some(having) = &having {
                 if !sql_truthy(&eval_expr_bound(having, &rep, Some(&group), bindings)?)? {
                     continue;
                 }
@@ -690,16 +1690,21 @@ pub(crate) fn run_select(
         .map(|e| eval_const_int_bound(e, bindings))
         .transpose()?;
 
-    if !sel.order_by.is_empty() {
+    if !order_by.is_empty() {
         // Full sorting avoids heap overhead when the entire output fits.
         let retain = limit
             .map(|limit| offset.saturating_add(limit))
             .filter(|&retain| retain < out.len());
         let mut order_key_bytes = 0;
         let keyed = out.into_iter().map(|r| -> Result<_> {
-            let mut keys = Vec::with_capacity(sel.order_by.len());
-            for ob in &sel.order_by {
-                keys.push(order_value(&ob.expr, &r, &names, bindings)?);
+            let mut keys = Vec::with_capacity(order_by.len());
+            for (index, ob) in order_by.iter().enumerate() {
+                let expr = if order_exprs.is_empty() {
+                    &ob.expr
+                } else {
+                    &order_exprs[index]
+                };
+                keys.push(order_value(expr, &r, &names, bindings)?);
             }
             execution.charge_bytes(&mut order_key_bytes, row_bytes(&keys), "order key")?;
             Ok((keys, r))
@@ -707,7 +1712,7 @@ pub(crate) fn run_select(
         let ordered = ordered_limit(
             keyed,
             |a, b| {
-                for (i, ob) in sel.order_by.iter().enumerate() {
+                for (i, ob) in order_by.iter().enumerate() {
                     let mut ord = a.0[i].cmp(&b.0[i]);
                     if ob.desc {
                         ord = ord.reverse();
@@ -1279,6 +2284,13 @@ fn build_source(
     for join in &tr.joins {
         let right = crate::query::table(cat, bindings, &join.table)?;
         let rlabel = join.alias.clone().unwrap_or_else(|| join.table.clone());
+        let left_scope = Scope {
+            entries: layout
+                .iter()
+                .map(|(t, c)| (Rc::from(t.as_str()), Rc::from(c.as_str()), Value::Null))
+                .collect(),
+        };
+        let on = validate::join_condition(join, &left_scope, right, &rlabel)?;
         for c in &right.columns {
             layout.push((rlabel.clone(), c.name.clone()));
         }
@@ -1294,7 +2306,7 @@ fn build_source(
         let right_bytes: Vec<usize> = right.rows.iter().map(row_bytes).collect();
         let left_label = tr.alias.clone().unwrap_or_else(|| tr.name.clone());
         let equi = equi_join_keys(
-            join.on.as_ref(),
+            on.as_ref(),
             &left_label,
             &rlabel,
             &base_names,
@@ -1390,7 +2402,7 @@ fn build_source(
                             .entries
                             .push((rlabel.clone(), name.clone(), v.clone()));
                     }
-                    let keep = match &join.on {
+                    let keep = match &on {
                         Some(e) => sql_truthy(&eval_expr_bound(e, &combined, None, bindings)?)?,
                         None => true,
                     };

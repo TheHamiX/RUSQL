@@ -157,11 +157,13 @@ fn grouping_compares_bound_expressions_despite_optional_qualification() {
 }
 
 #[test]
-fn ordinal_ordering_and_empty_ast_index_names_are_rejected() {
+fn ordinal_ordering_is_resolved_and_empty_ast_index_names_are_rejected() {
     let mut db = Database::new();
     db.execute_sql("CREATE TABLE t (n INTEGER); INSERT INTO t VALUES (2), (1)")
         .unwrap();
-    assert!(db.execute_sql("SELECT n FROM t ORDER BY 1").is_err());
+    assert!(db.execute_sql("SELECT n FROM t ORDER BY 1").is_ok());
+    assert!(db.execute_sql("SELECT n FROM t ORDER BY 0").is_err());
+    assert!(db.execute_sql("SELECT n FROM t ORDER BY 2").is_err());
     assert!(db
         .execute(rusql::ast::Statement::CreateIndex {
             name: String::new(),

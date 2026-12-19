@@ -1,0 +1,914 @@
+//! Read-only import of SQLite 3 database files into a fresh disk database.
+//!
+//! The reader parses the public SQLite file format directly (no dependency):
+//! table B-trees, overflow chains, varints and record serial types for UTF-8
+//! and UTF-16 databases. Schema statements from `sqlite_schema` are replayed
+//! through the normal SQL parser and rows stream into `bulk_insert`, so the
+//! import stays bounded and ends in one validated transaction.
+use super::*;
+use crate::ast::{Statement, TableConstraint};
+use crate::value::DataType;
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
+
+const MAGIC: &[u8; 16] = b"SQLite format 3\0";
+
+fn corrupt(message: impl Into<String>) -> Error {
+    Error::new(ErrorKind::Corruption, format!("SQLite: {}", message.into()))
+}
+
+pub(crate) fn is_sqlite(header: &[u8]) -> bool {
+    header.len() >= MAGIC.len() && &header[..MAGIC.len()] == MAGIC
+}
+
+fn sidecar(path: &Path, suffix: &str) -> std::path::PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(suffix);
+    std::path::PathBuf::from(name)
+}
+
+/// A parsed SQLite 3 database file. Reads one page at a time; RAM holds at most
+/// the current page, the b-tree path and one record payload.
+pub(crate) struct SqliteFile {
+    file: RefCell<File>,
+    page_size: usize,
+    usable: usize,
+    encoding: u32,
+    pages: u32,
+    max_payload: usize,
+}
+
+fn be_u16(bytes: &[u8]) -> u16 {
+    u16::from_be_bytes([bytes[0], bytes[1]])
+}
+
+fn be_u32(bytes: &[u8]) -> u32 {
+    u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+}
+
+impl SqliteFile {
+    pub(crate) fn open(path: &Path, options: &Options) -> Result<Self> {
+        let metadata = std::fs::symlink_metadata(path)
+            .map_err(|e| corrupt(format!("cannot open source: {e}")))?;
+        if !metadata.is_file() {
+            return Err(corrupt("source must be a regular file"));
+        }
+        for suffix in ["-wal", "-journal"] {
+            let pending = sidecar(path, suffix);
+            if let Ok(meta) = std::fs::symlink_metadata(&pending) {
+                if meta.is_file() && meta.len() > 0 {
+                    return Err(corrupt(format!(
+                        "source has a pending {suffix} sidecar; close SQLite cleanly or checkpoint it first"
+                    )));
+                }
+            }
+        }
+        let mut file = File::open(path).map_err(|e| corrupt(format!("cannot open source: {e}")))?;
+        let length = file.metadata().map_err(|e| corrupt(e.to_string()))?.len();
+        let mut header = [0u8; 100];
+        if length < 100 || file.read_exact(&mut header).is_err() {
+            return Err(corrupt("truncated source header"));
+        }
+        if &header[..16] != MAGIC {
+            return Err(corrupt("invalid SQLite header"));
+        }
+        let raw_page = be_u16(&header[16..18]);
+        let page_size = if raw_page == 1 {
+            65536
+        } else {
+            raw_page as usize
+        };
+        if !(512..=65536).contains(&page_size) || !page_size.is_power_of_two() {
+            return Err(corrupt("invalid SQLite page size"));
+        }
+        let reserved = header[20] as usize;
+        if reserved >= page_size || page_size - reserved < 480 {
+            return Err(corrupt("invalid SQLite reserved page bytes"));
+        }
+        if header[21] != 64 || header[22] != 32 || header[23] != 32 {
+            return Err(corrupt("unsupported SQLite format version"));
+        }
+        // Legacy (1) and rollback/WAL (2) read versions both store all live
+        // pages in the main file once no hot journal or WAL sidecar remains.
+        if !matches!(header[18], 1 | 2) || !matches!(header[19], 1 | 2) {
+            return Err(corrupt("unsupported SQLite file format version"));
+        }
+        let encoding = be_u32(&header[56..60]);
+        if !matches!(encoding, 1..=3) {
+            return Err(corrupt("unsupported SQLite text encoding"));
+        }
+        let usable = page_size - reserved;
+        let pages = u32::try_from(length / page_size as u64)
+            .map_err(|_| corrupt("SQLite file exceeds the supported page count"))?;
+        if pages == 0 {
+            return Err(corrupt("SQLite file has no complete page"));
+        }
+        Ok(Self {
+            file: RefCell::new(file),
+            page_size,
+            usable,
+            encoding,
+            pages,
+            max_payload: options.pager_options.max_value_bytes,
+        })
+    }
+
+    fn page(&self, number: u32) -> Result<Vec<u8>> {
+        if number == 0 || number > self.pages {
+            return Err(corrupt(format!("page {number} is out of range")));
+        }
+        let offset = (number as u64 - 1)
+            .checked_mul(self.page_size as u64)
+            .ok_or_else(|| corrupt("page offset overflow"))?;
+        let mut page = vec![0; self.page_size];
+        let mut file = self.file.borrow_mut();
+        file.seek(SeekFrom::Start(offset))
+            .and_then(|_| file.read_exact(&mut page))
+            .map_err(|_| corrupt(format!("page {number} is truncated")))?;
+        Ok(page)
+    }
+
+    fn tree_header(&self, page: &[u8], number: u32) -> Result<TreeHeader> {
+        let base = if number == 1 { 100 } else { 0 };
+        if base + 8 > self.usable || page.len() != self.page_size {
+            return Err(corrupt("invalid page layout"));
+        }
+        let kind = page[base];
+        let cells = be_u16(&page[base + 3..base + 5]) as usize;
+        let header_len = match kind {
+            0x05 => 12,
+            0x0d => 8,
+            0x02 | 0x0a => {
+                return Err(corrupt(format!(
+                    "page {number} is an index b-tree (WITHOUT ROWID tables are not supported)"
+                )))
+            }
+            _ => return Err(corrupt(format!("page {number} has unknown b-tree kind"))),
+        };
+        if base + header_len > self.usable {
+            return Err(corrupt("b-tree header exceeds page"));
+        }
+        let ptr_start = base + header_len;
+        let ptr_end = ptr_start
+            .checked_add(
+                cells
+                    .checked_mul(2)
+                    .ok_or_else(|| corrupt("cell count overflow"))?,
+            )
+            .ok_or_else(|| corrupt("cell count overflow"))?;
+        if ptr_end > self.usable {
+            return Err(corrupt("cell pointer array exceeds page"));
+        }
+        let mut offsets = Vec::with_capacity(cells);
+        for i in 0..cells {
+            let at = ptr_start + i * 2;
+            let offset = be_u16(&page[at..at + 2]) as usize;
+            if offset < ptr_end || offset >= self.usable {
+                return Err(corrupt("cell pointer is outside the page"));
+            }
+            offsets.push(offset);
+        }
+        let rightmost = if kind == 0x05 {
+            be_u32(&page[base + 8..base + 12])
+        } else {
+            0
+        };
+        Ok(TreeHeader {
+            kind,
+            offsets,
+            rightmost,
+        })
+    }
+
+    fn check_table_root(&self, page: u32) -> Result<()> {
+        let bytes = self.page(page)?;
+        // tree_header rejects index b-trees with a WITHOUT ROWID message.
+        self.tree_header(&bytes, page)?;
+        Ok(())
+    }
+
+    fn varint(bytes: &[u8], at: usize, end: usize) -> Result<(u64, usize)> {
+        let mut value = 0u64;
+        for i in 0..9 {
+            if at + i >= end {
+                return Err(corrupt("truncated varint"));
+            }
+            let byte = bytes[at + i];
+            if i == 8 {
+                return Ok(((value << 8) | byte as u64, at + 9));
+            }
+            value = (value << 7) | (byte & 0x7f) as u64;
+            if byte & 0x80 == 0 {
+                return Ok((value, at + i + 1));
+            }
+        }
+        Err(corrupt("invalid varint"))
+    }
+
+    fn leaf_cell(&self, page: &[u8], offset: usize) -> Result<(i64, Vec<u8>)> {
+        let mut at = offset;
+        let (total, next) = Self::varint(page, at, self.usable)?;
+        at = next;
+        let (rowid, next) = Self::varint(page, at, self.usable)?;
+        at = next;
+        let total = usize::try_from(total).map_err(|_| corrupt("record size overflow"))?;
+        if total > self.max_payload {
+            return Err(corrupt(
+                "record payload exceeds the configured maximum value size",
+            ));
+        }
+        let usable = self.usable;
+        let x = usable as i64 - 35;
+        let m = ((usable as i64 - 12) * 32 / 255) - 23;
+        let local = if total as i64 <= x {
+            total
+        } else {
+            let k = m + ((total as i64 - m) % (usable as i64 - 4));
+            if k <= x {
+                k as usize
+            } else {
+                m as usize
+            }
+        };
+        let overflow = total > local;
+        let needed = local + if overflow { 4 } else { 0 };
+        if at + needed > usable {
+            return Err(corrupt("cell payload exceeds page"));
+        }
+        let mut payload = Vec::with_capacity(total);
+        payload.extend_from_slice(&page[at..at + local]);
+        if overflow {
+            let mut next_page = be_u32(&page[at + local..at + local + 4]);
+            let chunk = usable - 4;
+            let mut remaining = total - local;
+            let mut guard = 0usize;
+            while remaining > 0 {
+                if next_page == 0 {
+                    return Err(corrupt("truncated overflow chain"));
+                }
+                guard += 1;
+                if guard > self.pages as usize {
+                    return Err(corrupt("overflow chain cycle"));
+                }
+                let overflow_page = self.page(next_page)?;
+                let take = remaining.min(chunk);
+                payload.extend_from_slice(&overflow_page[4..4 + take]);
+                remaining -= take;
+                next_page = be_u32(&overflow_page[0..4]);
+            }
+            if next_page != 0 {
+                return Err(corrupt("overflow chain continues past record payload"));
+            }
+        }
+        Ok((rowid as i64, payload))
+    }
+
+    #[allow(clippy::manual_is_multiple_of, clippy::chunks_exact_to_as_chunks)]
+    fn decode_text(&self, bytes: &[u8]) -> Result<String> {
+        match self.encoding {
+            1 => String::from_utf8(bytes.to_vec()).map_err(|_| corrupt("invalid UTF-8 text")),
+            2 | 3 => {
+                if bytes.len() % 2 != 0 {
+                    return Err(corrupt("odd UTF-16 text length"));
+                }
+                let little = self.encoding == 2;
+                let units = bytes.chunks_exact(2).map(|pair| {
+                    if little {
+                        u16::from_le_bytes([pair[0], pair[1]])
+                    } else {
+                        u16::from_be_bytes([pair[0], pair[1]])
+                    }
+                });
+                let mut text = String::new();
+                for unit in char::decode_utf16(units) {
+                    text.push(unit.map_err(|_| corrupt("invalid UTF-16 text"))?);
+                }
+                Ok(text)
+            }
+            _ => Err(corrupt("unsupported SQLite text encoding")),
+        }
+    }
+
+    fn decode_record(&self, payload: &[u8]) -> Result<Vec<Value>> {
+        let (header_size, mut at) = Self::varint(payload, 0, payload.len())?;
+        let header_size =
+            usize::try_from(header_size).map_err(|_| corrupt("record header overflow"))?;
+        if header_size < at || header_size > payload.len() {
+            return Err(corrupt("invalid record header size"));
+        }
+        let mut serials = Vec::new();
+        while at < header_size {
+            let (serial, next) = Self::varint(payload, at, header_size)?;
+            at = next;
+            serials.push(serial);
+            if serials.len() > payload.len() {
+                return Err(corrupt("too many record fields"));
+            }
+        }
+        let mut body = header_size;
+        let mut values = Vec::with_capacity(serials.len());
+        for serial in serials {
+            let value = match serial {
+                0 => Value::Null,
+                1..=6 => {
+                    let width = match serial {
+                        1 => 1,
+                        2 => 2,
+                        3 => 3,
+                        4 => 4,
+                        5 => 6,
+                        _ => 8,
+                    };
+                    let bytes = payload
+                        .get(body..body + width)
+                        .ok_or_else(|| corrupt("truncated record integer"))?;
+                    body += width;
+                    let mut value = if bytes[0] & 0x80 != 0 { -1i64 } else { 0 };
+                    for &byte in bytes {
+                        value = (value << 8) | byte as i64;
+                    }
+                    Value::Integer(value)
+                }
+                7 => {
+                    let bytes = payload
+                        .get(body..body + 8)
+                        .ok_or_else(|| corrupt("truncated record real"))?;
+                    body += 8;
+                    let mut raw = [0u8; 8];
+                    raw.copy_from_slice(bytes);
+                    Value::Real(f64::from_be_bytes(raw))
+                }
+                8 => Value::Integer(0),
+                9 => Value::Integer(1),
+                10 | 11 => return Err(corrupt("reserved record serial type")),
+                n if n >= 12 && n % 2 == 0 => {
+                    let len = usize::try_from((n - 12) / 2)
+                        .map_err(|_| corrupt("record blob length overflow"))?;
+                    let bytes = payload
+                        .get(body..body + len)
+                        .ok_or_else(|| corrupt("truncated record blob"))?;
+                    body += len;
+                    Value::Blob(bytes.to_vec())
+                }
+                n => {
+                    let len = usize::try_from((n - 13) / 2)
+                        .map_err(|_| corrupt("record text length overflow"))?;
+                    let bytes = payload
+                        .get(body..body + len)
+                        .ok_or_else(|| corrupt("truncated record text"))?;
+                    body += len;
+                    Value::Text(self.decode_text(bytes)?)
+                }
+            };
+            values.push(value);
+        }
+        if body != payload.len() {
+            return Err(corrupt("record payload length mismatch"));
+        }
+        Ok(values)
+    }
+}
+
+struct TreeHeader {
+    kind: u8,
+    offsets: Vec<usize>,
+    rightmost: u32,
+}
+
+struct Frame {
+    page: Vec<u8>,
+    cells: Vec<usize>,
+    next: usize,
+    rightmost: u32,
+}
+
+struct Leaf {
+    page: Vec<u8>,
+    cells: Vec<usize>,
+    next: usize,
+}
+
+/// Depth-first table b-tree cursor yielding `(rowid, payload)` in rowid order.
+pub(crate) struct Cursor<'a> {
+    file: &'a SqliteFile,
+    stack: Vec<Frame>,
+    leaf: Option<Leaf>,
+}
+
+impl<'a> Cursor<'a> {
+    pub(crate) fn new(file: &'a SqliteFile, root: u32) -> Result<Self> {
+        let mut cursor = Self {
+            file,
+            stack: Vec::new(),
+            leaf: None,
+        };
+        cursor.descend(root)?;
+        Ok(cursor)
+    }
+
+    fn child(page: &[u8], offset: usize) -> Result<u32> {
+        let bytes = page
+            .get(offset..offset + 4)
+            .ok_or_else(|| corrupt("interior cell outside page"))?;
+        Ok(be_u32(bytes))
+    }
+
+    fn descend(&mut self, mut page_no: u32) -> Result<()> {
+        loop {
+            if page_no == 0 {
+                return Err(corrupt("b-tree child page is zero"));
+            }
+            let page = self.file.page(page_no)?;
+            let header = self.file.tree_header(&page, page_no)?;
+            if header.kind == 0x0d {
+                self.leaf = Some(Leaf {
+                    page,
+                    cells: header.offsets,
+                    next: 0,
+                });
+                return Ok(());
+            }
+            let rightmost = header.rightmost;
+            if rightmost == 0 {
+                return Err(corrupt("interior page has no rightmost child"));
+            }
+            match header.offsets.first().copied() {
+                Some(offset) => {
+                    let child = Self::child(&page, offset)?;
+                    self.stack.push(Frame {
+                        page,
+                        cells: header.offsets,
+                        next: 1,
+                        rightmost,
+                    });
+                    if self.stack.len() > 64 {
+                        return Err(corrupt("b-tree depth exceeds 64"));
+                    }
+                    page_no = child;
+                }
+                None => page_no = rightmost,
+            }
+        }
+    }
+
+    fn advance(&mut self) -> Result<()> {
+        while let Some(frame) = self.stack.last_mut() {
+            let child = if frame.next < frame.cells.len() {
+                let offset = frame.cells[frame.next];
+                frame.next += 1;
+                Self::child(&frame.page, offset)?
+            } else {
+                let rightmost = frame.rightmost;
+                self.stack.pop();
+                rightmost
+            };
+            self.descend(child)?;
+            if self.leaf.is_some() {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn next_row(&mut self) -> Result<Option<(i64, Vec<u8>)>> {
+        loop {
+            if let Some(leaf) = self.leaf.as_mut() {
+                if leaf.next < leaf.cells.len() {
+                    let offset = leaf.cells[leaf.next];
+                    leaf.next += 1;
+                    let row = self.file.leaf_cell(&leaf.page, offset)?;
+                    return Ok(Some(row));
+                }
+                self.leaf = None;
+            }
+            self.advance()?;
+            if self.leaf.is_none() {
+                return Ok(None);
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+struct SchemaEntry {
+    kind: String,
+    name: String,
+    root: u32,
+    sql: Option<String>,
+}
+
+struct TableImport {
+    entry: SchemaEntry,
+    rowid_alias: Option<usize>,
+    autoincrement: bool,
+}
+
+fn parse_schema_sql(sql: &str, what: &str) -> Result<Vec<Statement>> {
+    crate::parser::parse_statements(sql).map_err(|e| {
+        Error::new(
+            ErrorKind::Sql,
+            format!("SQLite {what} uses unsupported SQL: {}", e.message),
+        )
+    })
+}
+
+fn primary_key_columns(
+    columns: &[crate::ast::ColumnDef],
+    constraints: &[TableConstraint],
+) -> Vec<usize> {
+    let mut keys: Vec<usize> = columns
+        .iter()
+        .enumerate()
+        .filter(|(_, column)| column.primary_key)
+        .map(|(index, _)| index)
+        .collect();
+    let add = |names: &[String], keys: &mut Vec<usize>| {
+        for name in names {
+            if let Some(index) = columns
+                .iter()
+                .position(|column| column.name.eq_ignore_ascii_case(name))
+            {
+                if !keys.contains(&index) {
+                    keys.push(index);
+                }
+            }
+        }
+    };
+    fn visit(constraint: &TableConstraint, names: &mut dyn FnMut(&[String])) {
+        match constraint {
+            TableConstraint::PrimaryKey { columns } => names(columns),
+            TableConstraint::Named { constraint, .. } => visit(constraint, names),
+            _ => {}
+        }
+    }
+    for constraint in constraints {
+        let mut names = Vec::new();
+        visit(constraint, &mut |columns| {
+            names.extend(columns.iter().cloned())
+        });
+        add(&names, &mut keys);
+    }
+    keys
+}
+
+/// Locate a single-column INTEGER primary key, which SQLite stores as NULL in
+/// records and exposes through the hidden rowid.
+fn rowid_alias(statement: &Statement) -> Result<(Option<usize>, bool)> {
+    let (columns, constraints) = match statement {
+        Statement::CreateTable { columns, .. } => (columns, &[][..]),
+        Statement::CreateConstrainedTable {
+            columns,
+            constraints,
+            ..
+        } => (columns, constraints.as_slice()),
+        _ => return Err(corrupt("schema entry is not a CREATE TABLE statement")),
+    };
+    let keys = primary_key_columns(columns, constraints);
+    let alias = if keys.len() == 1 && columns[keys[0]].data_type == DataType::Integer {
+        Some(keys[0])
+    } else {
+        None
+    };
+    let autoincrement = columns.iter().any(|column| column.autoincrement);
+    Ok((alias, autoincrement))
+}
+
+/// Import a SQLite 3 database source into the active migration transaction.
+/// Returns a nonzero sequence when anything was imported.
+pub(crate) fn import(path: &Path, db: &mut Database, options: &Options) -> Result<u64> {
+    let reader = SqliteFile::open(path, options)?;
+    let schema_limit = options.max_wal_payload_bytes;
+
+    let mut entries = Vec::new();
+    let mut sequence_root = None;
+    let mut schema_bytes = 0usize;
+    {
+        let mut cursor = Cursor::new(&reader, 1)?;
+        while let Some((_, payload)) = cursor.next_row()? {
+            let values = reader.decode_record(&payload)?;
+            if values.len() != 5 {
+                return Err(corrupt("unexpected sqlite_schema row width"));
+            }
+            let text = |index: usize| -> Result<String> {
+                match &values[index] {
+                    Value::Text(text) => Ok(text.clone()),
+                    _ => Err(corrupt("sqlite_schema text column has a non-text value")),
+                }
+            };
+            let kind = text(0)?;
+            let name = text(1)?;
+            let root = match &values[3] {
+                Value::Integer(root) if *root >= 0 => {
+                    u32::try_from(*root).map_err(|_| corrupt("sqlite_schema root page overflow"))?
+                }
+                _ => return Err(corrupt("sqlite_schema rootpage is not an integer")),
+            };
+            let sql = match &values[4] {
+                Value::Text(sql) => Some(sql.clone()),
+                Value::Null => None,
+                _ => return Err(corrupt("sqlite_schema sql column has an invalid value")),
+            };
+            if name.eq_ignore_ascii_case("sqlite_sequence") && kind == "table" {
+                sequence_root = Some(root);
+                continue;
+            }
+            if name.starts_with("sqlite_") {
+                continue;
+            }
+            match kind.as_str() {
+                "table" => {
+                    let sql = sql.ok_or_else(|| corrupt("table has no CREATE statement"))?;
+                    if root == 0
+                        || sql
+                            .trim_start()
+                            .to_ascii_lowercase()
+                            .starts_with("create virtual table")
+                    {
+                        return Err(Error::new(
+                            ErrorKind::Sql,
+                            format!("SQLite virtual table '{name}' is not supported"),
+                        ));
+                    }
+                    schema_bytes = schema_bytes
+                        .checked_add(sql.len())
+                        .filter(|total| *total <= schema_limit)
+                        .ok_or_else(|| corrupt("SQLite schema exceeds the metadata bound"))?;
+                    entries.push(SchemaEntry {
+                        kind,
+                        name,
+                        root,
+                        sql: Some(sql),
+                    });
+                }
+                "index" => {
+                    let Some(sql) = sql else {
+                        continue; // sqlite_autoindex_*: rebuilt by constraints
+                    };
+                    schema_bytes = schema_bytes
+                        .checked_add(sql.len())
+                        .filter(|total| *total <= schema_limit)
+                        .ok_or_else(|| corrupt("SQLite schema exceeds the metadata bound"))?;
+                    entries.push(SchemaEntry {
+                        kind,
+                        name,
+                        root,
+                        sql: Some(sql),
+                    });
+                }
+                "view" | "trigger" => {
+                    let sql = sql.ok_or_else(|| corrupt("schema object has no definition"))?;
+                    schema_bytes = schema_bytes
+                        .checked_add(sql.len())
+                        .filter(|total| *total <= schema_limit)
+                        .ok_or_else(|| corrupt("SQLite schema exceeds the metadata bound"))?;
+                    entries.push(SchemaEntry {
+                        kind,
+                        name,
+                        root,
+                        sql: Some(sql),
+                    });
+                }
+                other => {
+                    return Err(corrupt(format!("unknown sqlite_schema kind '{other}'")));
+                }
+            }
+        }
+    }
+
+    // sqlite_sequence keeps AUTOINCREMENT counters, which SQLite preserves
+    // even after the largest rows are deleted.
+    let mut sequences = BTreeMap::new();
+    if let Some(root) = sequence_root {
+        let mut cursor = Cursor::new(&reader, root)?;
+        while let Some((_, payload)) = cursor.next_row()? {
+            let values = reader.decode_record(&payload)?;
+            if values.len() == 2 {
+                if let (Value::Text(name), Value::Integer(seq)) = (&values[0], &values[1]) {
+                    sequences.insert(name.to_ascii_lowercase(), *seq);
+                }
+            }
+        }
+    }
+
+    let table_entries: Vec<SchemaEntry> = entries
+        .iter()
+        .filter(|entry| entry.kind == "table")
+        .cloned()
+        .collect();
+    let mut tables: Vec<TableImport> = Vec::with_capacity(table_entries.len());
+    let mut pending = table_entries.clone();
+    let mut last_error = None;
+    while !pending.is_empty() {
+        let mut next = Vec::new();
+        let mut progress = false;
+        for entry in pending {
+            reader.check_table_root(entry.root)?;
+            let sql = entry.sql.as_deref().unwrap_or_default();
+            let what = format!("table '{}'", entry.name);
+            let mut statements = parse_schema_sql(sql, &what)?;
+            if statements.len() != 1 {
+                return Err(corrupt(format!(
+                    "SQLite table '{}' has an unexpected statement count",
+                    entry.name
+                )));
+            }
+            let statement = statements.remove(0);
+            match &statement {
+                Statement::CreateTable { name, .. }
+                | Statement::CreateConstrainedTable { name, .. } => {
+                    if !name.eq_ignore_ascii_case(&entry.name) {
+                        return Err(corrupt(format!(
+                            "SQLite table '{}' definition names '{}'",
+                            entry.name, name
+                        )));
+                    }
+                }
+                _ => {
+                    return Err(corrupt(format!(
+                        "SQLite table '{}' is not a CREATE TABLE statement",
+                        entry.name
+                    )))
+                }
+            }
+            let (rowid_alias, autoincrement) = rowid_alias(&statement)?;
+            match db.execute(&statement) {
+                Ok(_) => {
+                    progress = true;
+                    tables.push(TableImport {
+                        entry,
+                        rowid_alias,
+                        autoincrement,
+                    });
+                }
+                Err(error) if error.message.contains("no such table") => {
+                    last_error = Some(error);
+                    next.push(entry);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        if !progress {
+            return Err(last_error.unwrap_or_else(|| corrupt("cannot order SQLite tables")));
+        }
+        pending = next;
+    }
+
+    for table in &tables {
+        let name = &table.entry.name;
+        let columns = db
+            .tx
+            .as_ref()
+            .ok_or_else(|| corrupt("missing migration transaction"))?
+            .state
+            .catalog
+            .get_table(name)?
+            .columns
+            .clone();
+        let mut cursor = Cursor::new(&reader, table.entry.root)?;
+        let file = &reader;
+        let alias = table.rowid_alias;
+        let row_columns = columns.clone();
+        let max_id = std::rc::Rc::new(std::cell::Cell::new(i64::MIN));
+        let seen_max = max_id.clone();
+        let mut failed = false;
+        let rows = std::iter::from_fn(move || {
+            if failed {
+                return None;
+            }
+            match cursor.next_row() {
+                Ok(Some((rowid, payload))) => {
+                    let result = (|| -> crate::Result<Row> {
+                        let values = file.decode_record(&payload).map_err(sql_error)?;
+                        if values.len() > row_columns.len() {
+                            return Err(sql_error(format!(
+                                "SQLite table '{name}' row has more values than columns"
+                            )));
+                        }
+                        let mut row = vec![Value::Null; row_columns.len()];
+                        for (index, column) in row_columns.iter().enumerate() {
+                            row[index] = match values.get(index) {
+                                Some(value) => value.clone(),
+                                None => column.default.clone().unwrap_or(Value::Null),
+                            };
+                        }
+                        if let Some(alias) = alias {
+                            if row[alias].is_null() {
+                                row[alias] = Value::Integer(rowid);
+                            }
+                        }
+                        if let Some(Value::Integer(id)) = row.get(alias.unwrap_or(usize::MAX)) {
+                            if *id > seen_max.get() {
+                                seen_max.set(*id);
+                            }
+                        }
+                        Ok(row)
+                    })();
+                    if result.is_err() {
+                        failed = true;
+                    }
+                    Some(result)
+                }
+                Ok(None) => None,
+                Err(error) => {
+                    failed = true;
+                    Some(Err(sql_error(error)))
+                }
+            }
+        });
+        db.bulk_insert(name, &[], rows)?;
+        if table.autoincrement {
+            if let Some(tx) = db.tx.as_mut() {
+                let base = sequences
+                    .get(&name.to_ascii_lowercase())
+                    .copied()
+                    .unwrap_or(0)
+                    .max(max_id.get().max(0));
+                tx.state.metadata.insert(
+                    format!("autoinc:{}", name.to_ascii_lowercase()),
+                    base.to_le_bytes().to_vec(),
+                );
+            }
+        }
+    }
+
+    // Indexes and views can run in schema order; triggers are created last so
+    // imported rows do not fire them.
+    for entry in entries
+        .iter()
+        .filter(|entry| entry.kind == "index" || entry.kind == "view")
+    {
+        replay(entry, db)?;
+    }
+    for entry in entries.iter().filter(|entry| entry.kind == "trigger") {
+        replay(entry, db)?;
+    }
+    Ok(if entries.is_empty() { 0 } else { 1 })
+}
+
+fn replay(entry: &SchemaEntry, db: &mut Database) -> Result<()> {
+    let sql = entry.sql.as_deref().unwrap_or_default();
+    let what = format!("{} '{}'", entry.kind, entry.name);
+    for mut statement in parse_schema_sql(sql, &what)? {
+        if entry.kind == "view" {
+            // SQLite names a view column `name` for a qualified `t.name`
+            // projection; alias such projections so the imported view matches.
+            if let Statement::CreateView { columns, query, .. } = &mut statement {
+                if columns.is_empty() {
+                    unqualify_view_columns(query);
+                }
+            }
+        }
+        db.execute(&statement)?;
+    }
+    Ok(())
+}
+
+fn unqualify_view_columns(statement: &mut Statement) {
+    use crate::ast::SelectItem;
+    match statement {
+        Statement::Derived(inner) => unqualify_view_columns(inner),
+        Statement::With { body, .. } | Statement::WithRecursive { body, .. } => {
+            unqualify_view_columns(body)
+        }
+        Statement::Select(select) => {
+            for projection in &mut select.projections {
+                if let SelectItem::Expr {
+                    expr:
+                        Expr::Column {
+                            table: Some(_),
+                            name,
+                        },
+                    alias,
+                } = projection
+                {
+                    if alias.is_none() {
+                        *alias = Some(name.clone());
+                    }
+                }
+            }
+        }
+        Statement::CompoundSelect(compound) => {
+            for operand in &mut compound.operands {
+                for projection in &mut operand.projections {
+                    if let SelectItem::Expr {
+                        expr:
+                            Expr::Column {
+                                table: Some(_),
+                                name,
+                            },
+                        alias,
+                    } = projection
+                    {
+                        if alias.is_none() {
+                            *alias = Some(name.clone());
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}

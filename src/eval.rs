@@ -2,10 +2,12 @@
 
 use crate::params::Bindings;
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::rc::Rc;
 
-use crate::ast::{BinaryOp, Expr, UnaryOp};
+use crate::ast::{
+    BinaryOp, Expr, UnaryOp, WindowExpr, WindowFrame, WindowFrameBound, WindowFrameUnits,
+};
 use crate::error::{Error, Result};
 use crate::value::Value;
 
@@ -194,6 +196,494 @@ pub fn contains_aggregate(expr: &Expr) -> bool {
     }
 }
 
+/// Validate window function syntax without evaluating any argument.
+pub(crate) fn validate_window_function(
+    name: &str,
+    arity: usize,
+    distinct: bool,
+    star: bool,
+) -> Result<()> {
+    let lower = name.to_ascii_lowercase();
+    if distinct {
+        return Err(Error::new("DISTINCT is not supported in window functions"));
+    }
+    let valid = match lower.as_str() {
+        "row_number" | "rank" | "dense_rank" => arity == 0 && !star,
+        "count" => arity == 1,
+        "sum" | "avg" | "min" | "max" => arity == 1 && !star,
+        _ => {
+            return Err(Error::new(format!(
+                "unknown or unsupported window function: {name}"
+            )))
+        }
+    };
+    if valid {
+        Ok(())
+    } else {
+        Err(Error::new(format!(
+            "invalid argument count for window function {lower}()"
+        )))
+    }
+}
+
+/// Whether an expression contains a window function anywhere inside it.
+pub(crate) fn contains_window(expr: &Expr) -> bool {
+    if matches!(expr, Expr::Window(_)) {
+        return true;
+    }
+    crate::validate::children(expr)
+        .into_iter()
+        .any(contains_window)
+}
+
+/// Replace each window call with a lookup column `__rusql_window.wN` and
+/// collect the calls in slot order.
+pub(crate) fn extract_windows(expr: &Expr, windows: &mut Vec<WindowExpr>) -> Expr {
+    fn walk(expr: &Expr, windows: &mut Vec<WindowExpr>) -> Expr {
+        if let Expr::Window(window) = expr {
+            let slot = windows.len();
+            windows.push(window.as_ref().clone());
+            return Expr::Column {
+                table: Some("__rusql_window".into()),
+                name: format!("w{slot}"),
+            };
+        }
+        match expr {
+            Expr::Unary { op, expr } => Expr::Unary {
+                op: *op,
+                expr: Box::new(walk(expr, windows)),
+            },
+            Expr::Binary { left, op, right } => Expr::Binary {
+                left: Box::new(walk(left, windows)),
+                op: *op,
+                right: Box::new(walk(right, windows)),
+            },
+            Expr::IsNull { expr, negated } => Expr::IsNull {
+                expr: Box::new(walk(expr, windows)),
+                negated: *negated,
+            },
+            Expr::Cast { expr, to } => Expr::Cast {
+                expr: Box::new(walk(expr, windows)),
+                to: *to,
+            },
+            Expr::Between {
+                expr,
+                low,
+                high,
+                negated,
+            } => Expr::Between {
+                expr: Box::new(walk(expr, windows)),
+                low: Box::new(walk(low, windows)),
+                high: Box::new(walk(high, windows)),
+                negated: *negated,
+            },
+            Expr::InList {
+                expr,
+                list,
+                negated,
+            } => Expr::InList {
+                expr: Box::new(walk(expr, windows)),
+                list: list.iter().map(|e| walk(e, windows)).collect(),
+                negated: *negated,
+            },
+            Expr::Like {
+                expr,
+                pattern,
+                negated,
+            } => Expr::Like {
+                expr: Box::new(walk(expr, windows)),
+                pattern: Box::new(walk(pattern, windows)),
+                negated: *negated,
+            },
+            Expr::Case {
+                operand,
+                branches,
+                else_expr,
+            } => Expr::Case {
+                operand: operand.as_ref().map(|e| Box::new(walk(e, windows))),
+                branches: branches
+                    .iter()
+                    .map(|(a, b)| (walk(a, windows), walk(b, windows)))
+                    .collect(),
+                else_expr: else_expr.as_ref().map(|e| Box::new(walk(e, windows))),
+            },
+            Expr::Function {
+                name,
+                args,
+                distinct,
+            } => Expr::Function {
+                name: name.clone(),
+                args: args.iter().map(|a| walk(a, windows)).collect(),
+                distinct: *distinct,
+            },
+            other => other.clone(),
+        }
+    }
+    walk(expr, windows)
+}
+
+/// Evaluated inputs for one row of a window calculation.
+pub(crate) struct WindowInput {
+    pub partition: Vec<Value>,
+    pub order: Vec<Value>,
+    pub args: Vec<Value>,
+}
+
+struct WindowAcc {
+    name: String,
+    count: i64,
+    sum: Value,
+    real_sum: f64,
+    best: Option<Value>,
+}
+impl WindowAcc {
+    fn new(name: &str) -> Self {
+        Self {
+            name: name.to_string(),
+            count: 0,
+            sum: Value::Integer(0),
+            real_sum: 0.0,
+            best: None,
+        }
+    }
+    fn add(&mut self, input: &WindowInput, star: bool) -> Result<()> {
+        if star {
+            self.count = self
+                .count
+                .checked_add(1)
+                .ok_or_else(|| Error::new("COUNT overflow"))?;
+            return Ok(());
+        }
+        let value = &input.args[0];
+        if value.is_null() {
+            return Ok(());
+        }
+        self.count = self
+            .count
+            .checked_add(1)
+            .ok_or_else(|| Error::new("COUNT overflow"))?;
+        match self.name.as_str() {
+            "sum" => self.sum = add_values(&self.sum, value)?,
+            "avg" => {
+                self.real_sum += value
+                    .as_f64()
+                    .ok_or_else(|| Error::new("avg() requires numeric values"))?
+            }
+            "min" if self.best.as_ref().is_none_or(|best| value < best) => {
+                self.best = Some(value.clone());
+            }
+            "max" if self.best.as_ref().is_none_or(|best| value > best) => {
+                self.best = Some(value.clone());
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    fn finish(&self) -> Value {
+        match self.name.as_str() {
+            "count" => Value::Integer(self.count),
+            "sum" if self.count > 0 => self.sum.clone(),
+            "avg" if self.count > 0 => Value::Real(self.real_sum / self.count as f64),
+            "min" | "max" => self.best.clone().unwrap_or(Value::Null),
+            _ => Value::Null,
+        }
+    }
+}
+
+/// Check a window frame once at plan time, before any row is read.
+pub(crate) fn validate_window_frame(window: &WindowExpr) -> Result<()> {
+    let Some(frame) = &window.frame else {
+        return Ok(());
+    };
+    let has_offset = matches!(
+        frame.start,
+        WindowFrameBound::Preceding(_) | WindowFrameBound::Following(_)
+    ) || matches!(
+        frame.end,
+        WindowFrameBound::Preceding(_) | WindowFrameBound::Following(_)
+    );
+    if frame.units == WindowFrameUnits::Range && has_offset && window.order_by.len() != 1 {
+        return Err(Error::new(
+            "RANGE window frame with an offset requires exactly one ORDER BY term",
+        ));
+    }
+    let rank = |bound: &WindowFrameBound| match bound {
+        WindowFrameBound::UnboundedPreceding => 0u8,
+        WindowFrameBound::Preceding(_) => 1,
+        WindowFrameBound::CurrentRow => 2,
+        WindowFrameBound::Following(_) => 3,
+        WindowFrameBound::UnboundedFollowing => 4,
+    };
+    let ordered = match (&frame.start, &frame.end) {
+        (WindowFrameBound::Preceding(a), WindowFrameBound::Preceding(b)) => a >= b,
+        (WindowFrameBound::Following(a), WindowFrameBound::Following(b)) => a <= b,
+        (WindowFrameBound::CurrentRow, WindowFrameBound::CurrentRow) => true,
+        (start, end) => rank(start) < rank(end),
+    };
+    if !ordered
+        || matches!(frame.start, WindowFrameBound::UnboundedFollowing)
+        || matches!(frame.end, WindowFrameBound::UnboundedPreceding)
+    {
+        return Err(Error::new(
+            "window frame start must not come after frame end",
+        ));
+    }
+    Ok(())
+}
+
+/// Compare one ORDER BY value with a RANGE offset bound. NULL values are peers
+/// with NULL only. DESC order negates the numeric axis so both directions use
+/// the same threshold check.
+fn range_offset_ok(
+    cand: &Value,
+    cur: &Value,
+    k: i64,
+    desc: bool,
+    preceding: bool,
+    is_start: bool,
+) -> Result<bool> {
+    if cur.is_null() {
+        return Ok(cand.is_null());
+    }
+    if cand.is_null() {
+        return Ok(false);
+    }
+    let value = cand
+        .as_f64()
+        .ok_or_else(|| Error::new("RANGE window frame offset requires numeric ORDER BY values"))?;
+    let current = cur
+        .as_f64()
+        .ok_or_else(|| Error::new("RANGE window frame offset requires numeric ORDER BY values"))?;
+    let k = k as f64;
+    let cand = if desc { -value } else { value };
+    let current = if desc { -current } else { current };
+    let threshold = if preceding { current - k } else { current + k };
+    Ok(if is_start {
+        cand >= threshold
+    } else {
+        cand <= threshold
+    })
+}
+
+/// Frame positions (inclusive) within one sorted partition for the row at
+/// `position`, or `None` when the frame is empty.
+fn frame_range(
+    window: &WindowExpr,
+    frame: &WindowFrame,
+    indices: &[usize],
+    position: usize,
+    inputs: &[WindowInput],
+) -> Result<Option<(usize, usize)>> {
+    let n = indices.len() as i128;
+    let p = position as i128;
+    match frame.units {
+        WindowFrameUnits::Rows => {
+            let start = match frame.start {
+                WindowFrameBound::UnboundedPreceding => 0,
+                WindowFrameBound::Preceding(k) => p - k as i128,
+                WindowFrameBound::CurrentRow => p,
+                WindowFrameBound::Following(k) => p + k as i128,
+                WindowFrameBound::UnboundedFollowing => n,
+            };
+            let end = match frame.end {
+                WindowFrameBound::UnboundedFollowing => n - 1,
+                WindowFrameBound::Following(k) => p + k as i128,
+                WindowFrameBound::CurrentRow => p,
+                WindowFrameBound::Preceding(k) => p - k as i128,
+                WindowFrameBound::UnboundedPreceding => -1,
+            };
+            let start = start.max(0);
+            let end = end.min(n - 1);
+            if start > end || end < 0 || start >= n {
+                Ok(None)
+            } else {
+                Ok(Some((start as usize, end as usize)))
+            }
+        }
+        WindowFrameUnits::Range => {
+            if inputs[indices[position]].order.is_empty() {
+                // Without ORDER BY every row is a peer, so all bounds collapse
+                // to the whole partition.
+                return Ok(Some((0, indices.len() - 1)));
+            }
+            let cur_key = &inputs[indices[position]].order;
+            let mut peer_start = position;
+            while peer_start > 0 && inputs[indices[peer_start - 1]].order == *cur_key {
+                peer_start -= 1;
+            }
+            let mut peer_end = position;
+            while peer_end + 1 < indices.len() && inputs[indices[peer_end + 1]].order == *cur_key {
+                peer_end += 1;
+            }
+            let desc = window.order_by.first().is_some_and(|order| order.desc);
+            let cur_value = &cur_key[0];
+            let mut start = None;
+            for j in 0..indices.len() {
+                let ok = match frame.start {
+                    WindowFrameBound::UnboundedPreceding => true,
+                    WindowFrameBound::UnboundedFollowing => false,
+                    WindowFrameBound::CurrentRow => j >= peer_start,
+                    WindowFrameBound::Preceding(k) => range_offset_ok(
+                        &inputs[indices[j]].order[0],
+                        cur_value,
+                        k,
+                        desc,
+                        true,
+                        true,
+                    )?,
+                    WindowFrameBound::Following(k) => range_offset_ok(
+                        &inputs[indices[j]].order[0],
+                        cur_value,
+                        k,
+                        desc,
+                        false,
+                        true,
+                    )?,
+                };
+                if ok {
+                    start = Some(j);
+                    break;
+                }
+            }
+            let mut end = None;
+            for j in (0..indices.len()).rev() {
+                let ok = match frame.end {
+                    WindowFrameBound::UnboundedFollowing => true,
+                    WindowFrameBound::UnboundedPreceding => false,
+                    WindowFrameBound::CurrentRow => j <= peer_end,
+                    WindowFrameBound::Preceding(k) => range_offset_ok(
+                        &inputs[indices[j]].order[0],
+                        cur_value,
+                        k,
+                        desc,
+                        true,
+                        false,
+                    )?,
+                    WindowFrameBound::Following(k) => range_offset_ok(
+                        &inputs[indices[j]].order[0],
+                        cur_value,
+                        k,
+                        desc,
+                        false,
+                        false,
+                    )?,
+                };
+                if ok {
+                    end = Some(j);
+                    break;
+                }
+            }
+            match (start, end) {
+                (Some(start), Some(end)) if start <= end => Ok(Some((start, end))),
+                _ => Ok(None),
+            }
+        }
+    }
+}
+
+/// Compute one window function for every input row. Ranking functions number
+/// rows within each partition; aggregate windows use the explicit frame when
+/// present, otherwise the whole partition (no ORDER BY) or a running RANGE
+/// frame that includes peers.
+pub(crate) fn window_column(window: &WindowExpr, inputs: &[WindowInput]) -> Result<Vec<Value>> {
+    let name = window.name.to_ascii_lowercase();
+    let star = matches!(window.args.as_slice(), [Expr::Star]);
+    let mut out = vec![Value::Null; inputs.len()];
+    let mut groups: BTreeMap<Vec<Value>, Vec<usize>> = BTreeMap::new();
+    for (index, input) in inputs.iter().enumerate() {
+        groups
+            .entry(input.partition.clone())
+            .or_default()
+            .push(index);
+    }
+    for (_, mut indices) in groups {
+        if !window.order_by.is_empty() {
+            indices.sort_by(|&a, &b| {
+                for (key, order) in window.order_by.iter().enumerate() {
+                    let cmp = inputs[a].order[key].cmp(&inputs[b].order[key]);
+                    if cmp != Ordering::Equal {
+                        return if order.desc { cmp.reverse() } else { cmp };
+                    }
+                }
+                Ordering::Equal
+            });
+        }
+        match name.as_str() {
+            "row_number" => {
+                for (position, &index) in indices.iter().enumerate() {
+                    out[index] = Value::Integer((position + 1) as i64);
+                }
+            }
+            "rank" | "dense_rank" => {
+                let mut rank = 1i64;
+                let mut dense = 1i64;
+                let mut previous: Option<&[Value]> = None;
+                for (position, &index) in indices.iter().enumerate() {
+                    let order = inputs[index].order.as_slice();
+                    if previous != Some(order) {
+                        rank = position as i64 + 1;
+                        if previous.is_some() {
+                            dense += 1;
+                        }
+                        previous = Some(order);
+                    }
+                    out[index] = Value::Integer(if name == "rank" { rank } else { dense });
+                }
+            }
+            "count" | "sum" | "avg" | "min" | "max" => {
+                if let Some(frame) = &window.frame {
+                    for position in 0..indices.len() {
+                        let mut acc = WindowAcc::new(&name);
+                        if let Some((start, end)) =
+                            frame_range(window, frame, &indices, position, inputs)?
+                        {
+                            for &index in &indices[start..=end] {
+                                acc.add(&inputs[index], star)?;
+                            }
+                        }
+                        out[indices[position]] = acc.finish();
+                    }
+                    continue;
+                }
+                let mut acc = WindowAcc::new(&name);
+                if window.order_by.is_empty() {
+                    for &index in &indices {
+                        acc.add(&inputs[index], star)?;
+                    }
+                    let value = acc.finish();
+                    for &index in &indices {
+                        out[index] = value.clone();
+                    }
+                } else {
+                    let mut start = 0;
+                    while start < indices.len() {
+                        let key = inputs[indices[start]].order.clone();
+                        let mut end = start;
+                        while end < indices.len() && inputs[indices[end]].order == key {
+                            end += 1;
+                        }
+                        for &index in &indices[start..end] {
+                            acc.add(&inputs[index], star)?;
+                        }
+                        let value = acc.finish();
+                        for &index in &indices[start..end] {
+                            out[index] = value.clone();
+                        }
+                        start = end;
+                    }
+                }
+            }
+            _ => {
+                return Err(Error::new(format!(
+                    "unknown window function: {}",
+                    window.name
+                )))
+            }
+        }
+    }
+    Ok(out)
+}
+
 pub(crate) fn eval_const_int_bound(expr: &Expr, bindings: &Bindings<'_>) -> Result<usize> {
     let v = eval_expr_bound(expr, &Scope::default(), None, bindings)?;
     match v {
@@ -249,6 +739,7 @@ pub(crate) fn eval_expr_bound(
             args,
             distinct,
         } => eval_function(name, args, *distinct, scope, group, bindings),
+        Expr::Window(_) => Err(Error::new("window function is not allowed here")),
         Expr::IsNull { expr, negated } => {
             let v = eval_expr_bound(expr, scope, group, bindings)?;
             Ok(Value::Boolean(v.is_null() != *negated))

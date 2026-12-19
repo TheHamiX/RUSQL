@@ -138,6 +138,31 @@ impl Parser {
             self.parse_select_statement()
         } else if self.match_word("with") {
             self.nested(Self::parse_with)
+        } else if self.match_word("values") {
+            self.nested(Self::parse_values_statement)
+        } else if self.match_word("pragma") {
+            self.parse_pragma()
+        } else if self.match_word("attach") {
+            self.match_word("database");
+            let path = match self.advance() {
+                Token::Str(path) => path,
+                other => {
+                    return Err(Error::new(format!(
+                        "ATTACH requires a string file name, found {}",
+                        describe(&other)
+                    )))
+                }
+            };
+            self.expect_word("as")?;
+            Ok(Statement::Attach {
+                path,
+                name: self.parse_ident()?,
+            })
+        } else if self.match_word("detach") {
+            self.match_word("database");
+            Ok(Statement::Detach {
+                name: self.parse_ident()?,
+            })
         } else if self.match_word("update") {
             self.parse_update()
         } else if self.match_word("delete") {
@@ -151,9 +176,19 @@ impl Parser {
         } else if self.match_word("commit") || self.match_word("end") {
             self.match_word("transaction");
             Ok(Statement::Commit)
+        } else if self.match_word("savepoint") {
+            Ok(Statement::Savepoint(self.parse_ident()?))
+        } else if self.match_word("release") {
+            self.match_word("savepoint");
+            Ok(Statement::ReleaseSavepoint(self.parse_ident()?))
         } else if self.match_word("rollback") {
             self.match_word("transaction");
-            Ok(Statement::Rollback)
+            if self.match_word("to") {
+                self.match_word("savepoint");
+                Ok(Statement::RollbackTo(self.parse_ident()?))
+            } else {
+                Ok(Statement::Rollback)
+            }
         } else {
             Err(Error::new(format!(
                 "unexpected token {}",
@@ -162,7 +197,156 @@ impl Parser {
         }
     }
 
+    fn parse_pragma(&mut self) -> Result<Statement> {
+        let name = match self.advance() {
+            Token::Word(w) | Token::QuotedIdent(w) => w.to_ascii_lowercase(),
+            other => {
+                return Err(Error::new(format!(
+                    "expected pragma name, found {}",
+                    describe(&other)
+                )))
+            }
+        };
+        let argument = if self.match_symbol(Sym::LParen) {
+            let value = self.parse_pragma_value()?;
+            self.expect_symbol(Sym::RParen)?;
+            Some(value)
+        } else if self.match_symbol(Sym::Eq) {
+            Some(self.parse_pragma_value()?)
+        } else {
+            None
+        };
+        Ok(Statement::Pragma { name, argument })
+    }
+
+    fn parse_pragma_value(&mut self) -> Result<Value> {
+        match self.advance() {
+            Token::Int(n) => Ok(Value::Integer(n)),
+            Token::MinIntegerMagnitude => Ok(Value::Integer(i64::MIN)),
+            Token::Real(f) => Ok(Value::Real(f)),
+            Token::Str(s) => Ok(Value::Text(s)),
+            Token::QuotedIdent(s) => Ok(Value::Text(s)),
+            Token::Word(w) => {
+                let lower = w.to_ascii_lowercase();
+                Ok(match lower.as_str() {
+                    "on" | "true" => Value::Boolean(true),
+                    "off" | "false" => Value::Boolean(false),
+                    "null" => Value::Null,
+                    _ => Value::Text(w),
+                })
+            }
+            other => Err(Error::new(format!(
+                "expected pragma value, found {}",
+                describe(&other)
+            ))),
+        }
+    }
+
+    fn parse_create_trigger(&mut self) -> Result<Statement> {
+        let if_not_exists = self.parse_if_not_exists()?;
+        let name = self.parse_ident()?;
+        if self.match_word("instead") {
+            return Err(Error::new("INSTEAD OF triggers are not supported"));
+        }
+        let timing = if self.match_word("after") {
+            TriggerTiming::After
+        } else {
+            self.match_word("before");
+            TriggerTiming::Before
+        };
+        let event = if self.match_word("insert") {
+            TriggerEvent::Insert
+        } else if self.match_word("delete") {
+            TriggerEvent::Delete
+        } else if self.match_word("update") {
+            let mut columns = Vec::new();
+            if self.match_word("of") {
+                columns.push(self.parse_ident()?);
+                while self.match_symbol(Sym::Comma) {
+                    columns.push(self.parse_ident()?);
+                }
+            }
+            TriggerEvent::Update(columns)
+        } else {
+            return Err(Error::new(format!(
+                "expected INSERT, UPDATE or DELETE in trigger, found {}",
+                describe(self.peek())
+            )));
+        };
+        self.expect_word("on")?;
+        let table = self.parse_table_name()?;
+        if self.match_word("for") {
+            self.expect_word("each")?;
+            self.expect_word("row")?;
+        }
+        let when = if self.match_word("when") {
+            Some(self.parse_expr()?)
+        } else {
+            None
+        };
+        self.expect_word("begin")?;
+        let mut body = Vec::new();
+        loop {
+            while self.match_symbol(Sym::Semicolon) {}
+            if self.match_word("end") {
+                break;
+            }
+            if self.at_end() {
+                return Err(Error::new("expected END to close trigger body"));
+            }
+            body.push(self.nested(Self::parse_statement)?);
+            if !self.match_symbol(Sym::Semicolon) && !self.peek_word("end") {
+                return Err(Error::new("expected ';' between trigger statements"));
+            }
+        }
+        if body.is_empty() {
+            return Err(Error::new("trigger body needs at least one statement"));
+        }
+        Ok(Statement::CreateTrigger {
+            name,
+            if_not_exists,
+            timing,
+            event,
+            table,
+            when,
+            body,
+        })
+    }
+
     fn parse_create(&mut self) -> Result<Statement> {
+        if self.match_word("trigger") {
+            return self.parse_create_trigger();
+        }
+        if self.match_word("view") {
+            let if_not_exists = self.parse_if_not_exists()?;
+            let name = self.parse_ident()?;
+            let mut columns = Vec::new();
+            if self.match_symbol(Sym::LParen) {
+                columns.push(self.parse_ident()?);
+                while self.match_symbol(Sym::Comma) {
+                    columns.push(self.parse_ident()?);
+                }
+                self.expect_symbol(Sym::RParen)?;
+                if columns
+                    .iter()
+                    .enumerate()
+                    .any(|(i, c)| columns[..i].iter().any(|o| o.eq_ignore_ascii_case(c)))
+                {
+                    return Err(Error::new("duplicate column in view column list"));
+                }
+                for column in &mut columns {
+                    *column = column.to_ascii_lowercase();
+                }
+            }
+            self.expect_word("as")?;
+            let query = self.nested(Self::parse_query)?;
+            return Ok(Statement::CreateView {
+                name,
+                if_not_exists,
+                columns,
+                query: Box::new(query),
+            });
+        }
         if self.match_word("table") {
             let if_not_exists = self.parse_if_not_exists()?;
             let name = self.parse_ident()?;
@@ -202,7 +386,7 @@ impl Parser {
             let if_not_exists = self.parse_if_not_exists()?;
             let name = self.parse_ident()?;
             self.expect_word("on")?;
-            let table = self.parse_ident()?;
+            let table = self.parse_table_name()?;
             self.expect_symbol(Sym::LParen)?;
             let mut columns = vec![self.parse_ident()?];
             while self.match_symbol(Sym::Comma) {
@@ -343,6 +527,7 @@ impl Parser {
             primary_key: false,
             unique: false,
             default: None,
+            autoincrement: false,
         };
         let mut constraints = Vec::new();
         loop {
@@ -398,6 +583,17 @@ impl Parser {
                 None
             } else if self.match_word("null") {
                 None
+            } else if self.match_word("autoincrement") {
+                if !def.primary_key || def.data_type != DataType::Integer {
+                    return Err(Error::new(
+                        "AUTOINCREMENT is only allowed on an INTEGER PRIMARY KEY column",
+                    ));
+                }
+                if def.autoincrement {
+                    return Err(Error::new("duplicate AUTOINCREMENT"));
+                }
+                def.autoincrement = true;
+                None
             } else {
                 break;
             };
@@ -428,21 +624,53 @@ impl Parser {
         let dt = DataType::from_name(&word)
             .ok_or_else(|| Error::new(format!("unknown data type: {word}")))?;
         if self.match_symbol(Sym::LParen) {
-            return Err(Error::new(
-                "type parameters (length, precision or scale) are not supported",
-            ));
+            // Length/precision/scale are accepted for syntax compatibility and
+            // ignored: values keep their declared storage type only.
+            match self.advance() {
+                Token::Int(n) if n >= 0 => {}
+                Token::Int(_) => {
+                    return Err(Error::new("type parameter must be a non-negative integer"))
+                }
+                other => {
+                    return Err(Error::new(format!(
+                        "type parameter must be a non-negative integer, found {}",
+                        describe(&other)
+                    )))
+                }
+            }
+            if self.match_symbol(Sym::Comma) {
+                match self.advance() {
+                    Token::Int(n) if n >= 0 => {}
+                    Token::Int(_) => {
+                        return Err(Error::new("type parameter must be a non-negative integer"))
+                    }
+                    other => {
+                        return Err(Error::new(format!(
+                            "type parameter must be a non-negative integer, found {}",
+                            describe(&other)
+                        )))
+                    }
+                }
+            }
+            self.expect_symbol(Sym::RParen)?;
         }
         Ok(dt)
     }
 
     fn parse_drop(&mut self) -> Result<Statement> {
-        let index = if self.match_word("table") {
-            false
+        let mut view = false;
+        let mut index = false;
+        let mut trigger = false;
+        if self.match_word("table") {
         } else if self.match_word("index") {
-            true
+            index = true;
+        } else if self.match_word("view") {
+            view = true;
+        } else if self.match_word("trigger") {
+            trigger = true;
         } else {
             return Err(Error::new(format!(
-                "expected 'table' or 'index', found {}",
+                "expected 'table', 'view', 'trigger' or 'index', found {}",
                 describe(self.peek())
             )));
         };
@@ -453,7 +681,11 @@ impl Parser {
             false
         };
         let name = self.parse_ident()?;
-        if index {
+        if trigger {
+            Ok(Statement::DropTrigger { name, if_exists })
+        } else if view {
+            Ok(Statement::DropView { name, if_exists })
+        } else if index {
             let table = if self.match_word("on") {
                 Some(self.parse_ident()?)
             } else {
@@ -515,7 +747,7 @@ impl Parser {
 
     fn parse_insert(&mut self) -> Result<Statement> {
         self.expect_word("into")?;
-        let table = self.parse_ident()?;
+        let table = self.parse_table_name()?;
         let mut columns = Vec::new();
         if self.match_symbol(Sym::LParen) {
             columns.push(self.parse_ident()?);
@@ -553,7 +785,7 @@ impl Parser {
     }
 
     fn parse_update(&mut self) -> Result<Statement> {
-        let table = self.parse_ident()?;
+        let table = self.parse_table_name()?;
         self.expect_word("set")?;
         let mut assignments: Vec<(String, Expr)> = Vec::new();
         loop {
@@ -573,24 +805,60 @@ impl Parser {
         } else {
             None
         };
+        let (order_by, limit, offset) = self.parse_select_tail()?;
         Ok(Statement::Update {
             table,
             assignments,
             where_clause,
+            order_by,
+            limit,
+            offset,
         })
     }
 
     fn parse_delete(&mut self) -> Result<Statement> {
         self.expect_word("from")?;
-        let table = self.parse_ident()?;
+        let table = self.parse_table_name()?;
         let where_clause = if self.match_word("where") {
             Some(self.parse_expr()?)
         } else {
             None
         };
+        let (order_by, limit, offset) = self.parse_select_tail()?;
         Ok(Statement::Delete {
             table,
             where_clause,
+            order_by,
+            limit,
+            offset,
+        })
+    }
+
+    fn parse_values_rows(&mut self) -> Result<Vec<Vec<Expr>>> {
+        let mut rows = Vec::new();
+        loop {
+            self.expect_symbol(Sym::LParen)?;
+            let mut vals = vec![self.parse_expr()?];
+            while self.match_symbol(Sym::Comma) {
+                vals.push(self.parse_expr()?);
+            }
+            self.expect_symbol(Sym::RParen)?;
+            rows.push(vals);
+            if !self.match_symbol(Sym::Comma) {
+                break;
+            }
+        }
+        Ok(rows)
+    }
+
+    fn parse_values_statement(&mut self) -> Result<Statement> {
+        let rows = self.parse_values_rows()?;
+        let (order_by, limit, offset) = self.parse_select_tail()?;
+        Ok(Statement::Values {
+            rows,
+            order_by,
+            limit,
+            offset,
         })
     }
 
@@ -611,6 +879,8 @@ impl Parser {
     fn parse_query(&mut self) -> Result<Statement> {
         if self.match_word("with") {
             self.nested(Self::parse_with)
+        } else if self.match_word("values") {
+            self.nested(Self::parse_values_statement)
         } else {
             self.expect_word("select")?;
             self.nested(Self::parse_select_statement)
@@ -618,9 +888,7 @@ impl Parser {
     }
 
     fn parse_with(&mut self) -> Result<Statement> {
-        if self.match_word("recursive") {
-            return Err(Error::new("recursive CTEs are not supported"));
-        }
+        let recursive = self.match_word("recursive");
         let mut ctes = Vec::new();
         loop {
             let name = self.parse_ident()?;
@@ -651,21 +919,51 @@ impl Parser {
             self.parse_update()?
         } else if self.match_word("delete") {
             self.parse_delete()?
+        } else if self.match_word("values") {
+            self.nested(Self::parse_values_statement)?
         } else {
             self.parse_query()?
         });
-        Ok(Statement::With { ctes, body })
+        Ok(if recursive {
+            Statement::WithRecursive { ctes, body }
+        } else {
+            Statement::With { ctes, body }
+        })
     }
 
     fn parse_select_body(&mut self) -> Result<Statement> {
         let mut operands = vec![self.parse_select_core()?];
         let mut operators = Vec::new();
-        while self.match_word("union") {
-            operators.push(if self.match_word("all") {
-                CompoundOperator::UnionAll
+        loop {
+            let operator = if self.match_word("union") {
+                if self.match_word("all") {
+                    CompoundOperator::UnionAll
+                } else {
+                    CompoundOperator::Union
+                }
+            } else if self.match_word("intersect") {
+                if self.match_word("all") {
+                    CompoundOperator::IntersectAll
+                } else if self.match_word("distinct") {
+                    return Err(Error::new("INTERSECT DISTINCT is not supported"));
+                } else {
+                    CompoundOperator::Intersect
+                }
+            } else if self.match_word("except") {
+                if self.match_word("all") {
+                    CompoundOperator::ExceptAll
+                } else if self.match_word("distinct") {
+                    return Err(Error::new("EXCEPT DISTINCT is not supported"));
+                } else {
+                    CompoundOperator::Except
+                }
             } else {
-                CompoundOperator::Union
-            });
+                break;
+            };
+            operators.push(operator);
+            if self.peek_word("with") {
+                return Err(Error::new("parenthesized compound arms are not supported"));
+            }
             self.expect_word("select")?;
             operands.push(self.parse_select_core()?);
         }
@@ -797,6 +1095,7 @@ impl Parser {
         let (name, alias) = self.parse_source()?;
         let mut joins = Vec::new();
         loop {
+            let natural = self.match_word("natural");
             let kind = if self.match_word("inner") {
                 self.expect_word("join")?;
                 JoinKind::Inner
@@ -809,29 +1108,73 @@ impl Parser {
                 JoinKind::Cross
             } else if self.match_word("join") {
                 JoinKind::Inner
+            } else if natural {
+                return Err(Error::new(format!(
+                    "expected JOIN after NATURAL, found {}",
+                    describe(self.peek())
+                )));
             } else {
                 break;
             };
+            if natural && kind == JoinKind::Cross {
+                return Err(Error::new("NATURAL CROSS JOIN is not supported"));
+            }
             let (table, alias) = self.parse_source()?;
-            let on = if kind == JoinKind::Cross {
-                None
+            let mut on = None;
+            let mut using = Vec::new();
+            if natural {
+                // The condition is derived from the shared column names.
+            } else if self.match_word("using") {
+                if kind == JoinKind::Cross {
+                    return Err(Error::new("CROSS JOIN cannot use USING"));
+                }
+                self.expect_symbol(Sym::LParen)?;
+                using.push(self.parse_ident()?);
+                while self.match_symbol(Sym::Comma) {
+                    using.push(self.parse_ident()?);
+                }
+                self.expect_symbol(Sym::RParen)?;
+                if using
+                    .iter()
+                    .enumerate()
+                    .any(|(i, c)| using[..i].iter().any(|o| o.eq_ignore_ascii_case(c)))
+                {
+                    return Err(Error::new("duplicate column in USING clause"));
+                }
+            } else if kind == JoinKind::Cross {
+                // CROSS JOIN has no condition.
             } else {
                 self.expect_word("on")?;
-                Some(self.parse_expr()?)
+                on = Some(self.parse_expr()?);
             };
             joins.push(Join {
                 kind,
                 table,
                 alias,
                 on,
+                natural,
+                using,
             });
         }
         Ok(TableRef { name, alias, joins })
     }
 
+    fn parse_table_name(&mut self) -> Result<String> {
+        let mut name = self.parse_ident()?;
+        if self.match_symbol(Sym::Dot) {
+            let table = self.parse_ident()?;
+            name = format!("{name}.{table}");
+        }
+        Ok(name)
+    }
+
     fn parse_source(&mut self) -> Result<(String, Option<String>)> {
         if !self.match_symbol(Sym::LParen) {
-            let name = self.parse_ident()?;
+            let mut name = self.parse_ident()?;
+            if self.match_symbol(Sym::Dot) {
+                let table = self.parse_table_name()?;
+                name = format!("{name}.{table}");
+            }
             return Ok((name, self.parse_optional_alias()?));
         }
         let start = self.pos;
@@ -911,6 +1254,17 @@ impl Parser {
                 Expr::Function { args, .. } => {
                     for arg in args {
                         push(arg);
+                    }
+                }
+                Expr::Window(window) => {
+                    for arg in &window.args {
+                        push(arg);
+                    }
+                    for expr in &window.partition_by {
+                        push(expr);
+                    }
+                    for order in &window.order_by {
+                        push(&order.expr);
                     }
                 }
                 Expr::Case {
@@ -1219,6 +1573,13 @@ impl Parser {
         }
         if self.match_symbol(Sym::Dot) {
             let col = self.parse_ident()?;
+            if self.match_symbol(Sym::Dot) {
+                let name = self.parse_ident()?;
+                return Ok(Expr::Column {
+                    table: Some(format!("{word}.{col}")),
+                    name,
+                });
+            }
             return Ok(Expr::Column {
                 table: Some(word),
                 name: col,
@@ -1246,11 +1607,113 @@ impl Parser {
             }
         }
         self.expect_symbol(Sym::RParen)?;
+        if self.match_word("over") {
+            return self.parse_window(name, args, distinct);
+        }
         Ok(Expr::Function {
             name,
             args,
             distinct,
         })
+    }
+
+    fn parse_window(&mut self, name: String, args: Vec<Expr>, distinct: bool) -> Result<Expr> {
+        self.expect_symbol(Sym::LParen)?;
+        let mut partition_by = Vec::new();
+        if self.match_word("partition") {
+            self.expect_word("by")?;
+            partition_by.push(self.parse_expr()?);
+            while self.match_symbol(Sym::Comma) {
+                partition_by.push(self.parse_expr()?);
+            }
+        }
+        let mut order_by = Vec::new();
+        if self.match_word("order") {
+            self.expect_word("by")?;
+            loop {
+                let expr = self.parse_expr()?;
+                let desc = if self.match_word("desc") {
+                    true
+                } else {
+                    self.match_word("asc");
+                    false
+                };
+                order_by.push(OrderBy { expr, desc });
+                if !self.match_symbol(Sym::Comma) {
+                    break;
+                }
+            }
+        }
+        let mut frame = None;
+        if self.peek_word("groups") {
+            return Err(Error::new("GROUPS window frames are not supported"));
+        }
+        if self.peek_word("rows") || self.peek_word("range") {
+            let units = if self.match_word("rows") {
+                WindowFrameUnits::Rows
+            } else {
+                self.match_word("range");
+                WindowFrameUnits::Range
+            };
+            let (start, end) = if self.match_word("between") {
+                let start = self.parse_window_bound()?;
+                self.expect_word("and")?;
+                let end = self.parse_window_bound()?;
+                (start, end)
+            } else {
+                let start = self.parse_window_bound()?;
+                (start, WindowFrameBound::CurrentRow)
+            };
+            frame = Some(WindowFrame { units, start, end });
+        }
+        self.expect_symbol(Sym::RParen)?;
+        Ok(Expr::Window(Box::new(WindowExpr {
+            name,
+            args,
+            distinct,
+            partition_by,
+            order_by,
+            frame,
+        })))
+    }
+
+    fn parse_window_bound(&mut self) -> Result<WindowFrameBound> {
+        if self.match_word("unbounded") {
+            if self.match_word("preceding") {
+                return Ok(WindowFrameBound::UnboundedPreceding);
+            }
+            if self.match_word("following") {
+                return Ok(WindowFrameBound::UnboundedFollowing);
+            }
+            return Err(Error::new(
+                "expected PRECEDING or FOLLOWING after UNBOUNDED",
+            ));
+        }
+        if self.match_word("current") {
+            self.expect_word("row")?;
+            return Ok(WindowFrameBound::CurrentRow);
+        }
+        match self.peek().clone() {
+            Token::Int(n) if n >= 0 => {
+                self.pos += 1;
+                if self.match_word("preceding") {
+                    Ok(WindowFrameBound::Preceding(n))
+                } else if self.match_word("following") {
+                    Ok(WindowFrameBound::Following(n))
+                } else {
+                    Err(Error::new(
+                        "expected PRECEDING or FOLLOWING after window frame offset",
+                    ))
+                }
+            }
+            Token::Int(_) => Err(Error::new(
+                "window frame offset must be a non-negative integer",
+            )),
+            other => Err(Error::new(format!(
+                "expected window frame bound, found {}",
+                describe(&other)
+            ))),
+        }
     }
 
     fn parse_cast(&mut self) -> Result<Expr> {
@@ -1359,6 +1822,9 @@ fn is_reserved(word: &str) -> bool {
             | "right"
             | "full"
             | "cross"
+            | "natural"
+            | "using"
+            | "autoincrement"
             | "on"
             | "as"
             | "union"

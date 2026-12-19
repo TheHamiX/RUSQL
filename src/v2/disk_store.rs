@@ -89,9 +89,9 @@ impl DiskStore {
                     "disk root generation does not match commit",
                 ));
             }
-            if latest.is_some_and(|previous| {
-                root.id != previous.id || root.root < previous.root || root.lsn < previous.lsn
-            }) {
+            // Page ids can be reused in place after a commit, so root page ids
+            // need not increase; generation order and LSN remain monotonic.
+            if latest.is_some_and(|previous| root.id != previous.id || root.lsn < previous.lsn) {
                 return Err(error(
                     StorageErrorKind::Corruption,
                     "nonmonotonic disk root journal",
@@ -119,10 +119,7 @@ impl DiskStore {
             })
             .transpose()?;
         if let (Some(checkpoint), Some(latest)) = (checkpoint, latest) {
-            if latest.id != checkpoint.id
-                || latest.root < checkpoint.root
-                || latest.lsn < checkpoint.lsn
-            {
+            if latest.id != checkpoint.id || latest.lsn < checkpoint.lsn {
                 return Err(error(
                     StorageErrorKind::Corruption,
                     "disk journal diverges from checkpoint root",
@@ -133,6 +130,9 @@ impl DiskStore {
         let page_path = sidecar(path, ".pages");
         let mut pages = PagedMap::open_shadow(&page_path, options, exclusive, root)?;
         let root = root.unwrap_or(pages.root_descriptor()?);
+        if let Some(checkpoint) = checkpoint {
+            pages.validate_root_page(checkpoint.root)?;
+        }
         if root.generation != log.last_commit_seq() {
             return Err(error(
                 StorageErrorKind::Corruption,
@@ -171,7 +171,7 @@ impl DiskStore {
             durable_lsn: self.log.durable_lsn(),
         })
     }
-    pub fn commit(&mut self, txn: DiskTxn) -> StorageResult<CommitReceipt> {
+    pub fn commit(&mut self, mut txn: DiskTxn) -> StorageResult<CommitReceipt> {
         if self.is_poisoned() {
             return Err(error(
                 StorageErrorKind::OutcomeUnknown,
@@ -201,6 +201,9 @@ impl DiskStore {
             self.checkpoint()?;
         }
         let receipt = self.log.append(root.generation, &encode(root))?;
+        // The root descriptor is durable, so pages orphaned by this transaction
+        // can return to the free list when no snapshot reader is alive.
+        txn.pages.release_freed();
         // Nothing after the synced WAL append may report this commit as failed.
         // install_shadow sets the live root before its fallible manifest I/O.
         self.manifest_error = self.pages.install_shadow(root).err();

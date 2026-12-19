@@ -64,6 +64,7 @@ fn add_column_reuses_column_type_constraint_and_default_parsing() {
             primary_key: false,
             unique: true,
             default: Some(Value::Integer(-7)),
+            autoincrement: false,
         }),
     };
     for sql in [
@@ -176,7 +177,7 @@ fn schema_actions_are_separated_statements_not_comma_lists() {
         "ALTER TABLE t DROP a, b",
         "ALTER TABLE t ALTER COLUMN a TEXT",
         "DROP",
-        "DROP VIEW t",
+        "DROP VIEW",
         "DROP INDEX",
         "DROP INDEX IF idx",
         "DROP INDEX IF EXISTS",

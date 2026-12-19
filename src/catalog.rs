@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
-use crate::ast::{ColumnDef, TableConstraint};
+use crate::ast::{ColumnDef, Statement, TableConstraint};
 use crate::error::{Error, Result};
 use crate::value::{DataType, Row, Value};
 
@@ -31,11 +31,65 @@ pub struct Table {
     pub indexes: BTreeMap<String, IndexDef>,
 }
 
+#[derive(Debug, Clone)]
+pub struct ViewDef {
+    pub name: String,
+    pub columns: Vec<String>,
+    pub query: Box<Statement>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TriggerDef {
+    pub name: String,
+    pub timing: crate::ast::TriggerTiming,
+    pub event: crate::ast::TriggerEvent,
+    pub table: String,
+    pub when: Option<crate::ast::Expr>,
+    pub body: Vec<crate::ast::Statement>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Catalog {
     pub tables: BTreeMap<String, Table>,
     /// Table constraints are separate to preserve existing Table/ColumnDef literals.
     pub constraints: BTreeMap<String, Vec<TableConstraint>>,
+    /// Last AUTOINCREMENT value handed out per table name.
+    pub autoincrement: BTreeMap<String, i64>,
+    /// Named read-only views, stored as rendered query text.
+    pub views: BTreeMap<String, ViewDef>,
+    /// Row triggers keyed by lower-case name.
+    pub triggers: BTreeMap<String, TriggerDef>,
+    /// Attached databases keyed by lower-case alias. Not serialized with the
+    /// main catalog; each attached catalog is saved to its own file.
+    pub attached: BTreeMap<String, Catalog>,
+    /// Attached file paths with a writable flag (paged attached files are read-only).
+    pub attached_files: BTreeMap<String, (std::path::PathBuf, bool)>,
+}
+
+pub(crate) fn trigger_from_create(
+    name: &str,
+    timing: crate::ast::TriggerTiming,
+    event: crate::ast::TriggerEvent,
+    table: &str,
+    when: Option<crate::ast::Expr>,
+    body: Vec<crate::ast::Statement>,
+) -> Result<TriggerDef> {
+    let name = name.to_ascii_lowercase();
+    if name.is_empty() {
+        return Err(Error::new("trigger name cannot be empty"));
+    }
+    let table = table.to_ascii_lowercase();
+    if table.contains('.') {
+        return Err(Error::new("triggers on attached tables are not supported"));
+    }
+    Ok(TriggerDef {
+        name,
+        timing,
+        event,
+        table,
+        when,
+        body,
+    })
 }
 
 /// Map a list of column names to column positions, case-insensitively.
@@ -112,6 +166,13 @@ impl Table {
         for c in &self.columns {
             if c.name.is_empty() || !names.insert(c.name.to_ascii_lowercase()) {
                 return Err(Error::new("empty or duplicate column name"));
+            }
+            if c.autoincrement
+                && (!c.primary_key || c.data_type != DataType::Integer || !c.not_null)
+            {
+                return Err(Error::new(
+                    "AUTOINCREMENT is only allowed on an INTEGER PRIMARY KEY column",
+                ));
             }
             if let Some(v) = &c.default {
                 validate_value(c, v, true)?;
@@ -355,16 +416,84 @@ impl Table {
 
 impl Catalog {
     pub fn get_table(&self, name: &str) -> Result<&Table> {
+        let key = name.to_ascii_lowercase();
+        if let Some((schema, table)) = key.split_once('.') {
+            let attached = self
+                .attached
+                .get(schema)
+                .ok_or_else(|| Error::new(format!("no such table: {name}")))?;
+            return attached
+                .tables
+                .get(table)
+                .ok_or_else(|| Error::new(format!("no such table: {name}")));
+        }
         self.tables
-            .get(&name.to_ascii_lowercase())
+            .get(&key)
             .ok_or_else(|| Error::new(format!("no such table: {name}")))
     }
 
     pub fn get_table_mut(&mut self, name: &str) -> Result<&mut Table> {
         let key = name.to_ascii_lowercase();
+        if let Some((schema, table)) = key.split_once('.') {
+            let attached = self
+                .attached
+                .get_mut(schema)
+                .ok_or_else(|| Error::new(format!("no such table: {name}")))?;
+            return attached
+                .tables
+                .get_mut(table)
+                .ok_or_else(|| Error::new(format!("no such table: {name}")));
+        }
         self.tables
             .get_mut(&key)
             .ok_or_else(|| Error::new(format!("no such table: {name}")))
+    }
+
+    /// Reject writes to a read-only (paged, attached) database.
+    pub fn ensure_writable(&self, name: &str) -> Result<()> {
+        let key = name.to_ascii_lowercase();
+        if let Some((schema, _)) = key.split_once('.') {
+            if matches!(self.attached_files.get(schema), Some((_, false))) {
+                return Err(Error::new(format!(
+                    "attached database {schema} is read-only"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn get_autoincrement(&self, table: &str) -> Option<i64> {
+        let key = table.to_ascii_lowercase();
+        if let Some((schema, name)) = key.split_once('.') {
+            return self
+                .attached
+                .get(schema)
+                .and_then(|catalog| catalog.autoincrement.get(name).copied());
+        }
+        self.autoincrement.get(&key).copied()
+    }
+
+    pub fn set_autoincrement(&mut self, table: &str, value: i64) {
+        let key = table.to_ascii_lowercase();
+        if let Some((schema, name)) = key.split_once('.') {
+            if let Some(catalog) = self.attached.get_mut(schema) {
+                catalog.autoincrement.insert(name.to_string(), value);
+            }
+            return;
+        }
+        self.autoincrement.insert(key, value);
+    }
+
+    /// Save every writable attached catalog to its own file.
+    pub fn save_attached(&self) -> Result<()> {
+        for (name, (path, writable)) in &self.attached_files {
+            if *writable {
+                if let Some(catalog) = self.attached.get(name) {
+                    catalog.save_to(path)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Tagged text fields encode identifiers, so quoted SQL names
@@ -375,7 +504,7 @@ impl Catalog {
             s.push_str(&format!("TABLE\t{}\n", encode_name(&t.name)));
             for c in &t.columns {
                 s.push_str(&format!(
-                    "COL\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                    "COL\t{}\t{}\t{}\t{}\t{}\t{}",
                     encode_name(&c.name),
                     c.data_type.name(),
                     u8::from(c.not_null),
@@ -386,6 +515,10 @@ impl Catalog {
                         .map(Value::encode)
                         .unwrap_or_else(|| "-".to_string())
                 ));
+                if c.autoincrement {
+                    s.push_str("\t1");
+                }
+                s.push('\n');
             }
             for clause in crate::constraints::schema_lines(self, t) {
                 s.push_str(&format!("CONS\t{}\n", Value::Text(clause).encode()));
@@ -402,6 +535,9 @@ impl Catalog {
                 }
                 s.push('\n');
             }
+            if let Some(value) = self.autoincrement.get(&t.name.to_ascii_lowercase()) {
+                s.push_str(&format!("AUTO\t{value}\n"));
+            }
             for row in &t.rows {
                 s.push_str("ROW");
                 for v in row {
@@ -411,6 +547,23 @@ impl Catalog {
                 s.push('\n');
             }
             s.push_str("ENDTABLE\n");
+        }
+        for view in self.views.values() {
+            let sql = crate::render::statement_sql(&view.query)
+                .unwrap_or_else(|_| "SELECT NULL WHERE 0".to_string());
+            s.push_str(&format!("VIEW\t{}", encode_name(&view.name)));
+            for column in &view.columns {
+                s.push('\t');
+                s.push_str(&encode_name(column));
+            }
+            s.push('\t');
+            s.push_str(&Value::Text(sql).encode());
+            s.push('\n');
+        }
+        for trigger in self.triggers.values() {
+            if let Ok(sql) = crate::render::trigger_sql(trigger) {
+                s.push_str(&format!("TRIGGER\t{}\n", Value::Text(sql).encode()));
+            }
         }
         s
     }
@@ -446,6 +599,9 @@ impl Catalog {
                     if cat.tables.contains_key(&name.to_ascii_lowercase()) {
                         return Err(Error::new(format!("duplicate table: {name}")));
                     }
+                    if !name.is_empty() && cat.autoincrement.contains_key(&name) {
+                        return Err(Error::new(format!("duplicate table: {name}")));
+                    }
                     current = Some(Table {
                         name,
                         columns: Vec::new(),
@@ -454,8 +610,9 @@ impl Catalog {
                     });
                 }
                 "COL" => {
-                    // Column records always contain all seven fields.
-                    if parts.len() != 7 {
+                    // Column records carry six base fields plus default, and an
+                    // optional trailing AUTOINCREMENT flag.
+                    if parts.len() != 7 && parts.len() != 8 {
                         return Err(invalid());
                     }
                     let t = current
@@ -479,8 +636,20 @@ impl Catalog {
                     let not_null = decode_flag(parts[3])?;
                     let primary_key = decode_flag(parts[4])?;
                     let unique = decode_flag(parts[5])?;
+                    let autoincrement = if parts.len() == 8 {
+                        decode_flag(parts[7])?
+                    } else {
+                        false
+                    };
                     if primary_key && !not_null {
                         return Err(Error::new("PRIMARY KEY must be NOT NULL"));
+                    }
+                    if autoincrement
+                        && (!primary_key || data_type != DataType::Integer || !not_null)
+                    {
+                        return Err(Error::new(
+                            "AUTOINCREMENT is only allowed on an INTEGER PRIMARY KEY column",
+                        ));
                     }
                     t.columns.push(ColumnDef {
                         name,
@@ -489,6 +658,7 @@ impl Catalog {
                         primary_key,
                         unique,
                         default,
+                        autoincrement,
                     });
                 }
                 "CONS" => {
@@ -553,6 +723,32 @@ impl Catalog {
                     t.validate_row(&row)?;
                     t.rows.push(row);
                 }
+                "AUTO" => {
+                    if parts.len() != 2 {
+                        return Err(invalid());
+                    }
+                    let t = current
+                        .as_ref()
+                        .ok_or_else(|| Error::new("AUTO outside a table"))?;
+                    if t.columns.is_empty()
+                        || !t.rows.is_empty()
+                        || cat.autoincrement.contains_key(&t.name)
+                    {
+                        return Err(Error::new("AUTO must follow columns and precede rows"));
+                    }
+                    let value: i64 = parts[1]
+                        .parse()
+                        .map_err(|_| Error::new("invalid AUTOINCREMENT counter"))?;
+                    if value < 0 {
+                        return Err(Error::new("invalid AUTOINCREMENT counter"));
+                    }
+                    if !t.columns.iter().any(|c| c.autoincrement) {
+                        return Err(Error::new(
+                            "AUTOINCREMENT counter on a table without AUTOINCREMENT",
+                        ));
+                    }
+                    cat.autoincrement.insert(t.name.to_ascii_lowercase(), value);
+                }
                 "ENDTABLE" => {
                     if parts.len() != 1 {
                         return Err(invalid());
@@ -562,6 +758,69 @@ impl Catalog {
                         .ok_or_else(|| Error::new("ENDTABLE without TABLE"))?;
                     t.rebuild_indexes()?;
                     cat.tables.insert(t.name.to_ascii_lowercase(), t);
+                }
+                "TRIGGER" => {
+                    if current.is_some() || parts.len() != 2 {
+                        return Err(invalid());
+                    }
+                    let sql = match Value::decode(parts[1])? {
+                        Value::Text(sql) => sql,
+                        _ => return Err(Error::new("trigger must use text encoding")),
+                    };
+                    let mut parsed = crate::parser::parse_statements(&sql)?;
+                    if parsed.len() != 1 {
+                        return Err(Error::new("trigger definition must contain one statement"));
+                    }
+                    if let crate::ast::Statement::CreateTrigger {
+                        name,
+                        timing,
+                        event,
+                        table,
+                        when,
+                        body,
+                        ..
+                    } = parsed.remove(0)
+                    {
+                        let def = trigger_from_create(&name, timing, event, &table, when, body)?;
+                        cat.triggers.insert(def.name.clone(), def);
+                    } else {
+                        return Err(Error::new("stored trigger must be a CREATE TRIGGER"));
+                    }
+                }
+                "VIEW" => {
+                    if current.is_some() || parts.len() < 3 {
+                        return Err(invalid());
+                    }
+                    let name = decode_name(parts[1])?;
+                    let key = name.to_ascii_lowercase();
+                    if cat.tables.contains_key(&key) || cat.views.contains_key(&key) {
+                        return Err(Error::new(format!("duplicate table or view: {name}")));
+                    }
+                    let last = parts.len() - 1;
+                    let columns = parts[2..last]
+                        .iter()
+                        .map(|column| decode_name(column))
+                        .collect::<Result<Vec<_>>>()?;
+                    let sql = match Value::decode(parts[last])? {
+                        Value::Text(sql) => sql,
+                        _ => return Err(Error::new("view query must use text encoding")),
+                    };
+                    let mut parsed = crate::parser::parse_statements(&sql)?;
+                    if parsed.len() != 1 {
+                        return Err(Error::new("view definition must contain one statement"));
+                    }
+                    let query = parsed.remove(0);
+                    if !crate::query::is_read(&query) {
+                        return Err(Error::new("view definition must be a read query"));
+                    }
+                    cat.views.insert(
+                        key,
+                        ViewDef {
+                            name,
+                            columns,
+                            query: Box::new(query),
+                        },
+                    );
                 }
                 other => return Err(Error::new(format!("unknown record type: {other}"))),
             }

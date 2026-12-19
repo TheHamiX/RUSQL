@@ -29,6 +29,7 @@ fn column(name: &str, ty: DataType, default: Option<Value>) -> ColumnDef {
         not_null: false,
         primary_key: false,
         unique: false,
+        autoincrement: false,
     }
 }
 

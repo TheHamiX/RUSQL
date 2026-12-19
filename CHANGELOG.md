@@ -1,5 +1,109 @@
 # Changelog
 
+## Unreleased
+
+- Read SQLite 3 database files with `Database::import` and CLI `--import`.
+  A zero-dependency reader parses table B-trees, overflow chains, varints and
+  record serial types for UTF-8 and UTF-16 databases, then replays
+  `sqlite_schema` tables, indexes, views and triggers and streams rows into one
+  validated transaction. `sqlite_sequence` counters restore AUTOINCREMENT
+  state and `INTEGER PRIMARY KEY` values come from the hidden rowid. The import
+  is read-only, coerces values to declared column types and rejects WITHOUT
+  ROWID or virtual tables, pending `-wal`/`-journal` sidecars and unsupported
+  SQLite-only schema syntax with clear errors.
+- Add SQLite-style API helpers on the disk `Database`: `execute_batch`,
+  `changes` and `last_insert_rowid`, plus `schema_sql` on `Database` and
+  `Snapshot` to emit schema definitions only.
+- Add sqlite3-style CLI dot commands and output flags: `.tables`, `.schema`,
+  `.indexes`, `.databases`, `.mode list|tabs|csv|insert`, `.headers`,
+  `.footer`, `.separator`, `.nullvalue`, `.read`, `.import`, `.dump`, `.quit`
+  and `.help`, plus `-header`, `-noheader`, `-list`, `-tabs`, `-csv`,
+  `-separator`, `-nullvalue` and `-cmd`. Existing default output (tab-separated
+  headers and the `(N rows)` footer) is unchanged.
+- Replace the disk hashed index layout with ordered composite index keys and a
+  cost-based access planner. Leading equality prefixes, single-column range
+  bounds and composite equality joins probe index ranges; SELECT, UPDATE,
+  DELETE and joins use the same planner, and the full predicate is rechecked.
+  Old index files stay readable and upgrade on their first write. Key components
+  over 32 encoded bytes become fixed-size digests so long TEXT/BLOB keys fit a
+  page; range probes on indexes holding digests fall back to a scan. Planner
+  costs use fixed selectivity estimates; no ANALYZE statistics are persisted.
+- Reuse pages orphaned by committed disk transactions in place when no snapshot
+  reader is alive. Freed pages stay untouched while any snapshot is open; the
+  free list is in memory, so reopen keeps old pages until vacuum.
+- Skip rewriting the unchanged disk catalog checkpoint record on row-only
+  commits (incremental commit).
+- Add row triggers: `CREATE TRIGGER [IF NOT EXISTS] ... BEFORE|AFTER
+  INSERT|UPDATE [OF cols]|DELETE ON table [FOR EACH ROW] [WHEN expr] BEGIN ... END`
+  and `DROP TRIGGER [IF EXISTS]`, with `OLD`/`NEW` scope in all three engines.
+  Definitions persist in catalog storage and WAL/checkpoint metadata.
+- Add `ATTACH [DATABASE] 'file' AS name` and `DETACH [DATABASE] name`, with
+  `name.table` read/write routing for SELECT, JOIN, INSERT, UPDATE and DELETE.
+  Catalog-format attached files are saved back; paged attached files are read-only.
+  In v2 and disk engines attachments are also stored in commit metadata, so they
+  survive reopening the main database (SQLite keeps ATTACH per connection).
+
+- Add read-only views: `CREATE VIEW [IF NOT EXISTS] name [(columns)] AS query`
+  and `DROP VIEW [IF EXISTS] name`. Views expand to derived sources in FROM,
+  JOIN, subqueries, CTEs and DML predicates in both engines; definitions persist
+  in catalog storage, WAL/checkpoint metadata and SQL dump/restore. View cycles,
+  duplicate names and table/view name clashes are rejected.
+- Add read-only introspection pragmas: `table_info`, `table_list`, `index_list`,
+  `integrity_check`, `foreign_keys` and `database_list`, in memory, v2 and disk
+  engines plus snapshot readers and the CLI.
+- Add `INTEGER PRIMARY KEY AUTOINCREMENT`. Omitted or NULL keys receive a
+  monotonic integer that is never reused after deletes; explicit integers
+  advance the counter. The counter persists in catalog storage and WAL
+  metadata across reopen. ALTER TABLE ADD rejects AUTOINCREMENT columns.
+- Resolve output aliases in `HAVING` (a source column still wins).
+- Add `NATURAL JOIN` and `JOIN ... USING (...)` for INNER and LEFT joins,
+  deriving equality conditions in both engines. Common columns remain separate
+  in `*` output and unqualified shared names are ambiguous.
+- Allow `ORDER BY` and `LIMIT/OFFSET` on `UPDATE` and `DELETE` in both engines.
+- Add standalone `VALUES (...)` queries with ORDER BY / LIMIT / OFFSET, usable
+  as derived table sources and CTE bodies.
+- Add window frame clauses: `ROWS` and `RANGE` with `BETWEEN start AND end` or
+  a single start bound, using `UNBOUNDED PRECEDING`, `N PRECEDING`,
+  `CURRENT ROW`, `N FOLLOWING` and `UNBOUNDED FOLLOWING`. Ranking functions
+  ignore the frame. RANGE offsets require exactly one numeric ORDER BY term
+  and treat NULLs as peers; invalid frames are rejected at plan time.
+- Add `INTERSECT ALL` and `EXCEPT ALL` with multiset semantics in both engines.
+- Accept 1-based ordinals and output aliases in `GROUP BY` and `ORDER BY`,
+  and ordinals in compound `ORDER BY`.
+- Accept and ignore type length/precision/scale parameters such as
+  `VARCHAR(255)` and `DECIMAL(10,2)` in column definitions and CAST.
+- Add INTERSECT and EXCEPT to the compound SELECT chain. Operators fold left
+  to right with value equality, NULLs compare equal, and both return distinct
+  rows. INTERSECT ALL / EXCEPT ALL are rejected. Implemented for the disk and
+  resident engines with the same limits and validation.
+- Add SAVEPOINT, RELEASE [SAVEPOINT] and ROLLBACK [TRANSACTION] TO [SAVEPOINT].
+  Rolling back restores rows and schema to the named savepoint; the savepoint
+  stays active and later savepoints are discarded. A savepoint outside a
+  transaction starts one; RELEASE never commits. Atomic batches and SQL
+  restore reject savepoint statements.
+- Add recursive CTEs (`WITH RECURSIVE`). A self-referencing compound CTE
+  iterates its base arm and UNION / UNION ALL recursive arms until no new rows
+  are produced, with distinct handling for UNION and a 1000-round ceiling.
+  Recursive arms reject aggregates, GROUP BY, INTERSECT/EXCEPT and compound
+  ORDER BY/LIMIT/OFFSET. Works in disk reads, WITH DML and resident engines.
+- Add window functions: ROW_NUMBER, RANK, DENSE_RANK and the COUNT, SUM, AVG,
+  MIN, MAX aggregates over `OVER ([PARTITION BY ...] [ORDER BY ...])`. Aggregate
+  windows use the whole partition without ORDER BY and a running frame that
+  includes peers with ORDER BY. Window functions are limited to projections
+  and ORDER BY of non-grouped queries; frame clauses and DISTINCT arguments
+  are rejected.
+- Add `Database::vacuum(DEST)` and CLI `--vacuum DEST`. They write a compacted
+  copy of live rows, schema and metadata to a fresh database, reclaiming pages
+  left unreachable by updates, deletes and rollbacks, while the source stays
+  open and unchanged.
+- Use single-column index candidates for disk equality joins. The full ON
+  predicate still decides every match, so NULLs, duplicates and mixed numeric
+  types keep scan results.
+- Enable persistent disk storage on Windows by removing the Unix-only platform
+  gate. Windows has no standard-library directory sync, so durability relies
+  on file flushes and NTFS metadata journaling. Linux tests verify the change;
+  Windows runtime is compile-checked only.
+
 ## 0.3.0 — 2026-12-12
 
 - Make `Database`, `v2::Database`, `rusql` and `rusql-v2` use authoritative disk

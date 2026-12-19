@@ -299,7 +299,7 @@ fn limiting_does_not_hide_ordering_or_page_validation_errors() {
     let mut db = fixture();
     for sql in [
         "SELECT id FROM items ORDER BY missing LIMIT 0",
-        "SELECT id FROM items ORDER BY 1 LIMIT 0",
+        "SELECT id FROM items ORDER BY 0 LIMIT 0",
         "SELECT id AS a, key_a AS a FROM items ORDER BY a LIMIT 0",
         "SELECT id FROM items ORDER BY key_a LIMIT -1",
         "SELECT id FROM items ORDER BY key_a LIMIT NULL",

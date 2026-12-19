@@ -30,7 +30,7 @@ fn ctes_reuse_prior_definitions_alias_columns_and_shadow_catalog_tables() {
 fn invalid_ctes_are_rejected_even_when_unused_or_hidden_by_empty_inputs() {
     let mut db = Database::new();
     for sql in [
-        "WITH RECURSIVE c AS (SELECT 1) SELECT * FROM c",
+        "WITH RECURSIVE c AS (SELECT * FROM c) SELECT * FROM c",
         "WITH c AS (SELECT * FROM c) SELECT * FROM c",
         "WITH a AS (SELECT * FROM b), b AS (SELECT 1) SELECT * FROM a",
         "WITH c AS (SELECT 1), C AS (SELECT 2) SELECT * FROM c",

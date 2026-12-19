@@ -25,6 +25,12 @@ pub(crate) fn children(expr: &Expr) -> Vec<&Expr> {
         }
         Expr::Binary { left, right, .. } => vec![left, right],
         Expr::Function { args, .. } => args.iter().collect(),
+        Expr::Window(window) => window
+            .args
+            .iter()
+            .chain(window.partition_by.iter())
+            .chain(window.order_by.iter().map(|order| &order.expr))
+            .collect(),
         Expr::Between {
             expr, low, high, ..
         } => vec![expr, low, high],
@@ -53,6 +59,42 @@ pub(crate) fn expression(
     allow_aggregate: bool,
     bindings: &Bindings<'_>,
 ) -> Result<()> {
+    expression_with_window(expr, scope, allow_aggregate, false, bindings)
+}
+
+/// Bind an expression that may contain window functions in its SELECT list.
+pub(crate) fn expression_with_window(
+    expr: &Expr,
+    scope: &Scope,
+    allow_aggregate: bool,
+    allow_window: bool,
+    bindings: &Bindings<'_>,
+) -> Result<()> {
+    if let Expr::Window(window) = expr {
+        if !allow_window {
+            return Err(Error::new("window functions are not allowed here"));
+        }
+        let star = window.args.iter().any(|a| matches!(a, Expr::Star));
+        crate::eval::validate_window_function(
+            &window.name,
+            window.args.len(),
+            window.distinct,
+            star,
+        )?;
+        if !star {
+            for arg in &window.args {
+                expression_with_window(arg, scope, false, false, bindings)?;
+            }
+        }
+        for partition in &window.partition_by {
+            expression_with_window(partition, scope, false, false, bindings)?;
+        }
+        for order in &window.order_by {
+            expression_with_window(&order.expr, scope, false, false, bindings)?;
+        }
+        crate::eval::validate_window_frame(window)?;
+        return Ok(());
+    }
     match expr {
         Expr::Parameter(p) => {
             bindings.get(p.slot)?;
@@ -86,16 +128,100 @@ pub(crate) fn expression(
                 return Ok(());
             }
             for arg in args {
-                expression(arg, scope, allow_aggregate && !aggregate, bindings)?;
+                expression_with_window(arg, scope, allow_aggregate && !aggregate, false, bindings)?;
             }
             return Ok(());
         }
         _ => {}
     }
     for child in children(expr) {
-        expression(child, scope, allow_aggregate, bindings)?;
+        expression_with_window(child, scope, allow_aggregate, allow_window, bindings)?;
     }
     Ok(())
+}
+
+/// Effective condition of a join: explicit ON, or the equality conjunction
+/// derived from NATURAL / USING column names.
+pub(crate) fn join_condition(
+    join: &crate::ast::Join,
+    left: &Scope,
+    right: &Table,
+    right_label: &str,
+) -> Result<Option<Expr>> {
+    fn equality(
+        left_label: &str,
+        left_column: &str,
+        right_label: &str,
+        right_column: &str,
+    ) -> Expr {
+        Expr::Binary {
+            left: Box::new(Expr::Column {
+                table: Some(left_label.to_string()),
+                name: left_column.to_string(),
+            }),
+            op: crate::ast::BinaryOp::Eq,
+            right: Box::new(Expr::Column {
+                table: Some(right_label.to_string()),
+                name: right_column.to_string(),
+            }),
+        }
+    }
+    fn conjunction(terms: Vec<Expr>) -> Option<Expr> {
+        let mut iter = terms.into_iter();
+        let mut acc = iter.next()?;
+        for term in iter {
+            acc = Expr::Binary {
+                left: Box::new(acc),
+                op: crate::ast::BinaryOp::And,
+                right: Box::new(term),
+            };
+        }
+        Some(acc)
+    }
+    let left_column = |name: &str| -> Result<(String, String)> {
+        let mut matches = left
+            .entries
+            .iter()
+            .filter(|(_, column, _)| column.eq_ignore_ascii_case(name));
+        let first = matches.next();
+        if matches.next().is_some() {
+            return Err(Error::new(format!("ambiguous column: {name}")));
+        }
+        first
+            .map(|(label, column, _)| (label.to_string(), column.to_string()))
+            .ok_or_else(|| {
+                Error::new(format!(
+                    "cannot join using column {name} - column not present in both tables"
+                ))
+            })
+    };
+    if join.natural {
+        let mut terms = Vec::new();
+        for column in &right.columns {
+            if let Ok((label, left_name)) = left_column(&column.name) {
+                terms.push(equality(&label, &left_name, right_label, &column.name));
+            }
+        }
+        return Ok(conjunction(terms));
+    }
+    if !join.using.is_empty() {
+        let mut terms = Vec::new();
+        for name in &join.using {
+            let (label, left_name) = left_column(name)?;
+            if !right
+                .columns
+                .iter()
+                .any(|column| column.name.eq_ignore_ascii_case(name))
+            {
+                return Err(Error::new(format!(
+                    "cannot join using column {name} - column not present in both tables"
+                )));
+            }
+            terms.push(equality(&label, &left_name, right_label, name));
+        }
+        return Ok(conjunction(terms));
+    }
+    Ok(join.on.clone())
 }
 
 pub(crate) fn source_scope(
@@ -115,10 +241,10 @@ pub(crate) fn source_scope(
             return Err(Error::new(format!("duplicate table alias: {label}")));
         }
         labels.push(label.to_ascii_lowercase());
-        scope
-            .entries
-            .extend(table_scope(crate::query::table(cat, bindings, &join.table)?, label).entries);
-        if let Some(on) = &join.on {
+        let right = crate::query::table(cat, bindings, &join.table)?;
+        let on = join_condition(join, &scope, right, label)?;
+        scope.entries.extend(table_scope(right, label).entries);
+        if let Some(on) = &on {
             expression(on, &scope, false, bindings)?;
         }
     }
@@ -247,14 +373,20 @@ pub(crate) fn grouped(
     Ok(())
 }
 
-pub(crate) fn select_clauses(sel: &Select, scope: &Scope, bindings: &Bindings<'_>) -> Result<()> {
+pub(crate) fn select_clauses(
+    sel: &Select,
+    groups: &[Expr],
+    having: Option<&Expr>,
+    scope: &Scope,
+    bindings: &Bindings<'_>,
+) -> Result<()> {
     if let Some(expr) = &sel.where_clause {
         expression(expr, scope, false, bindings)?;
     }
-    for group in &sel.group_by {
+    for group in groups {
         expression(group, scope, false, bindings)?;
     }
-    if let Some(expr) = &sel.having {
+    if let Some(expr) = having {
         expression(expr, scope, true, bindings)?;
     }
     // LIMIT/OFFSET cannot refer to a row or an aggregate.

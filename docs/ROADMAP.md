@@ -1,11 +1,13 @@
 # Primary disk architecture — 2026-12-12
 
-The primary Database API and CLI now execute from authoritative disk pages.
+The primary Database API and CLI execute from authoritative disk pages.
 Whole-database RAM dependence has been removed from those paths; resident engines
 have explicit MemoryDatabase names for reference testing. [DISK.md](DISK.md)
-describes the implementation, bounds and remaining operational work (notably
-online page reclamation and broader platform support). Final hard-memory and
-combined validation are in progress in the delivery ledger.
+describes the implementation and bounds. `Database::vacuum(DEST)` writes a
+compacted fresh database with only live pages; Windows builds now compile for
+the disk engine, with file-sync durability instead of directory fsync.
+See the Unreleased section of [CHANGELOG.md](../CHANGELOG.md) for the latest
+additions and their limits.
 
 ---
 
@@ -27,9 +29,22 @@ Safe Rust, zero external dependencies and Rust 1.89 remain project constraints.
 | Controls | Output/key/work ceilings, cancellation and simple SELECT streaming cursors |
 | Integration | Debug/release/MSRV/Clippy/doc checks, examples and documented compatibility boundaries |
 
-Further releases may select disk-resident indexes/incremental commits, broader
-streaming operators, index joins/cost planning, recursive CTEs, windows,
-INTERSECT/EXCEPT, savepoints or stronger platform/hardware durability certification.
+Delivered after 0.3.0: INTERSECT/EXCEPT, recursive CTEs, savepoints, window
+functions (ranking and aggregate windows without frame clauses), equality-join
+index probes, compacted-copy vacuum and a Windows compile path. SQLite catch-up
+steps delivered so far: window ROWS/RANGE frames, INTERSECT/EXCEPT ALL,
+GROUP BY/ORDER BY ordinals and aliases, type parameters; then AUTOINCREMENT,
+HAVING aliases, NATURAL JOIN/USING, UPDATE/DELETE ORDER BY/LIMIT and standalone
+VALUES; then read-only VIEW and introspection PRAGMA; then row triggers and
+ATTACH/DETACH; then ordered composite/range disk indexes, a cost-based access
+planner, in-place page reuse for unobserved pages and smaller row-only commits;
+then SQLite 3 file import (read-only through `Database::import` and
+`--import`), SQLite-style API helpers (`execute_batch`, `changes`,
+`last_insert_rowid`) and sqlite3-style CLI dot commands and output flags.
+RUSQL still writes only its own file format and dialect; remaining catch-up is
+behavioral parity, not byte compatibility. Further releases may select wider
+window frames, persisted planner statistics, full index tombstone cleanup or
+stronger platform/hardware durability certification.
 The additive v2 profile below supplies immutable committed snapshot readers and
 bounded replication through its companion crate. Multiple concurrent writers,
 network server protocols, arbitrary replicated SQL conflict resolution and

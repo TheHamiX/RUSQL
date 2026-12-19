@@ -19,6 +19,41 @@ pub enum Statement {
         name: String,
         if_exists: bool,
     },
+    CreateView {
+        name: String,
+        if_not_exists: bool,
+        columns: Vec<String>,
+        query: Box<Statement>,
+    },
+    DropView {
+        name: String,
+        if_exists: bool,
+    },
+    /// Read-only introspection statement such as `PRAGMA table_info(t)`.
+    Pragma {
+        name: String,
+        argument: Option<Value>,
+    },
+    CreateTrigger {
+        name: String,
+        if_not_exists: bool,
+        timing: TriggerTiming,
+        event: TriggerEvent,
+        table: String,
+        when: Option<Expr>,
+        body: Vec<Statement>,
+    },
+    DropTrigger {
+        name: String,
+        if_exists: bool,
+    },
+    Attach {
+        path: String,
+        name: String,
+    },
+    Detach {
+        name: String,
+    },
     CreateIndex {
         name: String,
         table: String,
@@ -57,18 +92,40 @@ pub enum Statement {
         ctes: Vec<CommonTableExpr>,
         body: Box<Statement>,
     },
+    /// WITH RECURSIVE: a CTE whose compound body references itself iterates
+    /// from its base arm until no new rows are produced.
+    WithRecursive {
+        ctes: Vec<CommonTableExpr>,
+        body: Box<Statement>,
+    },
     Update {
         table: String,
         assignments: Vec<(String, Expr)>,
         where_clause: Option<Expr>,
+        order_by: Vec<OrderBy>,
+        limit: Option<Expr>,
+        offset: Option<Expr>,
     },
     Delete {
         table: String,
         where_clause: Option<Expr>,
+        order_by: Vec<OrderBy>,
+        limit: Option<Expr>,
+        offset: Option<Expr>,
+    },
+    /// Standalone VALUES list, usable as a query or derived table source.
+    Values {
+        rows: Vec<Vec<Expr>>,
+        order_by: Vec<OrderBy>,
+        limit: Option<Expr>,
+        offset: Option<Expr>,
     },
     Begin,
     Commit,
     Rollback,
+    Savepoint(String),
+    ReleaseSavepoint(String),
+    RollbackTo(String),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -96,6 +153,9 @@ pub struct ColumnDef {
     pub primary_key: bool,
     pub unique: bool,
     pub default: Option<Value>,
+    /// `INTEGER PRIMARY KEY AUTOINCREMENT`: omitted/NULL keys take a fresh
+    /// counter value that is never reused.
+    pub autoincrement: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -165,6 +225,10 @@ pub struct CommonTableExpr {
 pub enum CompoundOperator {
     Union,
     UnionAll,
+    Intersect,
+    IntersectAll,
+    Except,
+    ExceptAll,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -194,6 +258,8 @@ pub struct Join {
     pub table: String,
     pub alias: Option<String>,
     pub on: Option<Expr>,
+    pub natural: bool,
+    pub using: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -256,6 +322,7 @@ pub enum Expr {
         args: Vec<Expr>,
         distinct: bool,
     },
+    Window(Box<WindowExpr>),
     IsNull {
         expr: Box<Expr>,
         negated: bool,
@@ -285,6 +352,53 @@ pub enum Expr {
         expr: Box<Expr>,
         to: DataType,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TriggerTiming {
+    Before,
+    After,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TriggerEvent {
+    Insert,
+    /// Empty columns list matches every column.
+    Update(Vec<String>),
+    Delete,
+}
+
+/// A window function call with its OVER clause.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WindowExpr {
+    pub name: String,
+    pub args: Vec<Expr>,
+    pub distinct: bool,
+    pub partition_by: Vec<Expr>,
+    pub order_by: Vec<OrderBy>,
+    pub frame: Option<WindowFrame>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowFrameUnits {
+    Rows,
+    Range,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowFrameBound {
+    UnboundedPreceding,
+    Preceding(i64),
+    CurrentRow,
+    Following(i64),
+    UnboundedFollowing,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowFrame {
+    pub units: WindowFrameUnits,
+    pub start: WindowFrameBound,
+    pub end: WindowFrameBound,
 }
 
 /// A canonical one-based slot, with occurrence spelling retained for labels.

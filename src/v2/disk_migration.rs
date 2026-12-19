@@ -963,18 +963,22 @@ pub fn migrate(
         options: options.clone(),
         spill: Config::default(),
         connection: 1,
+        changes: 0,
+        last_insert_rowid: 0,
     };
     db.begin()?;
-    let mut magic = [0; 8];
+    let mut magic = [0; 16];
     let mut source_file = File::open(source).map_err(ioerr)?;
     let magic_length = source_file.read(&mut magic).map_err(ioerr)?;
     if magic_length < 6 {
         return Err(corrupt("truncated source header"));
     }
-    let sequence = if &magic == PORTABLE {
+    let sequence = if &magic[..8] == PORTABLE {
         import_portable(source, db.tx.as_mut().unwrap(), &options)?
-    } else if &magic == b"RUSQLW2\0" {
+    } else if &magic[..8] == b"RUSQLW2\0" {
         import_v2(source, db.tx.as_mut().unwrap(), &options)?
+    } else if super::sqlite::is_sqlite(&magic[..magic_length]) {
+        super::sqlite::import(source, &mut db, &options)?
     } else {
         import_legacy(legacy_source(source)?, db.tx.as_mut().unwrap(), &options)?
     };

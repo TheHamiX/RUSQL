@@ -12,7 +12,9 @@ use crate::Value;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::ops::Bound as RangeBound;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 const PAGE: usize = 4096;
 const PAYLOAD: usize = PAGE - 48;
@@ -66,6 +68,10 @@ struct Inner {
     path: PathBuf,
     id: [u8; 16],
     shadow_failed: bool,
+    /// Pages released by a committed transaction that no live snapshot reaches.
+    free: BTreeSet<PageId>,
+    /// Number of live snapshot readers; zero permits in-place page reuse.
+    live: Arc<AtomicUsize>,
 }
 impl Drop for Inner {
     fn drop(&mut self) {
@@ -79,12 +85,29 @@ pub struct PagedMap {
     lsn: u64,
     poisoned: bool,
 }
-#[derive(Clone)]
 pub struct PagedSnapshot {
     inner: Arc<Mutex<Inner>>,
     root: PageId,
     pub commit_seq: u64,
     lsn: u64,
+    live: Arc<AtomicUsize>,
+}
+impl Clone for PagedSnapshot {
+    fn clone(&self) -> Self {
+        self.live.fetch_add(1, AtomicOrdering::SeqCst);
+        Self {
+            inner: self.inner.clone(),
+            root: self.root,
+            commit_seq: self.commit_seq,
+            lsn: self.lsn,
+            live: self.live.clone(),
+        }
+    }
+}
+impl Drop for PagedSnapshot {
+    fn drop(&mut self) {
+        self.live.fetch_sub(1, AtomicOrdering::SeqCst);
+    }
 }
 pub struct RangeCursor {
     snapshot: PagedSnapshot,
@@ -112,12 +135,16 @@ pub(crate) struct PagerWrite {
     current: PagerRoot,
     failed: bool,
     identity: Arc<()>,
+    /// Pages orphaned by this private transaction. They become reusable only
+    /// after the root descriptor is durable and no snapshot reader is alive.
+    garbage: BTreeSet<PageId>,
 }
 
 #[derive(Clone)]
 pub(crate) struct PagerSavepoint {
     identity: Arc<()>,
     root: PagerRoot,
+    garbage: BTreeSet<PageId>,
 }
 fn err(kind: StorageErrorKind, text: impl Into<String>) -> StorageError {
     StorageError::new(kind, text)
@@ -296,6 +323,8 @@ impl PagedMap {
                     path,
                     id,
                     shadow_failed: false,
+                    free: BTreeSet::new(),
+                    live: Arc::new(AtomicUsize::new(0)),
                 };
                 let db = Self {
                     inner: Arc::new(Mutex::new(inner)),
@@ -363,6 +392,7 @@ impl PagedMap {
     }
     pub fn snapshot(&self) -> PagedSnapshot {
         PagedSnapshot {
+            live: register_live(&self.inner),
             inner: self.inner.clone(),
             root: self.root,
             commit_seq: self.seq,
@@ -380,6 +410,19 @@ impl PagedMap {
             generation: self.seq,
             lsn: self.lsn,
         })
+    }
+    /// Check that a checkpoint root points at a checksummed page in this file.
+    /// Reused pages keep their id and checksummed header, so this stays valid
+    /// after in-place reuse without requiring monotonic root page ids.
+    pub(crate) fn validate_root_page(&mut self, id: PageId) -> StorageResult<()> {
+        if id == 0 {
+            return Ok(());
+        }
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| corrupt("pager lock poisoned"))?;
+        inner.read(id).map(|_| ())
     }
     pub(crate) fn begin_shadow(&self) -> StorageResult<PagerWrite> {
         if self.is_poisoned() {
@@ -399,6 +442,7 @@ impl PagedMap {
             current: PagerRoot { generation, ..base },
             failed: false,
             identity: Arc::new(()),
+            garbage: BTreeSet::new(),
         })
     }
     pub(crate) fn snapshot_at(&self, root: PagerRoot) -> StorageResult<PagedSnapshot> {
@@ -415,6 +459,7 @@ impl PagedMap {
             }
         }
         Ok(PagedSnapshot {
+            live: register_live(&self.inner),
             inner: self.inner.clone(),
             root: root.root,
             commit_seq: root.generation,
@@ -536,12 +581,24 @@ impl PagedMap {
                 Node::Leaf(vec![(key, reference)]),
                 next,
                 page_lsn,
+                false,
             )?
         } else {
-            insert(&mut inner, self.root, key, reference, next, page_lsn, 0)?
+            let mut unused = BTreeSet::new();
+            insert(
+                &mut inner,
+                self.root,
+                key,
+                reference,
+                next,
+                page_lsn,
+                0,
+                &mut unused,
+                false,
+            )?
         };
         while children.len() > 1 {
-            children = write_nodes(&mut inner, Node::Branch(children), next, page_lsn)?;
+            children = write_nodes(&mut inner, Node::Branch(children), next, page_lsn, false)?;
         }
         let root = children[0].1;
         inner.observe(PagerBarrier::BeforeDataSync)?;
@@ -571,17 +628,7 @@ impl PagedMap {
 }
 
 fn ensure_persistent_platform() -> StorageResult<()> {
-    #[cfg(windows)]
-    {
-        Err(err(
-            StorageErrorKind::Io,
-            "durable pager persistence requires a platform with directory sync support",
-        ))
-    }
-    #[cfg(not(windows))]
-    {
-        Ok(())
-    }
+    Ok(())
 }
 fn unknown(e: io::Error) -> StorageError {
     err(StorageErrorKind::OutcomeUnknown, e.to_string())
@@ -652,24 +699,36 @@ impl Inner {
             return Err(corrupt("incomplete tail requires reopen"));
         }
         let id = len / PAGE as u64;
-        let mut page = [0u8; PAGE];
-        page[..4].copy_from_slice(b"PGV2");
-        page[4] = kind;
-        page[8..16].copy_from_slice(&id.to_le_bytes());
-        page[16..24].copy_from_slice(&generation.to_le_bytes());
-        page[24..32].copy_from_slice(&lsn.to_le_bytes());
-        page[36..40].copy_from_slice(&(payload.len() as u32).to_le_bytes());
-        page[48..48 + payload.len()].copy_from_slice(payload);
-        let crc = page_checksum(&page);
-        page[40..44].copy_from_slice(&crc.to_le_bytes());
+        let page = encode_page(id, kind, payload, generation, lsn)?;
         self.observe(PagerBarrier::BeforePageWrite)?;
         write_all_at(self.backend.as_mut(), len, &page).map_err(unknown)?;
         self.observe(PagerBarrier::AfterPageWrite)?;
         Ok(id)
     }
-    fn append_node(&mut self, node: &Node, generation: u64, lsn: u64) -> StorageResult<PageId> {
-        let (kind, data) = encode_node(node)?;
-        self.append(kind, &data, generation, lsn)
+    fn overwrite(
+        &mut self,
+        id: PageId,
+        kind: u8,
+        payload: &[u8],
+        generation: u64,
+        lsn: u64,
+    ) -> StorageResult<()> {
+        if id == 0 {
+            return Err(corrupt("null page reference"));
+        }
+        let offset = id
+            .checked_mul(PAGE as u64)
+            .ok_or_else(|| corrupt("page offset overflow"))?;
+        let len = self.file.metadata()?.len();
+        if offset.checked_add(PAGE as u64).is_none_or(|end| end > len) {
+            return Err(corrupt("reused page outside file"));
+        }
+        let page = encode_page(id, kind, payload, generation, lsn)?;
+        self.observe(PagerBarrier::BeforePageWrite)?;
+        write_all_at(self.backend.as_mut(), offset, &page).map_err(unknown)?;
+        self.observe(PagerBarrier::AfterPageWrite)?;
+        self.cache.remove(&id);
+        Ok(())
     }
     fn node(&mut self, id: PageId) -> StorageResult<Node> {
         let page = self.read(id)?;
@@ -801,6 +860,7 @@ impl PagerWrite {
     }
     pub(crate) fn snapshot(&self) -> PagedSnapshot {
         PagedSnapshot {
+            live: register_live(&self.inner),
             inner: self.inner.clone(),
             root: self.current.root,
             commit_seq: self.current.generation,
@@ -811,6 +871,7 @@ impl PagerWrite {
         PagerSavepoint {
             identity: self.identity.clone(),
             root: self.current,
+            garbage: self.garbage.clone(),
         }
     }
     pub(crate) fn restore(&mut self, savepoint: &PagerSavepoint) -> StorageResult<()> {
@@ -825,8 +886,24 @@ impl PagerWrite {
                 "private page transaction failed",
             ));
         }
+        self.garbage = savepoint.garbage.clone();
         self.current = savepoint.root;
         Ok(())
+    }
+    /// Release pages orphaned by this transaction after its root descriptor
+    /// is durable. Live snapshot readers may still reach shadow pages, so any
+    /// reader suppresses reuse; those pages stay on disk for offline vacuum.
+    pub(crate) fn release_freed(&mut self) {
+        if self.garbage.is_empty() {
+            return;
+        }
+        if let Ok(mut inner) = self.inner.lock() {
+            if inner.live.load(AtomicOrdering::SeqCst) == 0 {
+                inner.free.append(&mut self.garbage);
+            } else {
+                self.garbage.clear();
+            }
+        }
     }
     pub(crate) fn change(&mut self, key: Key, value: Option<Vec<u8>>) -> StorageResult<()> {
         self.change_private(key, value).map_err(|mut error| {
@@ -870,7 +947,15 @@ impl PagerWrite {
             for chunk in value.chunks(PAYLOAD - 8).rev() {
                 let mut bytes = page.to_le_bytes().to_vec();
                 bytes.extend_from_slice(chunk);
-                page = inner.append(3, &bytes, self.current.generation, self.current.lsn)?;
+                page = alloc_page(
+                    &mut inner,
+                    3,
+                    &bytes,
+                    page,
+                    self.current.generation,
+                    self.current.lsn,
+                    true,
+                )?;
             }
             ValueRef {
                 page,
@@ -890,6 +975,7 @@ impl PagerWrite {
                 Node::Leaf(vec![(key, reference)]),
                 self.current.generation,
                 self.current.lsn,
+                true,
             )?
         } else {
             insert(
@@ -900,6 +986,8 @@ impl PagerWrite {
                 self.current.generation,
                 self.current.lsn,
                 0,
+                &mut self.garbage,
+                true,
             )?
         };
         while children.len() > 1 {
@@ -908,6 +996,7 @@ impl PagerWrite {
                 Node::Branch(children),
                 self.current.generation,
                 self.current.lsn,
+                true,
             )?;
         }
         self.current.root = children[0].1;
@@ -1006,6 +1095,7 @@ impl Iterator for RangeCursor {
         }
     }
 }
+#[allow(clippy::too_many_arguments)]
 fn insert(
     inner: &mut Inner,
     id: PageId,
@@ -1014,6 +1104,8 @@ fn insert(
     generation: u64,
     lsn: u64,
     depth: usize,
+    garbage: &mut BTreeSet<PageId>,
+    reuse: bool,
 ) -> StorageResult<Vec<(Key, PageId)>> {
     if depth > 64 {
         return Err(corrupt("tree insertion depth/cycle limit"));
@@ -1021,32 +1113,60 @@ fn insert(
     let node = match inner.node(id)? {
         Node::Leaf(mut entries) => {
             match entries.binary_search_by(|(k, _)| k.cmp(&key)) {
-                Ok(i) => entries[i].1 = value,
-                Err(i) => entries.insert(i, (key, value)),
-            };
+                Ok(i) => {
+                    if reuse {
+                        let old = std::mem::replace(&mut entries[i].1, value);
+                        free_value_chain(inner, &old, garbage)?;
+                        garbage.insert(id);
+                    } else {
+                        entries[i].1 = value;
+                    }
+                }
+                Err(i) => {
+                    entries.insert(i, (key, value));
+                    if reuse {
+                        garbage.insert(id);
+                    }
+                }
+            }
             Node::Leaf(entries)
         }
         Node::Branch(mut children) => {
             let i = children
                 .partition_point(|(k, _)| k <= &key)
                 .saturating_sub(1);
-            let split = insert(inner, children[i].1, key, value, generation, lsn, depth + 1)?;
+            let split = insert(
+                inner,
+                children[i].1,
+                key,
+                value,
+                generation,
+                lsn,
+                depth + 1,
+                garbage,
+                reuse,
+            )?;
             children.splice(i..=i, split);
+            if reuse {
+                garbage.insert(id);
+            }
             Node::Branch(children)
         }
     };
-    write_nodes(inner, node, generation, lsn)
+    write_nodes(inner, node, generation, lsn, reuse)
 }
 fn write_nodes(
     inner: &mut Inner,
     node: Node,
     generation: u64,
     lsn: u64,
+    reuse: bool,
 ) -> StorageResult<Vec<(Key, PageId)>> {
-    let (_, data) = encode_node(&node)?;
+    let (kind, data) = encode_node(&node)?;
     if data.len() <= PAYLOAD {
         let key = first_key(&node);
-        let id = inner.append_node(&node, generation, lsn)?;
+        let min = node_min(&node);
+        let id = alloc_page(inner, kind, &data, min, generation, lsn, reuse)?;
         return Ok(vec![(key, id)]);
     }
     let (a, b) = match node {
@@ -1059,9 +1179,90 @@ fn write_nodes(
             (Node::Branch(entries), Node::Branch(rest))
         }
     };
-    let mut output = write_nodes(inner, a, generation, lsn)?;
-    output.extend(write_nodes(inner, b, generation, lsn)?);
+    let mut output = write_nodes(inner, a, generation, lsn, reuse)?;
+    output.extend(write_nodes(inner, b, generation, lsn, reuse)?);
     Ok(output)
+}
+/// Highest page referenced by a node. Reused page ids must stay above it so
+/// immutable-child ordering invariants keep holding after in-place reuse.
+fn node_min(node: &Node) -> PageId {
+    match node {
+        Node::Leaf(entries) => entries
+            .iter()
+            .map(|(_, r)| if r.deleted { 0 } else { r.page })
+            .max()
+            .unwrap_or(0),
+        Node::Branch(children) => children.iter().map(|(_, id)| *id).max().unwrap_or(0),
+    }
+}
+/// Allocate a page: reuse the smallest free page above `min` when allowed,
+/// otherwise append to the file.
+fn alloc_page(
+    inner: &mut Inner,
+    kind: u8,
+    payload: &[u8],
+    min: PageId,
+    generation: u64,
+    lsn: u64,
+    reuse: bool,
+) -> StorageResult<PageId> {
+    if payload.len() > PAYLOAD {
+        return Err(err(StorageErrorKind::Limit, "page payload too large"));
+    }
+    if reuse {
+        if let Some(id) = inner
+            .free
+            .range((RangeBound::Excluded(min), RangeBound::Unbounded))
+            .next()
+            .copied()
+        {
+            inner.free.remove(&id);
+            inner.overwrite(id, kind, payload, generation, lsn)?;
+            return Ok(id);
+        }
+    }
+    inner.append(kind, payload, generation, lsn)
+}
+/// Collect every overflow page of a replaced value so it can be reclaimed.
+fn free_value_chain(
+    inner: &mut Inner,
+    value: &ValueRef,
+    garbage: &mut BTreeSet<PageId>,
+) -> StorageResult<()> {
+    if value.deleted || value.page == 0 {
+        return Ok(());
+    }
+    let limit = usize::try_from(value.len)
+        .unwrap_or(usize::MAX)
+        .div_ceil(PAYLOAD - 8)
+        .max(1);
+    let mut id = value.page;
+    let mut seen = 0usize;
+    while id != 0 {
+        seen += 1;
+        if seen > limit {
+            return Err(corrupt("overflow chain cycle/length mismatch"));
+        }
+        garbage.insert(id);
+        let p = inner.read(id)?;
+        if p[4] != 3 {
+            return Err(corrupt("invalid overflow page"));
+        }
+        let next = u64at(p.as_ref(), 48);
+        if next >= id {
+            return Err(corrupt("overflow chain is not backwards"));
+        }
+        id = next;
+    }
+    Ok(())
+}
+fn register_live(inner: &Arc<Mutex<Inner>>) -> Arc<AtomicUsize> {
+    let live = match inner.lock() {
+        Ok(inner) => inner.live.clone(),
+        Err(_) => Arc::new(AtomicUsize::new(0)),
+    };
+    live.fetch_add(1, AtomicOrdering::SeqCst);
+    live
 }
 fn first_key(node: &Node) -> Key {
     match node {
@@ -1192,6 +1393,28 @@ fn decode_node(kind: u8, data: &[u8]) -> StorageResult<Node> {
     } else {
         Ok(Node::Branch(children))
     }
+}
+fn encode_page(
+    id: PageId,
+    kind: u8,
+    payload: &[u8],
+    generation: u64,
+    lsn: u64,
+) -> StorageResult<[u8; PAGE]> {
+    if payload.len() > PAYLOAD {
+        return Err(err(StorageErrorKind::Limit, "page payload too large"));
+    }
+    let mut page = [0u8; PAGE];
+    page[..4].copy_from_slice(b"PGV2");
+    page[4] = kind;
+    page[8..16].copy_from_slice(&id.to_le_bytes());
+    page[16..24].copy_from_slice(&generation.to_le_bytes());
+    page[24..32].copy_from_slice(&lsn.to_le_bytes());
+    page[36..40].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+    page[48..48 + payload.len()].copy_from_slice(payload);
+    let crc = page_checksum(&page);
+    page[40..44].copy_from_slice(&crc.to_le_bytes());
+    Ok(page)
 }
 fn page_checksum(b: &[u8; PAGE]) -> u32 {
     let mut copy = *b;

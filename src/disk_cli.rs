@@ -1,4 +1,6 @@
 //! Disk-authoritative SQL script runner with bounded input and row output.
+//! Supports sqlite3-style dot commands and output modes for scripts.
+#![allow(clippy::too_many_arguments)]
 
 use rusql::{
     ast::Statement,
@@ -6,7 +8,7 @@ use rusql::{
     QueryResult, Value,
 };
 use std::fs::{File, OpenOptions};
-use std::io::{self, BufWriter, IsTerminal, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufReader, BufWriter, IsTerminal, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -20,6 +22,12 @@ struct Args {
     sort_bytes: Option<usize>,
     import: Option<String>,
     export: Option<String>,
+    vacuum: Option<String>,
+    headers: Option<bool>,
+    mode: Option<String>,
+    separator: Option<String>,
+    nullvalue: Option<String>,
+    commands: Vec<String>,
 }
 enum Input {
     Sql(String),
@@ -29,6 +37,37 @@ enum Input {
     Dump(String),
     Restore(String),
 }
+
+const HELP: &str = "rusql DATABASE [-e SQL | -f FILE] [--atomic] [--checkpoint]
+SQL executes from disk pages with bounded caches and work files.
+-f - reads stdin; SELECT output streams. DATABASE is required.
+--cache-pages N bounds the page cache; --sort-bytes N bounds sort runs.
+--import-csv TABLE PATH / --export-csv TABLE PATH stream typed CSV.
+--dump PATH / --restore PATH stream SQL; PATH - uses stdin/stdout.
+--import SOURCE migrates to a fresh DATABASE (RUSQL formats or SQLite 3
+files); --export DEST writes an exact portable snapshot; --vacuum DEST
+writes a compacted fresh database with dead pages removed.
+Output flags: -header | -noheader, -list | -tabs | -csv, -separator S,
+-nullvalue TEXT, -cmd COMMAND (run before input).
+Scripts accept sqlite3-style dot commands: .tables .schema .indexes
+.databases .mode .headers .footer .separator .nullvalue .read .import
+.dump .quit .help.
+Durable storage syncs files; Unix also syncs directories.";
+
+const DOT_HELP: &str = ".databases              List databases and their files
+.dump                   Emit SQL schema and rows
+.footer on|off          Show or hide the (N rows) footer
+.headers on|off         Show or hide column headers
+.help                   Show this message
+.import FILE TABLE      Import CSV records into a table
+.indexes [PATTERN]      List index names
+.mode list|tabs|csv|insert [TABLE]  Set output mode
+.nullvalue TEXT         Set the text printed for NULL
+.quit                   Exit the script
+.read FILE              Run a script file
+.schema                 Show table, index, view and trigger definitions
+.separator TEXT         Set the column separator
+.tables [PATTERN]       List table and view names";
 
 pub fn run() -> Result<(), String> {
     let mut args = Args::default();
@@ -41,31 +80,23 @@ pub fn run() -> Result<(), String> {
         match word.as_str() {
             "--" if !positional => positional = true,
             "--help" | "-h" if !positional => {
-                println!(
-                    "rusql DATABASE [-e SQL | -f FILE] [--atomic] [--checkpoint]\n\
-                    SQL executes from disk pages with bounded caches and work files.\n\
-                    -f - reads stdin; SELECT output streams. DATABASE is required.\n\
-                    --cache-pages N bounds the page cache; --sort-bytes N bounds sort runs.\n\
-                    --import-csv TABLE PATH / --export-csv TABLE PATH stream typed CSV.\n\
-                    --dump PATH / --restore PATH stream SQL; PATH - uses stdin/stdout.\n\
-                    --import SOURCE migrates to a fresh DATABASE; --export DEST writes\n\
-                    an exact portable snapshot. Export destinations must be new.\n\
-                    Persistent storage requires Unix directory sync."
-                );
+                println!("{HELP}");
                 return Ok(());
             }
             "--version" | "-V" if !positional => {
                 println!("rusql {}", env!("CARGO_PKG_VERSION"));
                 return Ok(());
             }
-            "--import" | "--export" if !positional => {
+            "--import" | "--export" | "--vacuum" if !positional => {
                 let value = words
                     .next()
                     .ok_or_else(|| format!("{word} requires a path"))?;
                 let slot = if word == "--import" {
                     &mut args.import
-                } else {
+                } else if word == "--export" {
                     &mut args.export
+                } else {
+                    &mut args.vacuum
                 };
                 if slot.replace(value).is_some() {
                     return Err(format!("{word} specified twice"));
@@ -73,6 +104,29 @@ pub fn run() -> Result<(), String> {
             }
             "--atomic" if !positional => args.atomic = true,
             "--checkpoint" if !positional => args.checkpoint = true,
+            "-header" if !positional => args.headers = Some(true),
+            "-noheader" if !positional => args.headers = Some(false),
+            "-csv" if !positional => args.mode = Some("csv".into()),
+            "-list" if !positional => args.mode = Some("list".into()),
+            "-tabs" if !positional => args.mode = Some("tabs".into()),
+            "-separator" | "-nullvalue" | "-cmd" if !positional => {
+                let value = words
+                    .next()
+                    .ok_or_else(|| format!("{word} requires an argument"))?;
+                match word.as_str() {
+                    "-separator" => {
+                        if args.separator.replace(value).is_some() {
+                            return Err("-separator specified twice".into());
+                        }
+                    }
+                    "-nullvalue" => {
+                        if args.nullvalue.replace(value).is_some() {
+                            return Err("-nullvalue specified twice".into());
+                        }
+                    }
+                    _ => args.commands.push(value),
+                }
+            }
             "--import-csv" | "--export-csv" if !positional => {
                 if args.input.is_some() {
                     return Err("use only one SQL, CSV, dump or restore input mode".into());
@@ -189,56 +243,60 @@ pub fn run() -> Result<(), String> {
                 .map_err(|e| e.to_string())?;
             None
         }
-        None if args.checkpoint || args.import.is_some() || args.export.is_some() => None,
+        None if args.checkpoint
+            || args.import.is_some()
+            || args.export.is_some()
+            || args.vacuum.is_some()
+            || !args.commands.is_empty() =>
+        {
+            None
+        }
         None if !io::stdin().is_terminal() => Some(Box::new(io::stdin())),
         None => return Err("provide -e SQL, -f FILE or piped SQL".into()),
     };
-    if let Some(input) = input {
-        let mut output = Output::new(args.atomic).map_err(|e| e.to_string())?;
+    if input.is_some() || !args.commands.is_empty() {
+        let mut format = Format::default();
+        if let Some(mode) = &args.mode {
+            apply_mode(&mut format, mode, None)?;
+        }
+        if let Some(headers) = args.headers {
+            format.headers = headers;
+        }
+        if let Some(separator) = args.separator {
+            format.separator = separator;
+        }
+        if let Some(nullvalue) = args.nullvalue {
+            format.nullvalue = nullvalue;
+        }
+        let mut shell = Shell {
+            format,
+            atomic: args.atomic,
+            max_sql,
+            output: Output::new(args.atomic).map_err(|e| e.to_string())?,
+            quit: false,
+            depth: 0,
+        };
         if args.atomic {
             db.begin().map_err(|e| e.to_string())?;
         }
-        let execution = statements(input, max_sql, |sql| {
-            let parsed = rusql::parser::parse_statements(sql).map_err(|e| e.to_string())?;
-            for statement in parsed {
-                if args.atomic
-                    && matches!(
-                        statement,
-                        Statement::Begin | Statement::Commit | Statement::Rollback
-                    )
-                {
-                    return Err("transaction control is not allowed with --atomic".into());
-                }
-                if is_read(&statement) {
-                    let mut rows = db.query(sql).map_err(|e| e.to_string())?;
-                    writeln!(output, "{}", rows.columns().join("\t")).map_err(|e| e.to_string())?;
-                    let mut count = 0u64;
-                    for row in &mut rows {
-                        let row = row.map_err(|e| e.to_string())?;
-                        write_row(&mut output, &row).map_err(|e| e.to_string())?;
-                        count = count.checked_add(1).ok_or("output row count overflow")?;
-                    }
-                    writeln!(output, "({count} rows)").map_err(|e| e.to_string())?;
-                } else {
-                    let result = if args.atomic {
-                        db.execute_deferred(&statement)
-                    } else {
-                        db.execute(&statement)
-                    }
-                    .map_err(|e| e.to_string())?;
-                    match result {
-                        QueryResult::Command { tag, affected } => {
-                            writeln!(output, "{tag} {affected}").map_err(|e| e.to_string())?
-                        }
-                        QueryResult::Select { .. } => {
-                            return Err("read statement was not routed to streaming output".into())
-                        }
-                    }
+        let mut failure = None;
+        for command in &args.commands {
+            if let Err(error) = shell.command(&mut db, command) {
+                failure = Some(error);
+                break;
+            }
+            if shell.quit {
+                break;
+            }
+        }
+        if failure.is_none() && !shell.quit {
+            if let Some(input) = input {
+                if let Err(error) = shell.script(&mut db, input, 0) {
+                    failure = Some(error);
                 }
             }
-            Ok(())
-        });
-        if let Err(error) = execution {
+        }
+        if let Some(error) = failure {
             if db.in_transaction() {
                 let _ = db.rollback();
             }
@@ -250,7 +308,7 @@ pub fn run() -> Result<(), String> {
             db.rollback().map_err(|e| e.to_string())?;
             return Err("script ended with an open transaction; changes were rolled back".into());
         }
-        output.publish().map_err(|e| {
+        shell.output.publish().map_err(|e| {
             if args.atomic {
                 format!("transaction committed; output failed: {e}")
             } else {
@@ -264,28 +322,639 @@ pub fn run() -> Result<(), String> {
     if let Some(destination) = args.export {
         db.export(destination).map_err(|e| e.to_string())?;
     }
+    if let Some(destination) = args.vacuum {
+        db.vacuum(destination).map_err(|e| e.to_string())?;
+    }
     Ok(())
 }
+
 fn is_read(statement: &Statement) -> bool {
     match statement {
-        Statement::Select(_) | Statement::CompoundSelect(_) => true,
+        Statement::Select(_)
+        | Statement::CompoundSelect(_)
+        | Statement::Values { .. }
+        | Statement::Pragma { .. } => true,
         Statement::Derived(query) => is_read(query),
-        Statement::With { ctes, body } => ctes.iter().all(|c| is_read(&c.query)) && is_read(body),
+        Statement::With { ctes, body } | Statement::WithRecursive { ctes, body } => {
+            ctes.iter().all(|c| is_read(&c.query)) && is_read(body)
+        }
         _ => false,
     }
 }
-fn write_row(output: &mut impl Write, row: &[Value]) -> io::Result<()> {
-    for (index, value) in row.iter().enumerate() {
-        if index != 0 {
-            write!(output, "\t")?;
-        }
-        write!(output, "{}", value.to_display())?;
-    }
-    writeln!(output)
+
+#[derive(Clone, PartialEq)]
+enum Mode {
+    List,
+    Csv,
+    Insert(Option<String>),
 }
 
-/// Parse at most one bounded statement at a time, retaining quote/comment state
-/// across buffered reads. A script can be much larger than the process memory.
+#[derive(Clone)]
+struct Format {
+    headers: bool,
+    footer: bool,
+    separator: String,
+    nullvalue: String,
+    mode: Mode,
+}
+
+impl Default for Format {
+    fn default() -> Self {
+        Self {
+            headers: true,
+            footer: true,
+            separator: "\t".into(),
+            nullvalue: "NULL".into(),
+            mode: Mode::List,
+        }
+    }
+}
+
+impl Format {
+    fn write_header(&self, out: &mut impl Write, columns: &[String]) -> io::Result<()> {
+        match self.mode {
+            Mode::Insert(_) => Ok(()),
+            Mode::Csv => {
+                if !self.headers {
+                    return Ok(());
+                }
+                self.write_csv(out, columns.iter().map(String::as_str))
+            }
+            Mode::List => {
+                if !self.headers {
+                    return Ok(());
+                }
+                for (index, column) in columns.iter().enumerate() {
+                    if index > 0 {
+                        out.write_all(self.separator.as_bytes())?;
+                    }
+                    out.write_all(column.as_bytes())?;
+                }
+                out.write_all(b"\n")
+            }
+        }
+    }
+
+    fn write_csv<'a>(
+        &self,
+        out: &mut impl Write,
+        fields: impl Iterator<Item = &'a str>,
+    ) -> io::Result<()> {
+        for (index, field) in fields.enumerate() {
+            if index > 0 {
+                out.write_all(b",")?;
+            }
+            if field.contains([',', '"', '\n', '\r']) {
+                out.write_all(b"\"")?;
+                out.write_all(field.replace('"', "\"\"").as_bytes())?;
+                out.write_all(b"\"")?;
+            } else {
+                out.write_all(field.as_bytes())?;
+            }
+        }
+        out.write_all(b"\n")
+    }
+
+    fn csv_field(&self, value: &Value) -> String {
+        match value {
+            Value::Null => self.nullvalue.clone(),
+            Value::Blob(bytes) => {
+                let mut text = String::from("X'");
+                for byte in bytes {
+                    text.push_str(&format!("{byte:02X}"));
+                }
+                text.push('\'');
+                text
+            }
+            other => other.to_text(),
+        }
+    }
+
+    fn write_row(&self, out: &mut impl Write, row: &[Value]) -> io::Result<()> {
+        match &self.mode {
+            Mode::Insert(table) => {
+                let table = table.as_deref().unwrap_or("table");
+                write!(
+                    out,
+                    "INSERT INTO \"{}\" VALUES(",
+                    table.replace('"', "\"\"")
+                )?;
+                for (index, value) in row.iter().enumerate() {
+                    if index > 0 {
+                        out.write_all(b",")?;
+                    }
+                    write!(out, "{}", sql_literal(value))?;
+                }
+                out.write_all(b");\n")
+            }
+            Mode::Csv => {
+                let fields: Vec<String> = row.iter().map(|value| self.csv_field(value)).collect();
+                self.write_csv(out, fields.iter().map(String::as_str))
+            }
+            Mode::List => {
+                for (index, value) in row.iter().enumerate() {
+                    if index > 0 {
+                        out.write_all(self.separator.as_bytes())?;
+                    }
+                    let text = if value.is_null() {
+                        self.nullvalue.clone()
+                    } else {
+                        value.to_display()
+                    };
+                    out.write_all(text.as_bytes())?;
+                }
+                out.write_all(b"\n")
+            }
+        }
+    }
+}
+
+fn sql_literal(value: &Value) -> String {
+    match value {
+        Value::Null => "NULL".into(),
+        Value::Boolean(flag) => if *flag { "1" } else { "0" }.into(),
+        Value::Integer(number) => number.to_string(),
+        Value::Real(number) => number.to_string(),
+        Value::Text(text) => format!("'{}'", text.replace('\'', "''")),
+        Value::Blob(bytes) => {
+            let mut text = String::from("X'");
+            for byte in bytes {
+                text.push_str(&format!("{byte:02X}"));
+            }
+            text.push('\'');
+            text
+        }
+    }
+}
+
+fn apply_mode(format: &mut Format, mode: &str, table: Option<String>) -> Result<(), String> {
+    match mode {
+        "list" => {
+            format.mode = Mode::List;
+            format.separator = "|".into();
+        }
+        "tabs" => {
+            format.mode = Mode::List;
+            format.separator = "\t".into();
+        }
+        "csv" => {
+            format.mode = Mode::Csv;
+            format.separator = ",".into();
+            format.footer = false;
+        }
+        "insert" => {
+            format.mode = Mode::Insert(table);
+            format.footer = false;
+        }
+        other => return Err(format!("unsupported output mode: {other}")),
+    }
+    Ok(())
+}
+
+struct Shell {
+    format: Format,
+    atomic: bool,
+    max_sql: usize,
+    output: Output,
+    quit: bool,
+    depth: usize,
+}
+
+impl Shell {
+    fn command(&mut self, db: &mut Database, text: &str) -> Result<(), String> {
+        let trimmed = text.trim_start();
+        if trimmed.starts_with('.') {
+            self.dot(db, trimmed)
+        } else {
+            self.run_sql(db, text)
+        }
+    }
+
+    fn run_sql(&mut self, db: &mut Database, sql: &str) -> Result<(), String> {
+        let parsed = rusql::parser::parse_statements(sql).map_err(|e| e.to_string())?;
+        for statement in parsed {
+            if self.atomic
+                && matches!(
+                    statement,
+                    Statement::Begin
+                        | Statement::Commit
+                        | Statement::Rollback
+                        | Statement::Savepoint(_)
+                        | Statement::ReleaseSavepoint(_)
+                        | Statement::RollbackTo(_)
+                )
+            {
+                return Err("transaction control is not allowed with --atomic".into());
+            }
+            if is_read(&statement) {
+                let mut rows = db.query(sql).map_err(|e| e.to_string())?;
+                let columns = rows.columns().to_vec();
+                self.format
+                    .write_header(&mut self.output, &columns)
+                    .map_err(|e| e.to_string())?;
+                let mut count = 0u64;
+                for row in &mut rows {
+                    let row = row.map_err(|e| e.to_string())?;
+                    self.format
+                        .write_row(&mut self.output, &row)
+                        .map_err(|e| e.to_string())?;
+                    count = count.checked_add(1).ok_or("output row count overflow")?;
+                }
+                if self.format.footer && matches!(self.format.mode, Mode::List) {
+                    writeln!(self.output, "({count} rows)").map_err(|e| e.to_string())?;
+                }
+            } else {
+                let result = if self.atomic {
+                    db.execute_deferred(&statement)
+                } else {
+                    db.execute(&statement)
+                }
+                .map_err(|e| e.to_string())?;
+                match result {
+                    QueryResult::Command { tag, affected } => {
+                        writeln!(self.output, "{tag} {affected}").map_err(|e| e.to_string())?
+                    }
+                    QueryResult::Select { .. } => {
+                        return Err("read statement was not routed to streaming output".into())
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Read at most one bounded statement at a time. A line that starts with
+    /// `.` at a neutral point is a dot command; everything else is SQL with
+    /// quote and comment state retained across lines.
+    fn script(&mut self, db: &mut Database, input: impl Read, depth: usize) -> Result<(), String> {
+        if depth > 8 {
+            return Err("nested .read depth exceeds 8".into());
+        }
+        let max = self.max_sql;
+        let mut reader = BufReader::new(input).bytes().peekable();
+        let mut statement: Vec<u8> = Vec::new();
+        let mut quote: Option<u8> = None;
+        let mut comments = 0usize;
+        let mut line_comment = false;
+        let mut line_start = true;
+        while !self.quit {
+            if line_start
+                && quote.is_none()
+                && comments == 0
+                && !line_comment
+                && statement.iter().all(|byte| byte.is_ascii_whitespace())
+                && matches!(reader.peek(), Some(Ok(b'.')))
+            {
+                let mut line = Vec::new();
+                for byte in reader.by_ref() {
+                    let byte = byte.map_err(|e| e.to_string())?;
+                    if byte == b'\n' {
+                        break;
+                    }
+                    if byte != b'\r' {
+                        line.push(byte);
+                        if line.len() > max {
+                            return Err("SQL statement byte limit exceeded".into());
+                        }
+                    }
+                }
+                statement.clear();
+                let line = String::from_utf8(line)
+                    .map_err(|_| "dot command is not valid UTF-8".to_string())?;
+                self.dot(db, &line)?;
+                continue;
+            }
+            let Some(byte) = reader.next() else { break };
+            let byte = byte.map_err(|e| e.to_string())?;
+            push_statement(&mut statement, byte, max)?;
+            let next = reader.peek().and_then(|b| b.as_ref().ok()).copied();
+            let doubled = if line_comment {
+                if byte == b'\n' {
+                    line_comment = false;
+                }
+                false
+            } else if comments > 0 {
+                if byte == b'/' && next == Some(b'*') {
+                    comments = comments
+                        .checked_add(1)
+                        .ok_or_else(|| "SQL comment nesting overflow".to_string())?;
+                    true
+                } else if byte == b'*' && next == Some(b'/') {
+                    comments -= 1;
+                    true
+                } else {
+                    false
+                }
+            } else if let Some(delimiter) = quote {
+                if byte == delimiter {
+                    if next == Some(delimiter) {
+                        true
+                    } else {
+                        quote = None;
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else if byte == b'-' && next == Some(b'-') {
+                line_comment = true;
+                true
+            } else if byte == b'/' && next == Some(b'*') {
+                comments = 1;
+                true
+            } else if matches!(byte, b'\'' | b'"' | b'`') {
+                quote = Some(byte);
+                false
+            } else {
+                if byte == b';' {
+                    let sql = std::str::from_utf8(&statement).map_err(|e| e.to_string())?;
+                    self.run_sql(db, sql)?;
+                    statement.clear();
+                }
+                false
+            };
+            line_start = byte == b'\n';
+            if doubled {
+                let next = reader
+                    .next()
+                    .expect("peeked byte")
+                    .map_err(|e| e.to_string())?;
+                push_statement(&mut statement, next, max)?;
+            }
+        }
+        if !statement.is_empty() && statement.iter().any(|byte| !byte.is_ascii_whitespace()) {
+            let sql = std::str::from_utf8(&statement).map_err(|e| e.to_string())?;
+            self.run_sql(db, sql)?;
+        }
+        Ok(())
+    }
+
+    fn dot(&mut self, db: &mut Database, line: &str) -> Result<(), String> {
+        let body = line.strip_prefix('.').unwrap_or(line).trim();
+        let (name, rest) = match body.split_once(char::is_whitespace) {
+            Some((name, rest)) => (name, rest.trim()),
+            None => (body, ""),
+        };
+        match name {
+            "help" => writeln!(self.output, "{DOT_HELP}").map_err(|e| e.to_string()),
+            "quit" | "exit" => {
+                self.quit = true;
+                Ok(())
+            }
+            "headers" | "header" => {
+                self.format.headers = parse_bool(rest, ".headers")?;
+                Ok(())
+            }
+            "footer" => {
+                self.format.footer = parse_bool(rest, ".footer")?;
+                Ok(())
+            }
+            "separator" => {
+                let args = split_dot_args(rest);
+                let [value] = args.as_slice() else {
+                    return Err(".separator requires one string".into());
+                };
+                self.format.separator = unescape(value);
+                Ok(())
+            }
+            "nullvalue" => {
+                let args = split_dot_args(rest);
+                let [value] = args.as_slice() else {
+                    return Err(".nullvalue requires one string".into());
+                };
+                self.format.nullvalue = unescape(value);
+                Ok(())
+            }
+            "mode" => {
+                let mut words = rest.split_whitespace();
+                let mode = words.next().ok_or(".mode requires an argument")?;
+                let table = if mode == "insert" {
+                    words.next().map(str::to_string)
+                } else {
+                    None
+                };
+                if words.next().is_some() {
+                    return Err(".mode takes at most one table name in insert mode".into());
+                }
+                apply_mode(&mut self.format, mode, table)
+            }
+            "tables" => {
+                let names = schema_names(db)?;
+                let pattern = if rest.is_empty() { None } else { Some(rest) };
+                let mut shown: Vec<String> = names
+                    .into_iter()
+                    .filter(|(_, kind, name)| {
+                        matches!(kind.as_str(), "table" | "view")
+                            && pattern.is_none_or(|p| like_match(p, name))
+                    })
+                    .map(|(_, _, name)| name)
+                    .collect();
+                shown.sort_by_key(|name| name.to_ascii_lowercase());
+                if !shown.is_empty() {
+                    writeln!(self.output, "{}", shown.join(" ")).map_err(|e| e.to_string())?;
+                }
+                Ok(())
+            }
+            "indexes" => {
+                let names = schema_names(db)?;
+                let pattern = if rest.is_empty() { None } else { Some(rest) };
+                let mut found = Vec::new();
+                for (_, kind, table) in names {
+                    if kind != "table" || !pattern.is_none_or(|p| like_match(p, &table)) {
+                        continue;
+                    }
+                    let sql = format!("PRAGMA index_list({})", quote_ident(&table));
+                    let rows = query_rows(db, &sql)?;
+                    for row in rows {
+                        if let Some(Value::Text(name)) = row.get(1) {
+                            found.push(name.clone());
+                        }
+                    }
+                }
+                found.sort_by_key(|name| name.to_ascii_lowercase());
+                found.dedup();
+                if !found.is_empty() {
+                    writeln!(self.output, "{}", found.join(" ")).map_err(|e| e.to_string())?;
+                }
+                Ok(())
+            }
+            "schema" => {
+                if !rest.is_empty() {
+                    return Err(".schema pattern filtering is not supported".into());
+                }
+                db.schema_sql(&mut self.output).map_err(|e| e.to_string())?;
+                self.output.flush().map_err(|e| e.to_string())
+            }
+            "databases" => {
+                for row in query_rows(db, "PRAGMA database_list")? {
+                    let name = row
+                        .get(1)
+                        .map(Value::to_display)
+                        .unwrap_or_else(|| "main".into());
+                    let file = row.get(2).map(Value::to_display).unwrap_or_default();
+                    writeln!(self.output, "{name}: {file}").map_err(|e| e.to_string())?;
+                }
+                Ok(())
+            }
+            "dump" => {
+                if !rest.is_empty() {
+                    return Err(".dump pattern filtering is not supported".into());
+                }
+                db.dump_sql(&mut self.output).map_err(|e| e.to_string())?;
+                self.output.flush().map_err(|e| e.to_string())
+            }
+            "read" => {
+                let args = split_dot_args(rest);
+                let [path] = args.as_slice() else {
+                    return Err(".read requires one file path".into());
+                };
+                let file = File::open(path).map_err(|e| e.to_string())?;
+                self.script(db, file, self.depth + 1)
+            }
+            "import" => {
+                let args = split_dot_args(rest);
+                let [path, table] = args.as_slice() else {
+                    return Err(".import requires FILE and TABLE".into());
+                };
+                let file = File::open(path).map_err(|e| e.to_string())?;
+                let count = db.import_csv(table, file).map_err(|e| e.to_string())?;
+                writeln!(self.output, "COPY {count}").map_err(|e| e.to_string())
+            }
+            other => Err(format!("unknown dot command: .{other}")),
+        }
+    }
+}
+
+fn parse_bool(text: &str, command: &str) -> Result<bool, String> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "on" | "true" | "yes" | "1" => Ok(true),
+        "off" | "false" | "no" | "0" => Ok(false),
+        _ => Err(format!("{command} requires on or off")),
+    }
+}
+
+fn unescape(text: &str) -> String {
+    let mut out = String::new();
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('t') => out.push('\t'),
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('\\') => out.push('\\'),
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
+fn split_dot_args(text: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut has = false;
+    for ch in text.chars() {
+        match quote {
+            Some(delimiter) => {
+                if ch == delimiter {
+                    quote = None;
+                } else {
+                    current.push(ch);
+                }
+            }
+            None if ch == '\'' || ch == '"' => {
+                quote = Some(ch);
+                has = true;
+            }
+            None if ch.is_whitespace() => {
+                if has {
+                    args.push(std::mem::take(&mut current));
+                    has = false;
+                }
+            }
+            None => {
+                current.push(ch);
+                has = true;
+            }
+        }
+    }
+    if has {
+        args.push(current);
+    }
+    args
+}
+
+fn quote_ident(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+fn query_rows(db: &mut Database, sql: &str) -> Result<Vec<Vec<Value>>, String> {
+    let cursor = db.query(sql).map_err(|e| e.to_string())?;
+    let mut rows = Vec::new();
+    for row in cursor {
+        rows.push(row.map_err(|e| e.to_string())?);
+    }
+    Ok(rows)
+}
+
+fn schema_names(db: &mut Database) -> Result<Vec<(String, String, String)>, String> {
+    let mut names = Vec::new();
+    for row in query_rows(db, "PRAGMA table_list")? {
+        if let (Some(Value::Text(schema)), Some(Value::Text(name)), Some(Value::Text(kind))) =
+            (row.first(), row.get(1), row.get(2))
+        {
+            names.push((schema.clone(), kind.clone(), name.clone()));
+        }
+    }
+    Ok(names)
+}
+
+fn like_match(pattern: &str, text: &str) -> bool {
+    let pattern: Vec<char> = pattern.to_ascii_lowercase().chars().collect();
+    let text: Vec<char> = text.to_ascii_lowercase().chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star = usize::MAX;
+    let mut mark = 0usize;
+    while ti < text.len() {
+        if pi < pattern.len() && (pattern[pi] == '_' || pattern[pi] == text[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < pattern.len() && pattern[pi] == '%' {
+            star = pi;
+            mark = ti;
+            pi += 1;
+        } else if star != usize::MAX {
+            pi = star + 1;
+            mark += 1;
+            ti = mark;
+        } else {
+            return false;
+        }
+    }
+    while pi < pattern.len() && pattern[pi] == '%' {
+        pi += 1;
+    }
+    pi == pattern.len()
+}
+
+fn push_statement(statement: &mut Vec<u8>, byte: u8, max: usize) -> Result<(), String> {
+    if statement.len() >= max {
+        return Err("SQL statement byte limit exceeded".into());
+    }
+    statement.push(byte);
+    Ok(())
+}
+
+/// Legacy helper retained for unit tests of the original statement splitter.
+#[cfg(test)]
 fn statements(
     input: impl Read,
     max: usize,

@@ -263,9 +263,12 @@ impl FusedIterator for QueryCursor {}
 
 fn read_query(statement: &Statement) -> bool {
     match statement {
-        Statement::Select(_) | Statement::CompoundSelect(_) => true,
+        Statement::Select(_)
+        | Statement::CompoundSelect(_)
+        | Statement::Values { .. }
+        | Statement::Pragma { .. } => true,
         Statement::Derived(query) => read_query(query),
-        Statement::With { ctes, body } => {
+        Statement::With { ctes, body } | Statement::WithRecursive { ctes, body } => {
             ctes.iter().all(|cte| read_query(&cte.query)) && read_query(body)
         }
         _ => false,

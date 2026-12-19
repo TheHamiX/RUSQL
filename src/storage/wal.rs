@@ -663,21 +663,22 @@ fn private_options() -> OpenOptions {
         OpenOptions::new()
     }
 }
+/// Flush directory metadata where the platform supports it. Unix syncs the
+/// directory itself. Windows cannot fsync a directory through the standard
+/// library; file flushes and NTFS metadata journaling provide ordering there.
 pub fn sync_directory(path: &Path) -> io::Result<()> {
-    File::open(path)?.sync_all()
-}
-fn ensure_persistent_platform() -> StorageResult<()> {
-    #[cfg(windows)]
+    #[cfg(unix)]
     {
-        Err(StorageError::new(
-            StorageErrorKind::Io,
-            "durable v2 persistence requires a platform with directory sync support; use Database::new on Windows",
-        ))
+        File::open(path)?.sync_all()
     }
-    #[cfg(not(windows))]
+    #[cfg(not(unix))]
     {
+        let _ = path;
         Ok(())
     }
+}
+fn ensure_persistent_platform() -> StorageResult<()> {
+    Ok(())
 }
 /// Create exclusively in the same directory, sync, replace, then sync metadata.
 /// After rename an error is an uncertain publication, never proof of rollback.
@@ -730,7 +731,10 @@ pub(crate) fn atomic_replace_with(
         fs::rename(&temp, path)?;
         observe(ReplaceBarrier::AfterRename)?;
         observe(ReplaceBarrier::BeforeDirectorySync)?;
+        #[cfg(unix)]
         factory(File::open(parent)?)?.sync_all()?;
+        #[cfg(not(unix))]
+        let _ = &parent;
         observe(ReplaceBarrier::AfterDirectorySync)
     })();
     if result.is_err() {

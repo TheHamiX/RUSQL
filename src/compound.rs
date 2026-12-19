@@ -1,7 +1,7 @@
 //! Flat compound SELECT evaluation; arms share the ordinary SELECT planner.
 
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::ast::{CompoundOperator, CompoundSelect, Expr};
 use crate::catalog::Catalog;
@@ -10,7 +10,7 @@ use crate::eval::{eval_const_int_bound, Scope};
 use crate::exec::{plan_select, run_select, QueryResult};
 use crate::params::Bindings;
 use crate::query_limits::QueryLimits;
-use crate::value::Row;
+use crate::value::{Row, Value};
 
 pub(crate) fn select_rows(
     cat: &Catalog,
@@ -42,22 +42,36 @@ pub(crate) fn select_rows(
     }
     let mut ordering = Vec::new();
     for order in &query.order_by {
-        let Expr::Column { table: None, name } = &order.expr else {
-            return Err(Error::new(
-                "compound ORDER BY requires an unqualified output name or alias",
-            ));
+        let position = match &order.expr {
+            Expr::Literal(Value::Integer(k)) => {
+                if *k < 1 || *k as usize > columns.len() {
+                    return Err(Error::new(format!(
+                        "compound ORDER BY term out of range - should be between 1 and {}",
+                        columns.len()
+                    )));
+                }
+                *k as usize - 1
+            }
+            Expr::Column { table: None, name } => {
+                let mut matches = columns
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, column)| column.eq_ignore_ascii_case(name));
+                let position = matches.next().map(|(index, _)| index);
+                if position.is_none() || matches.next().is_some() {
+                    return Err(Error::new(format!(
+                        "unknown or ambiguous compound ORDER BY output: {name}"
+                    )));
+                }
+                position.expect("one output matched")
+            }
+            _ => {
+                return Err(Error::new(
+                    "compound ORDER BY requires an unqualified output name, alias or ordinal",
+                ));
+            }
         };
-        let mut matches = columns
-            .iter()
-            .enumerate()
-            .filter(|(_, column)| column.eq_ignore_ascii_case(name));
-        let position = matches.next().map(|(index, _)| index);
-        if position.is_none() || matches.next().is_some() {
-            return Err(Error::new(format!(
-                "unknown or ambiguous compound ORDER BY output: {name}"
-            )));
-        }
-        ordering.push((position.expect("one output matched"), order.desc));
+        ordering.push((position, order.desc));
     }
     for expr in query.limit.iter().chain(query.offset.iter()) {
         crate::validate::expression(expr, &Scope::default(), false, bindings)?;
@@ -85,7 +99,8 @@ pub(crate) fn select_rows(
         };
         // Apply each operator to the entire accumulated left side. A UNION
         // after UNION ALL must also remove duplicates already on the left.
-        if index > 0 && query.operators[index - 1] == CompoundOperator::Union {
+        let operator = (index > 0).then(|| query.operators[index - 1]);
+        if operator == Some(CompoundOperator::Union) {
             // Borrow row keys while choosing representatives: cloning complete
             // TEXT/BLOB payloads for a second hash set would double their memory.
             let mut keep = Vec::with_capacity(rows.len().saturating_add(branch.len()));
@@ -114,6 +129,73 @@ pub(crate) fn select_rows(
                     rows.push(row);
                 }
             }
+        } else if matches!(
+            operator,
+            Some(
+                CompoundOperator::Intersect
+                    | CompoundOperator::IntersectAll
+                    | CompoundOperator::Except
+                    | CompoundOperator::ExceptAll
+            )
+        ) {
+            let retain_right = matches!(
+                operator,
+                Some(CompoundOperator::Intersect | CompoundOperator::IntersectAll)
+            );
+            let all = matches!(
+                operator,
+                Some(CompoundOperator::IntersectAll | CompoundOperator::ExceptAll)
+            );
+            // Borrow both sides as keys so large TEXT/BLOB payloads are cloned
+            // at most once. Plain INTERSECT/EXCEPT return distinct rows; the
+            // ALL forms keep the minimum (INTERSECT) or remaining (EXCEPT)
+            // count of each row.
+            let mut kept: Vec<Row> = Vec::new();
+            bytes = 0;
+            {
+                let mut seen: HashSet<&Row> = HashSet::new();
+                let mut right: HashSet<&Row> = HashSet::new();
+                let mut counts: HashMap<&Row, usize> = HashMap::new();
+                if all {
+                    for row in &branch {
+                        *counts.entry(row).or_insert(0) += 1;
+                    }
+                } else {
+                    for row in &branch {
+                        right.insert(row);
+                    }
+                }
+                for row in &rows {
+                    bindings.step(1)?;
+                    let keep = if all && retain_right {
+                        match counts.get_mut(row) {
+                            Some(remaining) if *remaining > 0 => {
+                                *remaining -= 1;
+                                true
+                            }
+                            _ => false,
+                        }
+                    } else if all {
+                        match counts.get_mut(row) {
+                            Some(remaining) if *remaining > 0 => {
+                                *remaining -= 1;
+                                false
+                            }
+                            _ => true,
+                        }
+                    } else {
+                        right.contains(row) == retain_right && seen.insert(row)
+                    };
+                    if keep {
+                        charge_row(limits, kept.len(), &mut bytes, row)?;
+                        execution.check_rows(kept.len().saturating_add(1), "compound output")?;
+                        let mut total = 0;
+                        execution.charge_bytes(&mut total, bytes, "compound output")?;
+                        kept.push(row.clone());
+                    }
+                }
+            }
+            rows = kept;
         } else {
             for row in branch {
                 bindings.step(1)?;

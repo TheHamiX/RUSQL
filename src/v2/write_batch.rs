@@ -9,6 +9,88 @@ use crate::{
 };
 use std::collections::{BTreeMap, HashSet};
 
+/// Mirror catalog triggers into metadata keys so checkpoints recover them.
+pub(crate) fn sync_triggers(
+    catalog: &Catalog,
+    metadata: &mut BTreeMap<String, Vec<u8>>,
+) -> crate::Result<()> {
+    let mut desired = BTreeMap::new();
+    for trigger in catalog.triggers.values() {
+        let sql = crate::render::trigger_sql(trigger)?;
+        desired.insert(format!("trigger:{}", trigger.name), sql.into_bytes());
+    }
+    let stale: Vec<String> = metadata
+        .keys()
+        .filter(|key| key.starts_with("trigger:") && !desired.contains_key(*key))
+        .cloned()
+        .collect();
+    for key in stale {
+        metadata.remove(&key);
+    }
+    for (key, value) in desired {
+        metadata.insert(key, value);
+    }
+    Ok(())
+}
+
+/// Mirror attached catalogs into metadata keys so checkpoints and disk
+/// commits keep connection attachments alive across statements.
+pub(crate) fn sync_attached(
+    catalog: &Catalog,
+    metadata: &mut BTreeMap<String, Vec<u8>>,
+) -> crate::Result<()> {
+    let mut desired = BTreeMap::new();
+    for (name, attached) in &catalog.attached {
+        let (path, writable) = catalog
+            .attached_files
+            .get(name)
+            .cloned()
+            .unwrap_or_default();
+        let mut bytes = Vec::new();
+        bytes.push(u8::from(writable));
+        bytes.extend_from_slice(path.to_string_lossy().as_bytes());
+        bytes.push(0);
+        bytes.extend_from_slice(attached.to_storage_string().as_bytes());
+        desired.insert(format!("attach:{name}"), bytes);
+    }
+    let stale: Vec<String> = metadata
+        .keys()
+        .filter(|key| key.starts_with("attach:") && !desired.contains_key(*key))
+        .cloned()
+        .collect();
+    for key in stale {
+        metadata.remove(&key);
+    }
+    for (key, value) in desired {
+        metadata.insert(key, value);
+    }
+    Ok(())
+}
+
+/// Mirror catalog views into metadata keys so checkpoints recover them.
+pub(crate) fn sync_views(
+    catalog: &Catalog,
+    metadata: &mut BTreeMap<String, Vec<u8>>,
+) -> crate::Result<()> {
+    let mut desired = BTreeMap::new();
+    for view in catalog.views.values() {
+        let sql = crate::render::view_sql(view)?;
+        desired.insert(format!("view:{}", view.name), sql.into_bytes());
+    }
+    let stale: Vec<String> = metadata
+        .keys()
+        .filter(|key| key.starts_with("view:") && !desired.contains_key(*key))
+        .cloned()
+        .collect();
+    for key in stale {
+        metadata.remove(&key);
+    }
+    for (key, value) in desired {
+        metadata.insert(key, value);
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct Identity {
     pub id: TableId,
@@ -377,6 +459,19 @@ impl State {
             exec::execute_stmt_bound(&mut self.catalog, stmt, bindings, limits)
         });
         let result = result?;
+        let attached_target = match mutation {
+            Statement::Insert { table, .. }
+            | Statement::InsertSelect { table, .. }
+            | Statement::Update { table, .. }
+            | Statement::Delete { table, .. } => table.contains('.'),
+            _ => false,
+        };
+        if attached_target {
+            sync_views(&self.catalog, &mut self.metadata)?;
+            sync_triggers(&self.catalog, &mut self.metadata)?;
+            sync_attached(&self.catalog, &mut self.metadata)?;
+            return Ok(result);
+        }
         for (table, removed) in removals {
             let ids = self.identities.get_mut(&table).ok_or_else(|| {
                 Error::new(ErrorKind::Corruption, "missing table identity for removal")
@@ -457,8 +552,31 @@ impl State {
                 self.bump_schema()?;
             }
             Statement::CreateIndex { .. } | Statement::DropIndex { .. } => self.bump_schema()?,
+            Statement::CreateView { .. } | Statement::DropView { .. } => self.bump_schema()?,
             _ => {}
         }
+        // Persist AUTOINCREMENT counters as metadata so recovery restores them.
+        let desired: BTreeMap<String, Vec<u8>> = self
+            .catalog
+            .autoincrement
+            .iter()
+            .map(|(name, value)| (format!("autoinc:{name}"), value.to_le_bytes().to_vec()))
+            .collect();
+        let stale: Vec<String> = self
+            .metadata
+            .keys()
+            .filter(|key| key.starts_with("autoinc:") && !desired.contains_key(*key))
+            .cloned()
+            .collect();
+        for key in stale {
+            self.metadata.remove(&key);
+        }
+        for (key, value) in desired {
+            self.metadata.insert(key, value);
+        }
+        sync_views(&self.catalog, &mut self.metadata)?;
+        sync_triggers(&self.catalog, &mut self.metadata)?;
+        sync_attached(&self.catalog, &mut self.metadata)?;
         Ok(result)
     }
     fn bump_schema(&mut self) -> Result<()> {
@@ -606,6 +724,124 @@ impl State {
                 None => {
                     self.metadata.remove(&key);
                 }
+            }
+        }
+        self.catalog.autoincrement.clear();
+        for (key, value) in &self.metadata {
+            if let Some(name) = key.strip_prefix("autoinc:") {
+                if let Ok(bytes) = <&[u8; 8]>::try_from(value.as_slice()) {
+                    self.catalog
+                        .autoincrement
+                        .insert(name.to_string(), i64::from_le_bytes(*bytes));
+                }
+            }
+        }
+        {
+            let State {
+                catalog, metadata, ..
+            } = self;
+            catalog.views.clear();
+            for (key, value) in metadata.iter() {
+                if !key.starts_with("view:") {
+                    continue;
+                }
+                let sql = std::str::from_utf8(value)
+                    .map_err(|_| corrupt("view metadata is not UTF-8"))?;
+                let mut parsed = crate::parser::parse_statements(sql)
+                    .map_err(|e| Error::new(ErrorKind::Corruption, e.message))?;
+                if parsed.len() != 1 {
+                    return Err(corrupt("invalid view metadata"));
+                }
+                let Statement::CreateView {
+                    name,
+                    columns,
+                    query,
+                    ..
+                } = parsed.remove(0)
+                else {
+                    return Err(corrupt("view metadata is not a CREATE VIEW"));
+                };
+                let name = name.to_ascii_lowercase();
+                if catalog.tables.contains_key(&name)
+                    || catalog
+                        .views
+                        .insert(
+                            name.clone(),
+                            crate::catalog::ViewDef {
+                                name,
+                                columns,
+                                query,
+                            },
+                        )
+                        .is_some()
+                {
+                    return Err(corrupt("duplicate or conflicting view name"));
+                }
+            }
+        }
+        {
+            let State {
+                catalog, metadata, ..
+            } = self;
+            catalog.triggers.clear();
+            for (key, value) in metadata.iter() {
+                if !key.starts_with("trigger:") {
+                    continue;
+                }
+                let sql = std::str::from_utf8(value)
+                    .map_err(|_| corrupt("trigger metadata is not UTF-8"))?;
+                let mut parsed = crate::parser::parse_statements(sql)
+                    .map_err(|e| Error::new(ErrorKind::Corruption, e.message))?;
+                if parsed.len() != 1 {
+                    return Err(corrupt("invalid trigger metadata"));
+                }
+                let Statement::CreateTrigger {
+                    name,
+                    timing,
+                    event,
+                    table,
+                    when,
+                    body,
+                    ..
+                } = parsed.remove(0)
+                else {
+                    return Err(corrupt("trigger metadata is not a CREATE TRIGGER"));
+                };
+                let def =
+                    crate::catalog::trigger_from_create(&name, timing, event, &table, when, body)
+                        .map_err(|_| corrupt("invalid trigger metadata"))?;
+                if !catalog.tables.contains_key(&def.table)
+                    || catalog.triggers.insert(def.name.clone(), def).is_some()
+                {
+                    return Err(corrupt("invalid trigger target or duplicate name"));
+                }
+            }
+        }
+        {
+            let State {
+                catalog, metadata, ..
+            } = self;
+            catalog.attached.clear();
+            catalog.attached_files.clear();
+            for (key, value) in metadata.iter() {
+                if !key.starts_with("attach:") {
+                    continue;
+                }
+                let name = key.trim_start_matches("attach:").to_string();
+                let Some((writable, rest)) = value.split_first() else {
+                    continue;
+                };
+                let Some(sep) = rest.iter().position(|b| *b == 0) else {
+                    continue;
+                };
+                let path =
+                    std::path::PathBuf::from(String::from_utf8_lossy(&rest[..sep]).into_owned());
+                let storage = std::str::from_utf8(&rest[sep + 1..])
+                    .map_err(|_| corrupt("attached storage is not UTF-8"))?;
+                let attached = Catalog::from_storage_string(storage)
+                    .map_err(|_| corrupt("invalid attached catalog"))?;
+                catalog.attached.insert(name.clone(), attached);
+                catalog.attached_files.insert(name, (path, *writable != 0));
             }
         }
         self.schema_version = batch.schema_version;

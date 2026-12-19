@@ -13,6 +13,7 @@ fn constrained_ast(expr: Expr) -> Statement {
             primary_key: false,
             unique: false,
             default: None,
+            autoincrement: false,
         }],
         constraints: vec![TableConstraint::Check { expr }],
     }

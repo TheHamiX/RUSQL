@@ -236,7 +236,9 @@ fn preflight_nodes(mut stack: Vec<(Node<'_>, usize)>, bindings: &Bindings<'_>) -
                 let mut roots = Vec::new();
                 statement_roots(stmt, &mut roots);
                 stack.extend(roots.into_iter().map(|root| (Node::Expr(root), depth + 1)));
-                if let Statement::With { ctes, body } = stmt {
+                if let Statement::With { ctes, body } | Statement::WithRecursive { ctes, body } =
+                    stmt
+                {
                     stack.push((Node::Statement(body), depth + 1));
                     stack.extend(
                         ctes.iter()
@@ -261,12 +263,40 @@ pub(crate) fn statement_roots<'a>(stmt: &'a Statement, roots: &mut Vec<&'a Expr>
         Statement::Update {
             assignments,
             where_clause,
+            order_by,
+            limit,
+            offset,
             ..
         } => {
             roots.extend(assignments.iter().map(|(_, e)| e));
             roots.extend(where_clause);
+            roots.extend(order_by.iter().map(|o| &o.expr));
+            roots.extend(limit);
+            roots.extend(offset);
         }
-        Statement::Delete { where_clause, .. } => roots.extend(where_clause),
+        Statement::Delete {
+            where_clause,
+            order_by,
+            limit,
+            offset,
+            ..
+        } => {
+            roots.extend(where_clause);
+            roots.extend(order_by.iter().map(|o| &o.expr));
+            roots.extend(limit);
+            roots.extend(offset);
+        }
+        Statement::Values {
+            rows,
+            order_by,
+            limit,
+            offset,
+        } => {
+            roots.extend(rows.iter().flatten());
+            roots.extend(order_by.iter().map(|o| &o.expr));
+            roots.extend(limit);
+            roots.extend(offset);
+        }
         Statement::Select(s) => select_roots(s, roots),
         Statement::CompoundSelect(s) => {
             for operand in &s.operands {

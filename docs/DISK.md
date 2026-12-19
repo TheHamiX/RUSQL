@@ -15,8 +15,11 @@ cargo run --release --bin rusql-v2 -- app.disk -e "SELECT COUNT(*) FROM projects
 ```
 
 The enhanced dialect includes joins, aggregates, GROUP BY/HAVING, DISTINCT,
-ORDER BY, compounds, nonrecursive CTEs, nonlateral derived sources, correlated
-subqueries, constrained DML and supported ALTER operations. SQL binding and
+ORDER BY, compounds (UNION, UNION ALL, INTERSECT, EXCEPT), recursive and
+nonrecursive CTEs, window functions (ROW_NUMBER, RANK, DENSE_RANK and
+COUNT/SUM/AVG/MIN/MAX with PARTITION BY and ORDER BY), nonlateral derived
+sources, correlated subqueries, constrained DML, savepoints and supported ALTER
+operations. SQL binding and
 scalar semantics are shared with the reference engine. Temporary disk
 relations preserve stable ordering and expression/error phases; a cursor can
 spool to disk before delivering its first row. Streaming refers to bounded RAM
@@ -61,7 +64,22 @@ sync decides commit. Manifest failure afterward preserves the successful receipt
 and fences writes until reopen; uncertain WAL writes return OutcomeUnknown.
 Recovery streams journal records and retains the last valid root descriptor.
 Checkpoint rotates descriptors without serializing all rows. Old roots retain
-the page-file lease; append-only pages are never reclaimed from pinned readers.
+the page-file lease; pages reachable from a live snapshot are never overwritten.
+Commits reuse pages orphaned by the transaction in place only after the root
+descriptor is durable and when no snapshot reader is alive; while any reader is
+open those pages stay on disk and are not reused. The free list lives in memory,
+so a reopened file keeps its garbage pages until `vacuum` copies only live ones.
+Root page ids may therefore decrease after reuse; the journal still enforces one
+file identity, increasing generations and nondecreasing LSN, and a checkpoint
+root must name a valid checksummed page. Row-only commits skip rewriting an
+unchanged catalog checkpoint record. Disk indexes use ordered composite keys:
+leading equality prefixes and single-column range bounds scan index ranges,
+and a cost-based planner (fixed selectivity estimates, no persisted ANALYZE
+statistics) chooses between those probes and a full scan for SELECT, UPDATE,
+DELETE and equality joins. The full predicate always rechecks every row. Key
+components over 32 encoded bytes are indexed as fixed-size digests; range
+probes on an index that holds a digest fall back to a full scan. Files with the
+older hashed index layout remain readable and upgrade on first write.
 
 ## Migration and export
 
@@ -75,15 +93,28 @@ rusql-disk copy.disk --import exact.snapshot
 ```
 
 `DiskDatabase::import` accepts legacy RUSQL text/envelopes, old v2 RUSQLW2
-checkpoint/WAL streams with R2B1/R2B2 records, or exact RUSQLX1 snapshots.
-It verifies framing/checksums, streams rows into one private root, rebuilds
-indexes and validates final constraints. Old v2 identities, exact REAL bits,
-metadata and acknowledged sequence are preserved. Legacy files have no stable
-identity/transaction sequence, so new identities are allocated. A synced
-`.migration-incomplete` marker prevents opening partial destinations; a failed
-migration preserves the source and requires a new destination for retry.
-`migration::export_legacy` offers streamed legacy text when metadata is absent;
-use the exact portable export when identities or metadata must be retained.
+checkpoint/WAL streams with R2B1/R2B2 records, exact RUSQLX1 snapshots, or
+SQLite 3 database files. It verifies framing/checksums, streams rows into one
+private root, rebuilds indexes and validates final constraints. Old v2
+identities, exact REAL bits, metadata and acknowledged sequence are preserved.
+Legacy files have no stable identity/transaction sequence, so new identities
+are allocated. A synced `.migration-incomplete` marker prevents opening partial
+destinations; a failed migration preserves the source and requires a new
+destination for retry. `migration::export_legacy` offers streamed legacy text
+when metadata is absent; use the exact portable export when identities or
+metadata must be retained.
+
+SQLite import is read-only and independently implemented from the published
+SQLite file format. It reads rowid table B-trees, overflow chains and record
+serial types for UTF-8, UTF-16le and UTF-16be databases, then replays table,
+index, view and trigger definitions and streams rows into one validated
+transaction with bounded RAM. `INTEGER PRIMARY KEY` values come from the hidden
+rowid and `sqlite_sequence` restores AUTOINCREMENT counters. SQLite's dynamic
+typing is coerced to the declared RUSQL column type; values that cannot be
+coerced fail the import. WITHOUT ROWID and virtual tables, pending `-wal` or
+`-journal` sidecars, and schema SQL that uses SQLite-only syntax are rejected
+with a clear error. The SQLite file is never modified and RUSQL never writes
+the SQLite format.
 
 ## Memory and operational bounds
 
@@ -102,15 +133,18 @@ the host default temporary directory is tmpfs. The same location is used by
 blocking operators, cascade demand stores and atomic CLI output. File and
 iterator leases clean scratch on normal completion/error/drop; abrupt process
 exit can leave scratch directories for offline cleanup. The permanent page file
-is append-only and can grow after rolled-back/updated/deleted data; online page
-reclamation is not implemented. Export/import to a fresh destination provides
-bounded-memory offline copying of live rows while preserving the old database
-and its pinned snapshots. Disk space, I/O cost and one-writer contention remain
+is append-only and can grow after rolled-back/updated/deleted data.
+`Database::vacuum(DEST)` (CLI `--vacuum DEST`) streams a compacted fresh
+database that holds only live rows, schema and metadata, with bounded RAM and
+without changing the open source. Export/import to a fresh destination provides
+the same offline copy; the old database and its pinned snapshots stay intact. Disk space, I/O cost and one-writer contention remain
 real resource constraints. Joins and FK probes can use repeated scans and have
 high work cost even though memory stays bounded.
 
-Persistent storage currently requires Unix directory sync. Linux hard-memory,
-crash/failure and correctness evidence is recorded in
+On Unix, durable storage also syncs the parent directory. Windows builds
+compile for the same disk engine, but the standard library cannot sync a
+directory there; durability relies on file flushes and NTFS metadata journaling.
+Linux hard-memory, crash/failure and correctness evidence is recorded in
 [the acceptance contract](orchestration/disk-acceptance.md) and worker reports.
 Windows/macOS runtime behavior is not established by Linux tests.
 `MemoryDatabase` and `v2::MemoryDatabase` are explicitly resident reference

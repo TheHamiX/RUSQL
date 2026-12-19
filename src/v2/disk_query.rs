@@ -1,6 +1,7 @@
 //! Full read dialect over schema-only catalogs and restartable disk row scans.
 //! Every cardinality-dependent relation lives in spill files; only a source row,
 //! one group accumulator, and the external sort's configured buffers are owned.
+use super::plan::{self, AccessPlan};
 use super::spill::{Config, Relation, RelationBuilder};
 use crate::ast::{
     BinaryOp, CommonTableExpr, CompoundOperator, CompoundSelect, Expr, JoinKind, Select, Statement,
@@ -10,7 +11,7 @@ use crate::eval::{eval_const_int_bound, eval_expr_bound, sql_truthy, Scope};
 use crate::params::{self, Bindings};
 use crate::{Error, QueryLimits, QueryResult, Result, Row, Value};
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 /// The catalog supplies descriptors only. Scans must retain their immutable
@@ -19,9 +20,10 @@ pub type RowScan<'a> = Box<dyn Iterator<Item = Result<(u64, Row)>> + 'a>;
 pub trait DiskRead {
     fn catalog(&self) -> &Catalog;
     fn scan(&self, table: &str) -> Result<RowScan<'_>>;
-    /// Optional exact-key candidate scan in stable source order. Implementations
-    /// must return a superset of matches under Value's SQL equality; predicates
-    /// are rechecked by the executor. None requests the ordinary full scan.
+    /// Optional equality candidate scan on a leading column prefix of an
+    /// index, in stable source order. Implementations must return a superset
+    /// of matches under Value's SQL equality; predicates are rechecked by the
+    /// executor. None requests the ordinary full scan.
     fn probe(
         &self,
         _table: &str,
@@ -29,6 +31,53 @@ pub trait DiskRead {
         _key: &[Value],
     ) -> Result<Option<RowScan<'_>>> {
         Ok(None)
+    }
+    /// Optional range candidate scan: equality on the leading `columns`
+    /// prefix (with `key` values), then `lower`/`upper` bounds on the next
+    /// index column. Bounds are `(value, inclusive)`. None requests a scan.
+    fn range_probe(
+        &self,
+        _table: &str,
+        _columns: &[String],
+        _key: &[Value],
+        _range_column: &str,
+        _lower: Option<&(Value, bool)>,
+        _upper: Option<&(Value, bool)>,
+    ) -> Result<Option<RowScan<'_>>> {
+        Ok(None)
+    }
+}
+
+/// Run a planner access path against a disk read source, falling back to a
+/// full scan when the source does not implement that index probe.
+pub(crate) fn access_rows<'a>(
+    source: &'a dyn DiskRead,
+    table: &str,
+    plan: &AccessPlan,
+) -> Result<RowScan<'a>> {
+    match plan {
+        AccessPlan::Scan => source.scan(table),
+        AccessPlan::Probe { columns, key } => match source.probe(table, columns, key)? {
+            Some(rows) => Ok(rows),
+            None => source.scan(table),
+        },
+        AccessPlan::Range {
+            columns,
+            key,
+            range_column,
+            lower,
+            upper,
+        } => match source.range_probe(
+            table,
+            columns,
+            key,
+            range_column,
+            lower.as_ref(),
+            upper.as_ref(),
+        )? {
+            Some(rows) => Ok(rows),
+            None => source.scan(table),
+        },
     }
 }
 
@@ -205,6 +254,8 @@ pub(crate) fn relation(
         return Err(Error::new("disk query requires a read statement"));
     }
     params::preflight(statement, bindings)?;
+    let expanded = crate::query::expand_views(source.catalog(), statement)?;
+    let statement = &expanded;
     let context = Context {
         source,
         parent: bindings.disk_context(),
@@ -264,6 +315,8 @@ pub(crate) fn with_statement<T>(
     action: impl FnOnce(&Statement, &Bindings<'_>) -> Result<T>,
 ) -> Result<T> {
     params::preflight(statement, bindings)?;
+    let expanded = crate::query::expand_views(source.catalog(), statement)?;
+    let statement = &expanded;
     let context = Context {
         source,
         parent: None,
@@ -286,8 +339,9 @@ fn with_body<T>(
     bindings: &Bindings<'_>,
     action: impl FnOnce(&Statement, &Bindings<'_>) -> Result<T>,
 ) -> Result<T> {
-    if let Statement::With { ctes, body } = statement {
-        with_ctes(context, ctes, bindings, |child, bound| {
+    if let Statement::With { ctes, body } | Statement::WithRecursive { ctes, body } = statement {
+        let recursive = matches!(statement, Statement::WithRecursive { .. });
+        with_ctes(context, ctes, recursive, bindings, |child, bound| {
             with_body(child, body, bound, action)
         })
     } else {
@@ -297,6 +351,7 @@ fn with_body<T>(
 fn with_ctes<T>(
     context: &Context<'_>,
     ctes: &[CommonTableExpr],
+    recursive: bool,
     bindings: &Bindings<'_>,
     action: impl FnOnce(&Context<'_>, &Bindings<'_>) -> Result<T>,
 ) -> Result<T> {
@@ -313,7 +368,22 @@ fn with_ctes<T>(
     }
     // Bind every definition before scanning one, including unused definitions.
     for cte in ctes {
-        let columns = {
+        let columns = if recursive && crate::query::references_table(&cte.query, &cte.name) {
+            let columns = recursive_base_columns(&child, cte, bindings)?;
+            child.tables.insert(
+                cte.name.to_ascii_lowercase(),
+                Some(Local {
+                    table: crate::query::materialized(cte, columns.clone(), Vec::new())?,
+                    rows: None,
+                }),
+            );
+            let bound = Bindings::Disk {
+                bindings,
+                context: &child,
+            };
+            crate::query::schema(&cte.query, &bound)?;
+            columns
+        } else {
             let bound = Bindings::Disk {
                 bindings,
                 context: &child,
@@ -334,6 +404,10 @@ fn with_ctes<T>(
     let mut count = 0u64;
     let mut bytes = 0u64;
     for cte in ctes {
+        if recursive && crate::query::references_table(&cte.query, &cte.name) {
+            materialize_recursive(&mut child, cte, bindings, &mut count, &mut bytes)?;
+            continue;
+        }
         let output = {
             let bound = Bindings::Disk {
                 bindings,
@@ -365,17 +439,228 @@ fn with_ctes<T>(
     };
     action(&child, &bound)
 }
+fn recursive_base_columns(
+    child: &Context<'_>,
+    cte: &CommonTableExpr,
+    bindings: &Bindings<'_>,
+) -> Result<Vec<String>> {
+    let Statement::CompoundSelect(query) = cte.query.as_ref() else {
+        return Err(Error::new(
+            "recursive CTE requires a UNION/UNION ALL of a base and recursive arm",
+        ));
+    };
+    crate::query::validate_recursive_query(query)?;
+    let bound = Bindings::Disk {
+        bindings,
+        context: child,
+    };
+    crate::query::schema(
+        &Statement::Select(Box::new(query.operands[0].clone())),
+        &bound,
+    )
+}
+
+/// Iterate a recursive CTE on disk relations. Only one working set and one row
+/// buffer are resident; accumulated rows stay in scratch files.
+fn materialize_recursive(
+    child: &mut Context<'_>,
+    cte: &CommonTableExpr,
+    bindings: &Bindings<'_>,
+    count: &mut u64,
+    bytes: &mut u64,
+) -> Result<()> {
+    let Statement::CompoundSelect(query) = cte.query.as_ref() else {
+        unreachable!("recursive query validated above")
+    };
+    let base = {
+        let bound = Bindings::Disk {
+            bindings,
+            context: &*child,
+        };
+        run(
+            &*child,
+            &Statement::Select(Box::new(query.operands[0].clone())),
+            &bound,
+        )?
+    };
+    let columns = base.columns;
+    let width = columns.len();
+    let mut all = base.rows;
+    for row in all.iter()? {
+        bindings.step(1)?;
+        *count = count.saturating_add(1);
+        *bytes = bytes.saturating_add(payload(&row?) as u64);
+    }
+    check_cte_limits(child, *count, *bytes)?;
+    let distinct = query.operators.contains(&CompoundOperator::Union);
+    let mut seen: Option<Relation> = if distinct { Some(all.clone()) } else { None };
+    let mut working = all.clone();
+    let mut rounds = 0usize;
+    while !working.is_empty() {
+        rounds += 1;
+        if rounds > 1000 {
+            return Err(Error::new("recursive CTE exceeded iteration limit of 1000"));
+        }
+        child.tables.insert(
+            cte.name.to_ascii_lowercase(),
+            Some(Local {
+                table: crate::query::materialized(cte, columns.clone(), Vec::new())?,
+                rows: Some(working.clone()),
+            }),
+        );
+        let mut raw = builder(child.config, bindings)?;
+        for operand in query.operands.iter().skip(1) {
+            let output = {
+                let bound = Bindings::Disk {
+                    bindings,
+                    context: &*child,
+                };
+                run(
+                    &*child,
+                    &Statement::Select(Box::new(operand.clone())),
+                    &bound,
+                )?
+            };
+            if output.columns.len() != width {
+                return Err(Error::new(
+                    "compound SELECT operands have unequal output width",
+                ));
+            }
+            for row in output.rows.iter()? {
+                bindings.step(1)?;
+                raw.push(&row?)?;
+            }
+        }
+        let candidates = raw.finish()?;
+        let next = if distinct {
+            let sorted = candidates
+                .sort_by(|a, b| a.cmp(b))?
+                .dedup_sorted_by(|a, b| a.cmp(b))?;
+            let prior = seen
+                .as_ref()
+                .expect("seen set exists")
+                .sort_by(|a, b| a.cmp(b))?;
+            let fresh = relation_difference(child.config, bindings, &sorted, &prior)?;
+            let mut extended = builder(child.config, bindings)?;
+            for row in seen
+                .as_ref()
+                .expect("seen set exists")
+                .iter()?
+                .chain(fresh.iter()?)
+            {
+                bindings.step(1)?;
+                extended.push(&row?)?;
+            }
+            seen = Some(extended.finish()?);
+            fresh
+        } else {
+            candidates
+        };
+        if next.is_empty() {
+            break;
+        }
+        for row in next.iter()? {
+            bindings.step(1)?;
+            *count = count.saturating_add(1);
+            *bytes = bytes.saturating_add(payload(&row?) as u64);
+        }
+        check_cte_limits(child, *count, *bytes)?;
+        let mut extended = builder(child.config, bindings)?;
+        for row in all.iter()?.chain(next.iter()?) {
+            bindings.step(1)?;
+            extended.push(&row?)?;
+        }
+        all = extended.finish()?;
+        working = next;
+    }
+    child.tables.insert(
+        cte.name.to_ascii_lowercase(),
+        Some(Local {
+            table: crate::query::materialized(cte, columns, Vec::new())?,
+            rows: Some(all),
+        }),
+    );
+    Ok(())
+}
+
+fn check_cte_limits(child: &Context<'_>, count: u64, bytes: u64) -> Result<()> {
+    if count > child.limits.max_intermediate_rows as u64
+        || bytes > child.limits.max_intermediate_bytes as u64
+    {
+        return Err(Error::new("CTE materialization limit exceeded"));
+    }
+    Ok(())
+}
+
+/// Rows present in sorted `left` and absent from sorted `right`.
+fn relation_difference(
+    config: Config,
+    bindings: &Bindings<'_>,
+    left: &Relation,
+    right: &Relation,
+) -> Result<Relation> {
+    let mut out = builder(config, bindings)?;
+    let mut prior = right.iter()?.peekable();
+    for row in left.iter()? {
+        bindings.step(1)?;
+        let row = row?;
+        let mut present = false;
+        loop {
+            let ordering = match prior.peek() {
+                None => break,
+                Some(Err(_)) => return Err(prior.next().expect("peeked").unwrap_err()),
+                Some(Ok(candidate)) => candidate.as_slice().cmp(row.as_slice()),
+            };
+            match ordering {
+                Ordering::Less => {
+                    prior.next();
+                }
+                Ordering::Equal => {
+                    present = true;
+                    break;
+                }
+                Ordering::Greater => break,
+            }
+        }
+        if !present {
+            out.push(&row)?;
+        }
+    }
+    out.finish()
+}
 fn run(context: &Context<'_>, statement: &Statement, bindings: &Bindings<'_>) -> Result<DiskQuery> {
     bindings.step(1)?;
     match statement {
         Statement::Select(select) => select_rows(context, select, bindings),
         Statement::CompoundSelect(select) => compound(context, select, bindings),
+        Statement::Values {
+            rows,
+            order_by,
+            limit,
+            offset,
+        } => values_rows(context, rows, order_by, limit, offset, bindings),
+        Statement::Pragma { name, argument } => {
+            let (columns, rows) =
+                crate::pragma::rows(context.source.catalog(), name, argument.as_ref())?;
+            let mut out = builder(context.config, bindings)?;
+            for row in &rows {
+                bindings.step(1)?;
+                out.push(row)?;
+            }
+            Ok(DiskQuery {
+                columns,
+                rows: out.finish()?,
+            })
+        }
         Statement::Derived(query) => {
             crate::query::with_outer(bindings, None, true, |bound| run(context, query, bound))
         }
-        Statement::With { ctes, body } => with_ctes(context, ctes, bindings, |child, bound| {
-            run(child, body, bound)
-        }),
+        Statement::With { ctes, body } | Statement::WithRecursive { ctes, body } => {
+            let recursive = matches!(statement, Statement::WithRecursive { .. });
+            with_ctes(context, ctes, recursive, bindings, |child, bound| {
+                run(child, body, bound)
+            })
+        }
         _ => Err(Error::new("disk query requires a read statement")),
     }
 }
@@ -383,6 +668,95 @@ fn run(context: &Context<'_>, statement: &Statement, bindings: &Bindings<'_>) ->
 type Names = Vec<(Rc<str>, Rc<str>)>;
 fn ordinal(n: u64) -> Value {
     Value::Blob(n.to_be_bytes().to_vec())
+}
+
+fn values_rows(
+    context: &Context<'_>,
+    values: &[Vec<Expr>],
+    order_by: &[crate::ast::OrderBy],
+    limit: &Option<Expr>,
+    offset: &Option<Expr>,
+    bindings: &Bindings<'_>,
+) -> Result<DiskQuery> {
+    let columns = crate::exec::values_schema(values, bindings)?;
+    let names: Names = columns
+        .iter()
+        .map(|name| (Rc::from(""), Rc::from(name.as_str())))
+        .collect();
+    let scope = Scope {
+        entries: names
+            .iter()
+            .map(|(t, c)| (t.clone(), c.clone(), Value::Null))
+            .collect(),
+    };
+    let mut resolved = Vec::with_capacity(order_by.len());
+    for order in order_by {
+        crate::validate::expression(&order.expr, &scope, false, bindings)?;
+        let expr = match &order.expr {
+            Expr::Literal(Value::Integer(k)) => {
+                if *k < 1 || *k as usize > columns.len() {
+                    return Err(Error::new(format!(
+                        "ORDER BY term out of range - should be between 1 and {}",
+                        columns.len()
+                    )));
+                }
+                Expr::Column {
+                    table: None,
+                    name: columns[*k as usize - 1].clone(),
+                }
+            }
+            other => other.clone(),
+        };
+        resolved.push(crate::ast::OrderBy {
+            expr,
+            desc: order.desc,
+        });
+    }
+    let offset = offset
+        .as_ref()
+        .map(|e| eval_const_int_bound(e, bindings))
+        .transpose()?
+        .unwrap_or(0);
+    let limit = limit
+        .as_ref()
+        .map(|e| eval_const_int_bound(e, bindings))
+        .transpose()?
+        .unwrap_or(usize::MAX);
+    let empty = Scope::default();
+    let mut rows: Vec<(Row, Row)> = Vec::with_capacity(values.len());
+    for row in values {
+        bindings.step(1)?;
+        let mut out = Vec::with_capacity(row.len());
+        for expr in row {
+            out.push(eval_expr_bound(expr, &empty, None, bindings)?);
+        }
+        let row_scope = crate::exec::scope_from_row(&names, &out);
+        let mut keys = Vec::with_capacity(resolved.len());
+        for order in &resolved {
+            keys.push(eval_expr_bound(&order.expr, &row_scope, None, bindings)?);
+        }
+        rows.push((keys, out));
+    }
+    if !resolved.is_empty() {
+        rows.sort_by(|a, b| {
+            for (i, order) in resolved.iter().enumerate() {
+                let cmp = a.0[i].cmp(&b.0[i]);
+                if cmp != Ordering::Equal {
+                    return if order.desc { cmp.reverse() } else { cmp };
+                }
+            }
+            Ordering::Equal
+        });
+    }
+    let mut result = builder(context.config, bindings)?;
+    for (_, row) in rows.into_iter().skip(offset).take(limit) {
+        bindings.step(1)?;
+        result.push(&row)?;
+    }
+    Ok(DiskQuery {
+        columns,
+        rows: result.finish()?,
+    })
 }
 fn source(
     context: &Context<'_>,
@@ -401,16 +775,20 @@ fn source(
     let mut budget = crate::query_limits::QueryBudget::new(context.limits);
     let mut count = 0usize;
     let mut bytes = 0;
-    let candidates = candidates(
-        context,
-        &from.name,
-        from.alias.as_deref().unwrap_or(&from.name),
-        select.where_clause.as_ref(),
-        bindings,
-    )?;
-    let candidates = match candidates {
-        Some(rows) => rows,
-        None => context.scan(&from.name)?,
+    let candidates = if context.local(&from.name)?.is_some() {
+        context.scan(&from.name)?
+    } else {
+        let table = context.table(&from.name)?;
+        let label = from.alias.as_deref().unwrap_or(&from.name);
+        let access = plan::plan_access(
+            context.source.catalog(),
+            table,
+            &[label.to_string(), from.name.clone()],
+            from.joins.is_empty(),
+            select.where_clause.as_ref(),
+            bindings,
+        );
+        access_rows(context.source, &from.name, &access)?
     };
     for row in candidates {
         bindings.step(1)?;
@@ -423,25 +801,103 @@ fn source(
     let mut rows = out.finish()?;
     for join in &from.joins {
         let right = context.table(&join.table)?;
-        names.extend(crate::exec::column_names(
-            join.alias.as_deref().unwrap_or(&join.table),
-            &right.columns,
-        ));
+        let right_label = join.alias.as_deref().unwrap_or(&join.table);
+        let left_names = names.clone();
+        let left_scope = Scope {
+            entries: left_names
+                .iter()
+                .map(|(t, c)| (t.clone(), c.clone(), Value::Null))
+                .collect(),
+        };
+        let on = crate::validate::join_condition(join, &left_scope, right, right_label)?;
+        names.extend(crate::exec::column_names(right_label, &right.columns));
+        // Planner join probe: equalities between left expressions and leading
+        // indexed right columns choose an index prefix. The complete ON
+        // predicate still decides every match, so candidates may be a superset.
+        let indexed = match &on {
+            Some(condition) if context.local(&join.table)?.is_none() => {
+                let pairs =
+                    join_equality_pairs(condition, right_label, &right.columns, &left_names);
+                let available: BTreeSet<String> = pairs
+                    .iter()
+                    .map(|(column, _)| column.to_ascii_lowercase())
+                    .collect();
+                plan::choose_equality_prefix(context.source.catalog(), right, &available).map(
+                    |columns| {
+                        let exprs = columns
+                            .iter()
+                            .map(|column| {
+                                pairs
+                                    .iter()
+                                    .find(|(name, _)| name.eq_ignore_ascii_case(column))
+                                    .map(|(_, expr)| expr.clone())
+                                    .expect("planned join column")
+                            })
+                            .collect::<Vec<_>>();
+                        (columns, exprs)
+                    },
+                )
+            }
+            _ => None,
+        };
+        let mut use_index = indexed.is_some();
         let mut next = builder(context.config, bindings)?;
         count = 0;
         bytes = 0;
         for left in rows.iter()? {
             let left = left?;
             let mut matched = false;
-            for row in context.scan(&join.table)? {
+            let probed: Option<RowScan<'_>> = if use_index {
+                let (columns, exprs) = indexed.as_ref().expect("indexed join");
+                let scope = crate::exec::scope_from_row(&left_names, &left);
+                let mut values = Vec::with_capacity(exprs.len());
+                let mut null = false;
+                let mut failed = false;
+                for expr in exprs {
+                    match eval_expr_bound(expr, &scope, None, bindings) {
+                        Ok(Value::Null) => {
+                            null = true;
+                            break;
+                        }
+                        Ok(value) => values.push(value),
+                        // Fall back to the scan so the ON predicate reports
+                        // the error in its original evaluation order.
+                        Err(_) => {
+                            failed = true;
+                            break;
+                        }
+                    }
+                }
+                if failed {
+                    use_index = false;
+                    None
+                } else if null {
+                    // A required equality with NULL never matches any row.
+                    Some(Box::new(std::iter::empty::<Result<(u64, Row)>>()) as RowScan<'_>)
+                } else {
+                    match context.source.probe(&join.table, columns, &values)? {
+                        Some(rows) => Some(rows),
+                        None => {
+                            use_index = false;
+                            None
+                        }
+                    }
+                }
+            } else {
+                None
+            };
+            let candidates: RowScan<'_> = match probed {
+                Some(rows) => rows,
+                None => context.scan(&join.table)?,
+            };
+            for row in candidates {
                 bindings.step(1)?;
                 budget.take_join_pair()?;
                 let (_, right_row) = row?;
                 let mut row = left.clone();
                 row.extend(right_row);
                 let scope = crate::exec::scope_from_row(&names, &row);
-                if join
-                    .on
+                if on
                     .as_ref()
                     .map(|e| {
                         eval_expr_bound(e, &scope, None, bindings).and_then(|v| sql_truthy(&v))
@@ -470,79 +926,106 @@ fn source(
     Ok((rows, names))
 }
 
-fn candidates<'a>(
-    context: &'a Context<'_>,
-    name: &str,
-    label: &str,
-    predicate: Option<&Expr>,
-    bindings: &Bindings<'_>,
-) -> Result<Option<RowScan<'a>>> {
-    if context.local(name)?.is_some() {
-        return Ok(None);
+/// Collect `left_expr = right_column` (or the mirrored equality) pairs among
+/// the top-level AND terms of a join condition. Each right column must belong
+/// to the joined table; ambiguous unqualified names are left to evaluation.
+fn join_equality_pairs(
+    on: &Expr,
+    right_label: &str,
+    right_columns: &[crate::ast::ColumnDef],
+    left_names: &Names,
+) -> Vec<(String, Expr)> {
+    fn terms<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
+        if let Expr::Binary {
+            left,
+            op: BinaryOp::And,
+            right,
+        } = expr
+        {
+            terms(left, out);
+            terms(right, out);
+        } else {
+            out.push(expr);
+        }
     }
-    fn terms(
+    fn right_column(
         expr: &Expr,
-        label: &str,
-        bindings: &Bindings<'_>,
-        out: &mut Vec<(String, Value)>,
-    ) -> Result<()> {
-        let Expr::Binary { left, op, right } = expr else {
-            return Ok(());
+        right_label: &str,
+        right_columns: &[crate::ast::ColumnDef],
+        left_names: &Names,
+    ) -> Option<String> {
+        let Expr::Column { table, name } = expr else {
+            return None;
         };
-        if *op == BinaryOp::And {
-            terms(left, label, bindings, out)?;
-            terms(right, label, bindings, out)?;
-            return Ok(());
-        }
-        if *op != BinaryOp::Eq {
-            return Ok(());
-        }
-        let column = |expr: &Expr| match expr {
-            Expr::Column { table, name }
-                if table.as_ref().is_none_or(|t| t.eq_ignore_ascii_case(label)) =>
-            {
-                Some(name.clone())
-            }
-            _ => None,
-        };
-        let constant = |expr: &Expr| match expr {
-            Expr::Literal(v) => Ok(Some(v.clone())),
-            Expr::Parameter(p) => bindings.get(p.slot).map(|v| Some(v.clone())),
-            _ => Ok(None),
-        };
-        if let Some(name) = column(left) {
-            if let Some(value) = constant(right)? {
-                out.push((name, value));
-            }
-        } else if let Some(name) = column(right) {
-            if let Some(value) = constant(left)? {
-                out.push((name, value));
-            }
-        }
-        Ok(())
-    }
-    let mut equalities = Vec::new();
-    if let Some(predicate) = predicate {
-        terms(predicate, label, bindings, &mut equalities)?;
-    }
-    for index in context.table(name)?.indexes.values() {
-        let key = index
-            .columns
+        if !right_columns
             .iter()
-            .map(|column| {
-                equalities
+            .any(|column| column.name.eq_ignore_ascii_case(name))
+        {
+            return None;
+        }
+        match table {
+            Some(label) if label.eq_ignore_ascii_case(right_label) => {}
+            Some(_) => return None,
+            None if left_names
+                .iter()
+                .any(|(_, column)| column.eq_ignore_ascii_case(name)) =>
+            {
+                return None
+            }
+            None => {}
+        }
+        Some(name.clone())
+    }
+    fn mentions_right(
+        expr: &Expr,
+        right_label: &str,
+        right_columns: &[crate::ast::ColumnDef],
+    ) -> bool {
+        if let Expr::Column { table, name } = expr {
+            if table
+                .as_ref()
+                .is_some_and(|label| label.eq_ignore_ascii_case(right_label))
+                && right_columns
                     .iter()
-                    .find(|(name, _)| name.eq_ignore_ascii_case(column))
-                    .map(|(_, value)| value.clone())
-            })
-            .collect::<Option<Row>>();
-        if let Some(key) = key {
-            if let Some(rows) = context.source.probe(name, &index.columns, &key)? {
-                return Ok(Some(rows));
+                    .any(|column| column.name.eq_ignore_ascii_case(name))
+            {
+                return true;
+            }
+        }
+        crate::validate::children(expr)
+            .into_iter()
+            .any(|child| mentions_right(child, right_label, right_columns))
+    }
+    let mut terms_list = Vec::new();
+    terms(on, &mut terms_list);
+    let mut pairs: Vec<(String, Expr)> = Vec::new();
+    for term in terms_list {
+        let Expr::Binary {
+            left,
+            op: BinaryOp::Eq,
+            right,
+        } = term
+        else {
+            continue;
+        };
+        let pair = if let Some(column) = right_column(right, right_label, right_columns, left_names)
+        {
+            Some((column, left.as_ref().clone()))
+        } else {
+            right_column(left, right_label, right_columns, left_names)
+                .map(|column| (column, right.as_ref().clone()))
+        };
+        if let Some((column, left_expr)) = pair {
+            if !mentions_right(&left_expr, right_label, right_columns)
+                && !pairs
+                    .iter()
+                    .any(|(name, _)| name.eq_ignore_ascii_case(&column))
+            {
+                pairs.push((column, left_expr));
             }
         }
     }
-    Ok(None)
+    pairs
 }
 fn payload(row: &[Value]) -> usize {
     row.iter()
@@ -631,9 +1114,9 @@ fn select_rows(
     select: &Select,
     bindings: &Bindings<'_>,
 ) -> Result<DiskQuery> {
-    let plan = crate::exec::plan_select(context.source.catalog(), select, bindings)?;
+    let mut plan = crate::exec::plan_select(context.source.catalog(), select, bindings)?;
     let binding = crate::validate::source_scope(context.source.catalog(), &select.from, bindings)?;
-    let (source, names) = source(context, select, bindings)?;
+    let (source, mut names) = source(context, select, bindings)?;
     let mut filtered = builder(context.config, bindings)?;
     for row in source.iter()? {
         bindings.step(1)?;
@@ -649,11 +1132,74 @@ fn select_rows(
             filtered.push(&row)?;
         }
     }
-    let filtered = filtered.finish()?;
+    let mut filtered = filtered.finish()?;
+    // Window functions: evaluate each call over the filtered rows and append
+    // its value as a synthetic column that rewritten projections/ORDER BY read.
+    let has_windows = plan
+        .projections
+        .iter()
+        .any(|projection| crate::eval::contains_window(&projection.expr))
+        || plan
+            .order_by
+            .iter()
+            .any(|order| crate::eval::contains_window(&order.expr));
+    let mut order_exprs = Vec::new();
+    if has_windows {
+        let mut windows = Vec::new();
+        let order_input = plan.order_by.clone();
+        order_exprs = plan.rewrite_windows(&order_input, &mut windows);
+        let mut columns: Vec<Vec<Value>> = Vec::with_capacity(windows.len());
+        for window in &windows {
+            let mut inputs = Vec::new();
+            for row in filtered.iter()? {
+                bindings.step(1)?;
+                let row = row?;
+                let scope = crate::exec::scope_from_row(&names, &row);
+                let partition = window
+                    .partition_by
+                    .iter()
+                    .map(|e| eval_expr_bound(e, &scope, None, bindings))
+                    .collect::<Result<Vec<_>>>()?;
+                let order = window
+                    .order_by
+                    .iter()
+                    .map(|o| eval_expr_bound(&o.expr, &scope, None, bindings))
+                    .collect::<Result<Vec<_>>>()?;
+                let args = if matches!(window.args.as_slice(), [Expr::Star]) {
+                    Vec::new()
+                } else {
+                    window
+                        .args
+                        .iter()
+                        .map(|e| eval_expr_bound(e, &scope, None, bindings))
+                        .collect::<Result<Vec<_>>>()?
+                };
+                inputs.push(crate::eval::WindowInput {
+                    partition,
+                    order,
+                    args,
+                });
+            }
+            columns.push(crate::eval::window_column(window, &inputs)?);
+        }
+        let mut extended = builder(context.config, bindings)?;
+        for (index, row) in filtered.iter()?.enumerate() {
+            bindings.step(1)?;
+            let mut row = row?;
+            for column in &columns {
+                row.push(column[index].clone());
+            }
+            extended.push(&row)?;
+        }
+        filtered = extended.finish()?;
+        for slot in 0..windows.len() {
+            names.push((Rc::from("__rusql_window"), Rc::from(format!("w{slot}"))));
+        }
+    }
     let mut output = builder(context.config, bindings)?;
     let mut sequence = 0u64;
     let mut emit = |scope: &Scope, bound: &Bindings<'_>| -> Result<()> {
-        if let Some(having) = &select.having {
+        if let Some(having) = &plan.having {
             if !sql_truthy(&eval_expr_bound(having, scope, None, bound)?)? {
                 return Ok(());
             }
@@ -664,18 +1210,24 @@ fn select_rows(
         }
         // Evaluate ordering with this group's disk lease alive, but report its
         // error only after all projections and DISTINCT have finished.
-        let keys = select
+        let keys = plan
             .order_by
             .iter()
-            .map(|order| {
-                if let Expr::Column { table: None, name } = &order.expr {
+            .enumerate()
+            .map(|(index, order)| {
+                let expr = if order_exprs.is_empty() {
+                    &order.expr
+                } else {
+                    &order_exprs[index]
+                };
+                if let Expr::Column { table: None, name } = expr {
                     if let Some(index) =
                         plan.names.iter().position(|n| n.eq_ignore_ascii_case(name))
                     {
                         return Ok(values[index].clone());
                     }
                 }
-                eval_expr_bound(&order.expr, scope, None, bound)
+                eval_expr_bound(expr, scope, None, bound)
             })
             .collect::<Result<Row>>();
         let mut record = vec![ordinal(sequence)];
@@ -690,13 +1242,13 @@ fn select_rows(
             }
             Err(error) => {
                 record.push(Value::Text(error.message));
-                record.resize(record.len() + select.order_by.len(), Value::Null);
+                record.resize(record.len() + plan.order_by.len(), Value::Null);
             }
         }
         output.push(&record)
     };
     if plan.aggregated {
-        if select.group_by.is_empty() {
+        if plan.group_by.is_empty() {
             let group = Group {
                 rows: &filtered,
                 names: &names,
@@ -713,12 +1265,12 @@ fn select_rows(
                 .map_or(binding.clone(), |r| crate::exec::scope_from_row(&names, &r));
             emit(&scope, &bound)?;
         } else {
-            let key_count = select.group_by.len();
+            let key_count = plan.group_by.len();
             let mut keyed = builder(context.config, bindings)?;
             for row in filtered.iter()? {
                 let row = row?;
                 let scope = crate::exec::scope_from_row(&names, &row);
-                let mut item = select
+                let mut item = plan
                     .group_by
                     .iter()
                     .map(|e| eval_expr_bound(e, &scope, None, bindings))
@@ -856,13 +1408,42 @@ fn compound(
         if index == 0 {
             columns = branch.columns;
         }
-        let mut joined = builder(context.config, bindings)?;
-        for row in rows.iter()?.chain(branch.rows.iter()?) {
-            bindings.step(1)?;
-            joined.push(&row?)?;
+        let operator = (index > 0).then(|| query.operators[index - 1]);
+        if matches!(
+            operator,
+            Some(
+                CompoundOperator::Intersect
+                    | CompoundOperator::IntersectAll
+                    | CompoundOperator::Except
+                    | CompoundOperator::ExceptAll
+            )
+        ) {
+            let intersect = matches!(
+                operator,
+                Some(CompoundOperator::Intersect | CompoundOperator::IntersectAll)
+            );
+            let all = matches!(
+                operator,
+                Some(CompoundOperator::IntersectAll | CompoundOperator::ExceptAll)
+            );
+            rows = set_operator(
+                context,
+                bindings,
+                &rows,
+                &branch.rows,
+                columns.len(),
+                intersect,
+                all,
+            )?;
+        } else {
+            let mut joined = builder(context.config, bindings)?;
+            for row in rows.iter()?.chain(branch.rows.iter()?) {
+                bindings.step(1)?;
+                joined.push(&row?)?;
+            }
+            rows = joined.finish()?;
         }
-        rows = joined.finish()?;
-        if index > 0 && query.operators[index - 1] == CompoundOperator::Union {
+        if operator == Some(CompoundOperator::Union) {
             let mut keyed = builder(context.config, bindings)?;
             for (index, row) in rows.iter()?.enumerate() {
                 let mut row = row?;
@@ -899,13 +1480,23 @@ fn compound(
             .order_by
             .iter()
             .map(|order| {
-                let Expr::Column { table: None, name } = &order.expr else {
-                    return Err(Error::new("compound ORDER BY requires output name"));
+                let position = match &order.expr {
+                    Expr::Literal(Value::Integer(k)) => {
+                        if *k < 1 || *k as usize > columns.len() {
+                            return Err(Error::new("compound ORDER BY term out of range"));
+                        }
+                        *k as usize - 1
+                    }
+                    Expr::Column { table: None, name } => columns
+                        .iter()
+                        .position(|n| n.eq_ignore_ascii_case(name))
+                        .ok_or_else(|| Error::new("unknown compound ORDER BY column"))?,
+                    _ => {
+                        return Err(Error::new(
+                            "compound ORDER BY requires output name or ordinal",
+                        ))
+                    }
                 };
-                let position = columns
-                    .iter()
-                    .position(|n| n.eq_ignore_ascii_case(name))
-                    .ok_or_else(|| Error::new("unknown compound ORDER BY column"))?;
                 Ok((position, order.desc))
             })
             .collect::<Result<Vec<_>>>()?;
@@ -928,4 +1519,98 @@ fn compound(
         columns,
         rows: result.finish()?,
     })
+}
+
+/// INTERSECT/EXCEPT (and their ALL forms) over two disk relations. One row
+/// buffer is held per group; both input sides are sorted on disk.
+fn set_operator(
+    context: &Context<'_>,
+    bindings: &Bindings<'_>,
+    left: &Relation,
+    right: &Relation,
+    width: usize,
+    intersect: bool,
+    all: bool,
+) -> Result<Relation> {
+    let mut keyed = builder(context.config, bindings)?;
+    for (index, row) in left.iter()?.enumerate() {
+        bindings.step(1)?;
+        let row = row?;
+        let mut record = vec![Value::Integer(0), ordinal(index as u64)];
+        record.extend(row);
+        keyed.push(&record)?;
+    }
+    for row in right.iter()? {
+        bindings.step(1)?;
+        let row = row?;
+        let mut record = vec![Value::Integer(1), Value::Null];
+        record.extend(row);
+        keyed.push(&record)?;
+    }
+    let sorted = keyed
+        .finish()?
+        .sort_by(|a, b| a[2..2 + width].cmp(&b[2..2 + width]).then(a[0].cmp(&b[0])))?;
+    let mut out = builder(context.config, bindings)?;
+    let mut current: Option<Row> = None;
+    let mut left_ords: Vec<Value> = Vec::new();
+    let mut first_left: Option<Row> = None;
+    let mut right_count = 0usize;
+    let flush = |out: &mut RelationBuilder,
+                 left_ords: &mut Vec<Value>,
+                 first_left: &mut Option<Row>,
+                 right_count: usize|
+     -> Result<()> {
+        if !left_ords.is_empty() {
+            left_ords.sort();
+            let take = if all {
+                if intersect {
+                    left_ords.len().min(right_count)
+                } else {
+                    left_ords.len().saturating_sub(right_count)
+                }
+            } else if intersect {
+                usize::from(right_count > 0)
+            } else {
+                usize::from(right_count == 0)
+            };
+            if take > 0 {
+                if let Some(row) = first_left.as_ref() {
+                    for ord in left_ords.iter().take(take) {
+                        let mut record = vec![ord.clone()];
+                        record.extend(row.iter().cloned());
+                        out.push(&record)?;
+                    }
+                }
+            }
+        }
+        left_ords.clear();
+        *first_left = None;
+        Ok(())
+    };
+    for row in sorted.iter()? {
+        bindings.step(1)?;
+        let row = row?;
+        let key = &row[2..2 + width];
+        if current.as_deref() != Some(key) {
+            flush(&mut out, &mut left_ords, &mut first_left, right_count)?;
+            current = Some(key.to_vec());
+            right_count = 0;
+        }
+        if row[0] == Value::Integer(0) {
+            if first_left.is_none() {
+                first_left = Some(key.to_vec());
+            }
+            left_ords.push(row[1].clone());
+        } else {
+            right_count += 1;
+        }
+    }
+    flush(&mut out, &mut left_ords, &mut first_left, right_count)?;
+    let ordered = out.finish()?.sort_by(|a, b| a[0].cmp(&b[0]))?;
+    let mut result = builder(context.config, bindings)?;
+    for row in ordered.iter()? {
+        bindings.step(1)?;
+        result.push(&row?[1..])?;
+    }
+    result.finish()
 }

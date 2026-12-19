@@ -75,6 +75,12 @@ impl Database {
         self.snapshot()?.dump_sql(output)
     }
 
+    /// Emit only schema definitions (tables, indexes, views and triggers)
+    /// from one pinned root, as used by the CLI `.schema` command.
+    pub fn schema_sql(&self, output: impl Write) -> Result<()> {
+        self.snapshot()?.schema_sql(output)
+    }
+
     /// Restore one statement at a time with final foreign-key validation. A
     /// late parse, I/O or constraint failure restores the entire entry root.
     pub fn restore_sql(&mut self, input: impl Read) -> Result<()> {
@@ -92,7 +98,12 @@ impl Database {
                 for statement in parsed {
                     if matches!(
                         statement,
-                        Statement::Begin | Statement::Commit | Statement::Rollback
+                        Statement::Begin
+                            | Statement::Commit
+                            | Statement::Rollback
+                            | Statement::Savepoint(_)
+                            | Statement::ReleaseSavepoint(_)
+                            | Statement::RollbackTo(_)
                     ) {
                         return Err(io_error("transaction control in SQL restore"));
                     }
@@ -213,6 +224,22 @@ impl Snapshot {
                 }
                 output.write_all(b");\n").map_err(io_error)?;
             }
+        }
+        output.flush().map_err(io_error)
+    }
+
+    /// Emit only schema definitions (tables, indexes, views and triggers).
+    pub fn schema_sql(&self, mut output: impl Write) -> Result<()> {
+        let control = ExecutionControl::new(
+            self.options.execution_limits,
+            self.options.cancellation.clone(),
+        );
+        control.step(0)?;
+        schema(&self.state.catalog, &mut output).map_err(io_error)?;
+        for trigger in self.state.catalog.triggers.values() {
+            let sql = crate::render::trigger_sql(trigger).map_err(io_error)?;
+            output.write_all(sql.as_bytes()).map_err(io_error)?;
+            output.write_all(b"\n").map_err(io_error)?;
         }
         output.flush().map_err(io_error)
     }
@@ -433,6 +460,9 @@ fn schema(cat: &Catalog, output: &mut impl Write) -> io::Result<()> {
             if column.primary_key {
                 output.write_all(b" PRIMARY KEY")?;
             }
+            if column.autoincrement {
+                output.write_all(b" AUTOINCREMENT")?;
+            }
             if column.not_null && !column.primary_key {
                 output.write_all(b" NOT NULL")?;
             }
@@ -531,6 +561,11 @@ fn schema(cat: &Catalog, output: &mut impl Write) -> io::Result<()> {
         for line in crate::constraints::schema_foreign_lines(&one) {
             output.write_all(line.as_bytes())?;
         }
+    }
+    for view in cat.views.values() {
+        let sql = crate::render::view_sql(view).map_err(|e| std::io::Error::other(e.message))?;
+        output.write_all(sql.as_bytes())?;
+        output.write_all(b"\n")?;
     }
     Ok(())
 }

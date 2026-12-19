@@ -68,8 +68,10 @@ readers, WAL and page projection have their own documented semantics and limits.
 
 The Rust library, SQL scripts/stdin and interactive shell remain supported.
 New public Statement/Expr/constraint variants may require exhaustive-match
-updates. Catalog gained a constraints field: use Default-based construction
-when adding fields to struct literals. QueryLimits' byte field also requires
+updates. Catalog gained a constraints and autoincrement map; `ColumnDef` gained
+an autoincrement flag, `Join` gained natural/using fields, UPDATE/DELETE gained
+ORDER BY/LIMIT/OFFSET fields, and `Statement::Values` is new. Use Default-based
+construction when adding fields to struct literals. QueryLimits' byte field also requires
 updating older struct literals. New options, controls and cursor APIs are
 additive. See the README for supported syntax and API examples.
 
@@ -88,9 +90,11 @@ not all-process memory or wall-clock quotas; complex queries/CTEs materialize,
 and index candidates/catalog copies retain memory. Cursors expose their mode.
 See [HARDENING.md](HARDENING.md) for the exact budget and cancellation model.
 
-Recursive CTEs, SQL windows, replication, network server protocols, savepoints,
-incremental disk pages and full SQLite SQL/API/file compatibility are outside
-the selected 0.3 contract. Each requires its own future acceptance target.
+Recursive CTEs, savepoints and a bounded window-function subset were added
+after 0.3.0 (see the CHANGELOG Unreleased section); window frame clauses,
+replication, network server protocols, incremental disk pages and full SQLite
+SQL/API/file compatibility remain outside the contract. Each new capability
+keeps its own tests and documented limits.
 
 ## Verification scope
 

@@ -61,6 +61,9 @@ fn canonical_backing_index(table: &Table, column: &ColumnDef) -> Option<String> 
 
 fn add_column(table: &mut Table, mut column: ColumnDef) -> Result<()> {
     column.name = identifier(&column.name, "column")?;
+    if column.autoincrement {
+        return Err(Error::new("cannot add an AUTOINCREMENT column"));
+    }
     if table.column_index(&column.name).is_some() {
         return Err(Error::new(format!("duplicate column: {}", column.name)));
     }
@@ -212,6 +215,9 @@ pub(crate) fn alter_table(
     table.rebuild_indexes()?;
     if new_key != old_key {
         cat.tables.remove(&old_key);
+        if let Some(counter) = cat.autoincrement.remove(&old_key) {
+            cat.autoincrement.insert(new_key.clone(), counter);
+        }
     }
     cat.tables.insert(new_key, table);
     crate::constraints::alter_metadata(cat, &old_key, &metadata_action)?;

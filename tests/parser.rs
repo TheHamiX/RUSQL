@@ -52,14 +52,27 @@ fn malformed_and_out_of_range_real_literals_are_rejected() {
 }
 
 #[test]
-fn unsupported_type_parameters_are_reported_instead_of_ignored() {
+fn type_parameters_accept_integers_and_reject_other_tokens() {
     for sql in [
         "CREATE TABLE t (v VARCHAR(4))",
         "CREATE TABLE t (v DECIMAL(9, 2))",
-        "SELECT CAST('x' AS TEXT(anything))",
+        "CREATE TABLE t (v INTEGER(11))",
+        "SELECT CAST('x' AS VARCHAR(10))",
+    ] {
+        assert!(parse_statements(sql).is_ok(), "{sql}");
+    }
+    for sql in [
+        "CREATE TABLE t (v VARCHAR(anything))",
+        "CREATE TABLE t (v CHAR(-1))",
     ] {
         let error = parse_statements(sql).unwrap_err();
-        assert!(error.message.contains("type parameters"), "{error}");
+        assert!(error.message.contains("type parameter"), "{error}");
+    }
+    for sql in [
+        "CREATE TABLE t (v VARCHAR())",
+        "CREATE TABLE t (v DECIMAL(9, 2, 3))",
+    ] {
+        assert!(parse_statements(sql).is_err(), "{sql}");
     }
     assert!(parse_statements("CREATE TABLE t (a VARCHAR, b DECIMAL)").is_ok());
 }

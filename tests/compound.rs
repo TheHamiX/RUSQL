@@ -113,7 +113,6 @@ fn global_order_and_slicing_use_only_first_output_names() {
             .is_empty()
     );
     for sql in [
-        "SELECT 1 AS n UNION SELECT 2 ORDER BY 1",
         "SELECT 1 AS n UNION SELECT 2 ORDER BY n + 1",
         "SELECT 1 AS n UNION SELECT 2 ORDER BY t.n",
         "SELECT 1 AS n UNION SELECT 2 AS other ORDER BY other",
@@ -133,8 +132,10 @@ fn invalid_compound_syntax_is_rejected() {
         "SELECT 1 UNION SELECT 2 LIMIT 1 UNION SELECT 3",
         "(SELECT 1) UNION SELECT 2",
         "SELECT 1 UNION (SELECT 2)",
-        "SELECT 1 INTERSECT SELECT 2",
-        "SELECT 1 EXCEPT SELECT 2",
+        "SELECT 1 INTERSECT DISTINCT SELECT 2",
+        "SELECT 1 EXCEPT DISTINCT SELECT 2",
+        "SELECT 1 INTERSECT",
+        "SELECT 1 EXCEPT",
         "SELECT 1 UNION",
         "SELECT 1 UNION ALL ALL SELECT 2",
     ] {

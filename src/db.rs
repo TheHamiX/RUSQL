@@ -171,9 +171,12 @@ use crate::{CancellationToken, ExecutionLimits, PreparedStatement, QueryLimits, 
 
 fn is_read_query(statement: &Statement) -> bool {
     match statement {
-        Statement::Select(_) | Statement::CompoundSelect(_) => true,
+        Statement::Select(_)
+        | Statement::CompoundSelect(_)
+        | Statement::Values { .. }
+        | Statement::Pragma { .. } => true,
         Statement::Derived(query) => is_read_query(query),
-        Statement::With { ctes, body } => {
+        Statement::With { ctes, body } | Statement::WithRecursive { ctes, body } => {
             ctes.iter().all(|cte| is_read_query(&cte.query)) && is_read_query(body)
         }
         _ => false,
@@ -193,6 +196,7 @@ pub struct Database {
     path: Option<PathBuf>,
     tx: Option<Arc<Catalog>>,
     tx_dirty: bool,
+    savepoints: Vec<(String, Arc<Catalog>, bool)>,
     statement_cache: StatementCache,
 }
 
@@ -222,6 +226,7 @@ impl Database {
             path: None,
             tx: None,
             tx_dirty: false,
+            savepoints: Vec::new(),
             statement_cache: StatementCache::default(),
         }
     }
@@ -288,6 +293,7 @@ impl Database {
             path: Some(target),
             tx: None,
             tx_dirty: false,
+            savepoints: Vec::new(),
             statement_cache: StatementCache::default(),
         })
     }
@@ -530,7 +536,12 @@ impl Database {
         if statements.iter().any(|s| {
             matches!(
                 s,
-                Statement::Begin | Statement::Commit | Statement::Rollback
+                Statement::Begin
+                    | Statement::Commit
+                    | Statement::Rollback
+                    | Statement::Savepoint(_)
+                    | Statement::ReleaseSavepoint(_)
+                    | Statement::RollbackTo(_)
             )
         }) {
             return Err(Error::new(
@@ -604,6 +615,52 @@ impl Database {
         }
         self.tx = Some(self.catalog.clone());
         self.tx_dirty = false;
+        self.savepoints.clear();
+        Ok(())
+    }
+    /// Retain a named restore point inside the active transaction. A
+    /// savepoint issued outside a transaction starts one.
+    pub fn savepoint(&mut self, name: &str) -> Result<()> {
+        self.ensure_healthy()?;
+        if name.is_empty() {
+            return Err(Error::new("savepoint name cannot be empty"));
+        }
+        if self.tx.is_none() {
+            self.begin()?;
+        }
+        self.savepoints.push((
+            name.to_string(),
+            self.tx.clone().expect("transaction started"),
+            self.tx_dirty,
+        ));
+        Ok(())
+    }
+    pub fn release_savepoint(&mut self, name: &str) -> Result<()> {
+        self.ensure_healthy()?;
+        if self.tx.is_none() {
+            return Err(Error::new("no transaction in progress"));
+        }
+        let index = self
+            .savepoints
+            .iter()
+            .rposition(|(saved, _, _)| saved == name)
+            .ok_or_else(|| Error::new(format!("no such savepoint: {name}")))?;
+        self.savepoints.truncate(index);
+        Ok(())
+    }
+    pub fn rollback_to_savepoint(&mut self, name: &str) -> Result<()> {
+        self.ensure_healthy()?;
+        if self.tx.is_none() {
+            return Err(Error::new("no transaction in progress"));
+        }
+        let index = self
+            .savepoints
+            .iter()
+            .rposition(|(saved, _, _)| saved == name)
+            .ok_or_else(|| Error::new(format!("no such savepoint: {name}")))?;
+        self.tx = Some(self.savepoints[index].1.clone());
+        self.tx_dirty = self.savepoints[index].2;
+        self.savepoints.truncate(index + 1);
         Ok(())
     }
 
@@ -622,6 +679,7 @@ impl Database {
         }
         self.catalog = self.tx.take().expect("transaction checked above");
         self.tx_dirty = false;
+        self.savepoints.clear();
         Ok(())
     }
 
@@ -631,6 +689,7 @@ impl Database {
             return Err(Error::new("no transaction in progress"));
         }
         self.tx_dirty = false;
+        self.savepoints.clear();
         Ok(())
     }
 
@@ -653,7 +712,12 @@ impl Database {
         if !is_read_query(stmt)
             && !matches!(
                 stmt,
-                Statement::Begin | Statement::Commit | Statement::Rollback
+                Statement::Begin
+                    | Statement::Commit
+                    | Statement::Rollback
+                    | Statement::Savepoint(_)
+                    | Statement::ReleaseSavepoint(_)
+                    | Statement::RollbackTo(_)
             )
         {
             self.ensure_writable()?;
@@ -694,6 +758,18 @@ impl Database {
                 self.rollback()?;
                 Ok(QueryResult::command("ROLLBACK"))
             }
+            Statement::Savepoint(name) => {
+                self.savepoint(name)?;
+                Ok(QueryResult::command("SAVEPOINT"))
+            }
+            Statement::ReleaseSavepoint(name) => {
+                self.release_savepoint(name)?;
+                Ok(QueryResult::command("RELEASE"))
+            }
+            Statement::RollbackTo(name) => {
+                self.rollback_to_savepoint(name)?;
+                Ok(QueryResult::command("ROLLBACK"))
+            }
             other => {
                 let writes = !is_read_query(other);
                 // Stage file-backed autocommit writes. If execution or saving
@@ -707,6 +783,7 @@ impl Database {
                             bindings,
                             query_limits,
                         )?;
+                        staged.save_attached()?;
                         self.persist(&staged, path)?;
                         self.catalog = staged;
                         return Ok(result);
@@ -714,6 +791,9 @@ impl Database {
                 }
                 let result =
                     exec::execute_stmt_bound(self.current_mut(), other, bindings, query_limits)?;
+                if writes {
+                    self.current().save_attached()?;
+                }
                 if writes && self.tx.is_some() {
                     self.tx_dirty = true;
                 }
@@ -751,6 +831,9 @@ impl Database {
                 ));
                 if c.primary_key {
                     s.push_str(" PRIMARY KEY");
+                }
+                if c.autoincrement {
+                    s.push_str(" AUTOINCREMENT");
                 }
                 if c.not_null && !c.primary_key {
                     s.push_str(" NOT NULL");
@@ -851,6 +934,12 @@ impl Database {
         }
         for statement in crate::constraints::schema_foreign_lines(self.current()) {
             s.push_str(&statement);
+        }
+        for view in self.current().views.values() {
+            if let Ok(statement) = crate::render::view_sql(view) {
+                s.push_str(&statement);
+                s.push('\n');
+            }
         }
         s
     }

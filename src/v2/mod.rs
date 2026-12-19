@@ -9,6 +9,7 @@ pub mod disk_store;
 pub(crate) mod identity_tracking;
 mod ids;
 pub mod paged;
+pub(crate) mod plan;
 pub mod spill;
 mod write_batch;
 
@@ -326,6 +327,7 @@ struct Transaction {
     id: u64,
     base: MemorySnapshot,
     staged: Option<State>,
+    savepoints: Vec<(String, Option<State>)>,
 }
 /// Connections created by `connect` share commits and writer coordination.
 /// Opening the same file independently is rejected by its lifetime file lock.
@@ -700,7 +702,49 @@ impl MemoryDatabase {
             id,
             base,
             staged: None,
+            savepoints: Vec::new(),
         });
+        Ok(())
+    }
+    /// Retain a named restore point inside the active transaction. A
+    /// savepoint issued outside a transaction starts one.
+    pub fn savepoint(&mut self, name: &str) -> Result<()> {
+        if name.is_empty() {
+            return Err(Error::new(ErrorKind::Sql, "savepoint name cannot be empty"));
+        }
+        if self.tx.is_none() {
+            self.begin()?;
+        }
+        let tx = self.tx.as_mut().expect("transaction started");
+        let staged = tx.staged.clone();
+        tx.savepoints.push((name.to_string(), staged));
+        Ok(())
+    }
+    pub fn release_savepoint(&mut self, name: &str) -> Result<()> {
+        let tx = self
+            .tx
+            .as_mut()
+            .ok_or_else(|| Error::new(ErrorKind::Sql, "no transaction in progress"))?;
+        let index = tx
+            .savepoints
+            .iter()
+            .rposition(|(saved, _)| saved == name)
+            .ok_or_else(|| Error::new(ErrorKind::Sql, format!("no such savepoint: {name}")))?;
+        tx.savepoints.truncate(index);
+        Ok(())
+    }
+    pub fn rollback_to_savepoint(&mut self, name: &str) -> Result<()> {
+        let tx = self
+            .tx
+            .as_mut()
+            .ok_or_else(|| Error::new(ErrorKind::Sql, "no transaction in progress"))?;
+        let index = tx
+            .savepoints
+            .iter()
+            .rposition(|(saved, _)| saved == name)
+            .ok_or_else(|| Error::new(ErrorKind::Sql, format!("no such savepoint: {name}")))?;
+        tx.staged = tx.savepoints[index].1.clone();
+        tx.savepoints.truncate(index + 1);
         Ok(())
     }
     pub fn in_transaction(&self) -> bool {
@@ -812,6 +856,43 @@ impl MemoryDatabase {
         let batch = WriteBatch::between(&tx.base.state, &staged);
         let id = tx.id;
         if batch.is_empty() {
+            // ATTACH/DETACH only changes connection-local state, which is not
+            // part of the WAL record. Publish it directly when nothing else
+            // changed in this transaction.
+            let attached_changed = staged.catalog.attached_files
+                != tx.base.state.catalog.attached_files
+                || staged.catalog.attached.len() != tx.base.state.catalog.attached.len()
+                || staged.catalog.attached.iter().any(|(name, catalog)| {
+                    tx.base
+                        .state
+                        .catalog
+                        .attached
+                        .get(name)
+                        .is_none_or(|before| {
+                            before.to_storage_string() != catalog.to_storage_string()
+                        })
+                });
+            if attached_changed {
+                let mut guard = self.shared.lock()?;
+                let before = guard.current.clone();
+                let mut next = (*before).clone();
+                next.catalog.attached = staged.catalog.attached;
+                next.catalog.attached_files = staged.catalog.attached_files;
+                next.commit_seq = before.commit_seq.checked_add(1).ok_or_else(|| {
+                    Error::new(ErrorKind::ResourceLimit, "commit sequence exhausted")
+                })?;
+                guard.current = Arc::new(next);
+                guard.current_paged = None;
+                guard.projection = None;
+                guard.writer = None;
+                drop(guard);
+                self.release();
+                return Ok(CommitReceipt {
+                    tx_id: id,
+                    commit_seq: before.commit_seq + 1,
+                    durable_lsn: 0,
+                });
+            }
             let receipt = CommitReceipt {
                 tx_id: id,
                 commit_seq: tx.base.commit_seq(),
@@ -1151,6 +1232,18 @@ impl MemoryDatabase {
                 self.rollback()?;
                 Ok(QueryResult::command("ROLLBACK"))
             }
+            Statement::Savepoint(name) => {
+                self.savepoint(name)?;
+                Ok(QueryResult::command("SAVEPOINT"))
+            }
+            Statement::ReleaseSavepoint(name) => {
+                self.release_savepoint(name)?;
+                Ok(QueryResult::command("RELEASE"))
+            }
+            Statement::RollbackTo(name) => {
+                self.rollback_to_savepoint(name)?;
+                Ok(QueryResult::command("ROLLBACK"))
+            }
             query if crate::query::is_read(query) => {
                 if let Some(tx) = &self.tx {
                     read(
@@ -1208,7 +1301,12 @@ impl MemoryDatabase {
             params::preflight(stmt, &Bindings::empty())?;
             if matches!(
                 stmt,
-                Statement::Begin | Statement::Commit | Statement::Rollback
+                Statement::Begin
+                    | Statement::Commit
+                    | Statement::Rollback
+                    | Statement::Savepoint(_)
+                    | Statement::ReleaseSavepoint(_)
+                    | Statement::RollbackTo(_)
             ) {
                 return Err(Error::new(
                     ErrorKind::Sql,
