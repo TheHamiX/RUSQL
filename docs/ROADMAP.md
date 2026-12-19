@@ -13,7 +13,7 @@ additions and their limits.
 
 # RUSQL roadmap
 
-The 0.3 embedded contract is implemented locally and tracked by
+The 0.3 embedded contract, extended by the 0.4.0 release, is tracked by
 [READINESS.md](READINESS.md) and [IMPLEMENTATION.md](IMPLEMENTATION.md).
 Safe Rust, zero external dependencies and Rust 1.89 remain project constraints.
 
@@ -29,10 +29,10 @@ Safe Rust, zero external dependencies and Rust 1.89 remain project constraints.
 | Controls | Output/key/work ceilings, cancellation and simple SELECT streaming cursors |
 | Integration | Debug/release/MSRV/Clippy/doc checks, examples and documented compatibility boundaries |
 
-Delivered after 0.3.0: INTERSECT/EXCEPT, recursive CTEs, savepoints, window
-functions (ranking and aggregate windows without frame clauses), equality-join
-index probes, compacted-copy vacuum and a Windows compile path. SQLite catch-up
-steps delivered so far: window ROWS/RANGE frames, INTERSECT/EXCEPT ALL,
+Delivered after 0.3.0 and collected in 0.4.0: INTERSECT/EXCEPT, recursive
+CTEs, savepoints, window functions, equality-join index probes, compacted-copy
+vacuum, a Windows compile path, and these SQLite catch-up steps: window
+ROWS/RANGE frames, INTERSECT/EXCEPT ALL,
 GROUP BY/ORDER BY ordinals and aliases, type parameters; then AUTOINCREMENT,
 HAVING aliases, NATURAL JOIN/USING, UPDATE/DELETE ORDER BY/LIMIT and standalone
 VALUES; then read-only VIEW and introspection PRAGMA; then row triggers and

@@ -3,7 +3,7 @@
 > `MemoryDatabase` reference engines. Disk storage uses private page roots,
 > descriptor recovery and external operators instead.
 
-# Embedded database contract — 0.3
+# Embedded database contract — 0.4
 
 Target accepted on 2026-12-07: finish the existing RUSQL engine as an embedded,
 file-backed database. This versioned contract defines the completion boundary;
@@ -34,10 +34,11 @@ readers, WAL and page projection have their own documented semantics and limits.
 
 ## SQL and integrity rulings
 
-- UNION compares complete rows by Value equality, including NULL, and retains
-  types without cross-arm coercion. Mixed chains fold left to right. Compound
-  ORDER BY accepts unique unqualified first-arm output names; local tails,
-  parenthesized compound arms, INTERSECT and EXCEPT are rejected.
+- UNION, INTERSECT and EXCEPT (including the ALL forms) compare complete rows
+  by Value equality, including NULL, and retain types without cross-arm
+  coercion. Mixed chains fold left to right. Compound ORDER BY accepts unique
+  unqualified first-arm output names; local tails and parenthesized compound
+  arms are rejected.
 - Scalar queries require one column and at most one row; zero rows yields NULL.
   EXISTS validates and normally skips SELECT projections; DISTINCT with OFFSET
   and compound queries with OFFSET retain value evaluation for row-count
@@ -90,11 +91,19 @@ not all-process memory or wall-clock quotas; complex queries/CTEs materialize,
 and index candidates/catalog copies retain memory. Cursors expose their mode.
 See [HARDENING.md](HARDENING.md) for the exact budget and cancellation model.
 
-Recursive CTEs, savepoints and a bounded window-function subset were added
-after 0.3.0 (see the CHANGELOG Unreleased section); window frame clauses,
-replication, network server protocols, incremental disk pages and full SQLite
-SQL/API/file compatibility remain outside the contract. Each new capability
-keeps its own tests and documented limits.
+Version 0.4.0 extends this contract with the work delivered after 0.3.0:
+INTERSECT/EXCEPT and the ALL forms, recursive CTEs, savepoints, window
+functions with ROWS/RANGE frames, GROUP BY/ORDER BY ordinals and aliases, type
+parameters, AUTOINCREMENT, HAVING aliases, NATURAL JOIN/USING, UPDATE/DELETE
+ORDER BY/LIMIT, standalone VALUES, read-only views, read-only introspection
+pragmas, row triggers, ATTACH/DETACH, ordered composite/range disk indexes with
+a cost-based planner, in-place page reuse, incremental commits, read-only
+SQLite 3 file import, SQLite-style API helpers, sqlite3-style CLI dot commands,
+SQLite-style expressions and scalar functions, more read-only pragmas and
+`.mode column`. Replication, network server protocols, multiple concurrent
+writers and full SQLite SQL/API/file compatibility remain outside the
+contract; remaining SQLite gaps are listed in [ROADMAP.md](ROADMAP.md). Each
+new capability keeps its own tests and documented limits.
 
 ## Verification scope
 

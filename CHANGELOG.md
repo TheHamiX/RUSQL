@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## 0.4.0 — 2026-12-19
+
+0.4.0 collects the SQLite catch-up work delivered after 0.3.0: richer
+queries and DDL, read-only views and introspection pragmas, row triggers,
+ATTACH/DETACH, ordered disk indexes with a cost planner, in-place page
+reuse and incremental commits, SQLite 3 file import, sqlite3-style API
+helpers and CLI dot commands, SQLite-style expressions and scalar
+functions, more pragmas and `.mode column`.
+
 - Add SQLite-style expressions: bitwise `&`, `|`, `<<`, `>>` and `~` on
   64-bit integers (REAL truncates, TEXT/BLOB is rejected), null-safe value
   equality `IS` / `IS NOT` beside `IS [NOT] NULL`, and case-sensitive

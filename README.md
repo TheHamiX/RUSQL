@@ -1,29 +1,34 @@
 # 🦀 rusql
 
-A relational SQL database built from scratch in safe Rust, with **zero core dependencies**. Version **0.3.0**, Rust **1.89+**, GPL-3.0-only.
+A relational SQL database built from scratch in safe Rust, with **zero core dependencies**. Version **0.4.0**, Rust **1.89+**, GPL-3.0-only.
+
+Version 0.4.0 collects the SQLite catch-up work: richer queries and DDL, views and introspection pragmas, row triggers, ATTACH/DETACH, ordered disk indexes with a cost-based planner, page reuse and incremental commits, read-only SQLite 3 file import, sqlite3-style API helpers and CLI dot commands, SQLite-style expressions and scalar functions, more pragmas and `.mode column`. See [CHANGELOG.md](CHANGELOG.md) for the full list and the remaining gaps.
 
 `rusql::Database` and the default `rusql` CLI execute directly from disk pages. Rows, indexes, transaction changes and blocking query results do not need to fit in RAM. Immutable roots provide snapshot readers; bounded caches and external operators handle larger datasets. See [disk architecture and operational bounds](docs/DISK.md).
 
 ## Install
 
-The [0.3.0 GitHub release](https://github.com/TheHamiX/RUSQL/releases/tag/v0.3.0)
+The [0.4.0 GitHub release](https://github.com/TheHamiX/RUSQL/releases/tag/v0.4.0)
 provides a prebuilt archive for **Linux x86_64 GNU**. Download the archive and
 `SHA256SUMS` from that release, then verify and unpack it:
 
 ```sh
-gh release download v0.3.0 --repo TheHamiX/RUSQL \
-  --pattern 'rusql-v0.3.0-x86_64-unknown-linux-gnu.tar.gz' \
+gh release download v0.4.0 --repo TheHamiX/RUSQL \
+  --pattern 'rusql-v0.4.0-x86_64-unknown-linux-gnu.tar.gz' \
   --pattern SHA256SUMS
 sha256sum -c SHA256SUMS
-tar -xzf rusql-v0.3.0-x86_64-unknown-linux-gnu.tar.gz
-./rusql-v0.3.0-x86_64-unknown-linux-gnu/rusql --help
+tar -xzf rusql-v0.4.0-x86_64-unknown-linux-gnu.tar.gz
+./rusql-v0.4.0-x86_64-unknown-linux-gnu/rusql --help
 ```
+
+The [0.3.0 release](https://github.com/TheHamiX/RUSQL/releases/tag/v0.3.0) stays
+available for older archives.
 
 To build and install from the tagged source on another target, use Rust 1.89 or
 newer:
 
 ```sh
-cargo install --git https://github.com/TheHamiX/RUSQL.git --tag v0.3.0 --bin rusql
+cargo install --git https://github.com/TheHamiX/RUSQL.git --tag v0.4.0 --bin rusql
 ```
 
 The prebuilt archive is Linux-only. The source and tests also build on Windows.
