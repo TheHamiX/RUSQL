@@ -449,7 +449,7 @@ SELECT * FROM notes WHERE id = 2;
 
     for script in [
         ".unknown_command\n",
-        ".mode column\n",
+        ".mode box\n",
         ".headers maybe\n",
         ".schema pattern\n",
     ] {

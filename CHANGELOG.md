@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+- Add SQLite-style expressions: bitwise `&`, `|`, `<<`, `>>` and `~` on
+  64-bit integers (REAL truncates, TEXT/BLOB is rejected), null-safe value
+  equality `IS` / `IS NOT` beside `IS [NOT] NULL`, and case-sensitive
+  `GLOB` / `NOT GLOB` matching with `*`, `?`, `[...]` classes, `^` negation
+  and `a-z` ranges. Shift counts follow SQLite: a negative count reverses the
+  direction and 64 or more yields zero or the sign fill.
+- Add scalar functions: `instr`, `hex`, `unhex`, `quote`, `unicode`, `char`,
+  `sign`, `mod`, `iif`/`if` (lazy), `likely`/`unlikely`/`likelihood`,
+  `trim`/`ltrim`/`rtrim` with a character set, `like`/`glob` functions,
+  `concat_ws`, `ln`, `log`, `log2`, `log10`, `exp`, and `printf`/`format`
+  (flags, width, precision, `%d %i %u %o %x %X %f %e %E %g %G %s %q %Q %w %c`).
+  `min(a, b, ...)` and `max(a, b, ...)` with two or more arguments are scalar
+  functions; the one-argument forms stay aggregates.
+- Add read-only pragmas `table_xinfo`, `index_info`, `foreign_key_list`,
+  `encoding`, `journal_mode`, `page_size` and `collation_list`.
+- Add CLI `.mode column`: fixed-width aligned columns with a dashed header
+  rule and right-aligned numeric columns. It buffers the result and enforces
+  a row and byte ceiling.
 - Read SQLite 3 database files with `Database::import` and CLI `--import`.
   A zero-dependency reader parses table B-trees, overflow chains, varints and
   record serial types for UTF-8 and UTF-16 databases, then replays

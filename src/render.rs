@@ -111,6 +111,7 @@ pub(crate) fn expr_sql(expr: &Expr) -> Result<String> {
             match op {
                 UnaryOp::Neg => "-",
                 UnaryOp::Not => "NOT ",
+                UnaryOp::BitNot => "~",
             },
             wrap(expr)?
         ),
@@ -132,6 +133,10 @@ pub(crate) fn expr_sql(expr: &Expr) -> Result<String> {
                 BinaryOp::GtEq => ">=",
                 BinaryOp::And => "AND",
                 BinaryOp::Or => "OR",
+                BinaryOp::BitAnd => "&",
+                BinaryOp::BitOr => "|",
+                BinaryOp::Shl => "<<",
+                BinaryOp::Shr => ">>",
             },
             wrap(right)?
         ),
@@ -184,6 +189,26 @@ pub(crate) fn expr_sql(expr: &Expr) -> Result<String> {
             wrap(expr)?,
             if *negated { "NOT " } else { "" },
             wrap(pattern)?
+        ),
+        Expr::Glob {
+            expr,
+            pattern,
+            negated,
+        } => format!(
+            "{} {}GLOB {}",
+            wrap(expr)?,
+            if *negated { "NOT " } else { "" },
+            wrap(pattern)?
+        ),
+        Expr::Is {
+            left,
+            right,
+            negated,
+        } => format!(
+            "{} IS {} {}",
+            wrap(left)?,
+            if *negated { "NOT" } else { "" },
+            wrap(right)?
         ),
         Expr::Function {
             name,
@@ -283,7 +308,11 @@ pub(crate) fn expr_sql(expr: &Expr) -> Result<String> {
 
 fn wrap(expr: &Expr) -> Result<String> {
     match expr {
-        Expr::Binary { .. } | Expr::Unary { .. } => Ok(format!("({})", expr_sql(expr)?)),
+        Expr::Binary { .. }
+        | Expr::Unary { .. }
+        | Expr::Is { .. }
+        | Expr::Glob { .. }
+        | Expr::Like { .. } => Ok(format!("({})", expr_sql(expr)?)),
         _ => expr_sql(expr),
     }
 }

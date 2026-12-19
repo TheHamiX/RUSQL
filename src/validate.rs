@@ -2,7 +2,7 @@
 use crate::ast::{Expr, Select, TableRef};
 use crate::catalog::{Catalog, Table};
 use crate::error::{Error, Result};
-use crate::eval::{is_aggregate_name, validate_function, Scope};
+use crate::eval::{is_aggregate_call, validate_function, Scope};
 use crate::params::Bindings;
 use crate::value::Value;
 use std::rc::Rc;
@@ -38,7 +38,10 @@ pub(crate) fn children(expr: &Expr) -> Vec<&Expr> {
             std::iter::once(expr.as_ref()).chain(list.iter()).collect()
         }
         Expr::InSubquery { expr, .. } => vec![expr],
-        Expr::Like { expr, pattern, .. } => vec![expr, pattern],
+        Expr::Like { expr, pattern, .. } | Expr::Glob { expr, pattern, .. } => {
+            vec![expr, pattern]
+        }
+        Expr::Is { left, right, .. } => vec![left, right],
         Expr::Case {
             operand,
             branches,
@@ -116,7 +119,7 @@ pub(crate) fn expression_with_window(
             args,
             distinct,
         } => {
-            let aggregate = is_aggregate_name(name);
+            let aggregate = is_aggregate_call(name, args.len());
             if aggregate && !allow_aggregate {
                 return Err(Error::new(format!(
                     "aggregate function {name}() is not allowed here"
@@ -312,9 +315,13 @@ fn normalize_columns(expr: &mut Expr, scope: &Scope) {
                 normalize_columns(arg, scope);
             }
         }
-        Expr::Like { expr, pattern, .. } => {
+        Expr::Like { expr, pattern, .. } | Expr::Glob { expr, pattern, .. } => {
             normalize_columns(expr, scope);
             normalize_columns(pattern, scope);
+        }
+        Expr::Is { left, right, .. } => {
+            normalize_columns(left, scope);
+            normalize_columns(right, scope);
         }
         Expr::Case {
             operand,
@@ -352,7 +359,7 @@ pub(crate) fn grouped(
         Expr::InSubquery { query, .. } => {
             crate::query::grouped_correlations(query, scope, groups, bindings)?;
         }
-        Expr::Function { name, .. } if is_aggregate_name(name) => return Ok(()),
+        Expr::Function { name, args, .. } if is_aggregate_call(name, args.len()) => return Ok(()),
         Expr::Column { name, .. } => {
             let position = column_position(expr, scope);
             if groups

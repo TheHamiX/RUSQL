@@ -151,13 +151,13 @@ Prepare one statement, then supply Rust `Value`s without SQL interpolation. Hand
 | Writes | multirow INSERT VALUES, INSERT SELECT, UPDATE, DELETE; ORDER BY and LIMIT/OFFSET on UPDATE and DELETE; correlated subqueries and WITH / WITH RECURSIVE |
 | Queries | SELECT, aliases, `*` / `table.*`, DISTINCT, WHERE, INNER/LEFT/CROSS/NATURAL JOIN and JOIN ... USING, GROUP BY/HAVING (output aliases allowed), ORDER BY (column, alias or 1-based ordinal), LIMIT/OFFSET; standalone `VALUES (...)` |
 | Composition | UNION / UNION ALL / INTERSECT / INTERSECT ALL / EXCEPT / EXCEPT ALL (left-to-right fold), recursive and nonrecursive CTEs, nonlateral derived sources (including `(VALUES ...) AS v`), views in FROM/JOIN/subqueries/DML, scalar / EXISTS / IN subqueries with correlation |
-| Introspection | read-only `PRAGMA table_info(t)`, `table_list`, `index_list(t)`, `integrity_check`, `foreign_keys`, `database_list` |
+| Introspection | read-only `PRAGMA table_info(t)`, `table_xinfo(t)`, `table_list`, `index_list(t)`, `index_info(i)`, `foreign_key_list(t)`, `integrity_check`, `foreign_keys`, `database_list`, `encoding`, `journal_mode`, `page_size`, `collation_list` |
 | Triggers | `CREATE TRIGGER [IF NOT EXISTS] name [BEFORE|AFTER] {INSERT|UPDATE [OF cols]|DELETE} ON table [FOR EACH ROW] [WHEN expr] BEGIN <DML>; ... END`, `DROP TRIGGER [IF EXISTS]`; `OLD.col`/`NEW.col` scope |
 | Attach | `ATTACH [DATABASE] 'file' AS name`, `DETACH [DATABASE] name`; `name.table`, `name.table.col` and `name.table.*` references |
-| Expressions | arithmetic, comparison, three-valued AND/OR/NOT, concatenation, IS NULL, BETWEEN/IN/LIKE, CASE, CAST |
+| Expressions | arithmetic, bitwise `&` `|` `<<` `>>` `~`, comparison, three-valued AND/OR/NOT, concatenation, IS [NOT] NULL, IS / IS NOT, BETWEEN/IN/LIKE/GLOB, CASE, CAST |
 | Aggregates | COUNT, SUM, AVG, MIN, MAX; DISTINCT arguments and COUNT(*) |
 | Window functions | ROW_NUMBER, RANK, DENSE_RANK, COUNT, SUM, AVG, MIN, MAX; OVER ([PARTITION BY ...] [ORDER BY ...] [ROWS/RANGE frame]); frames support BETWEEN with UNBOUNDED/N PRECEDING/FOLLOWING and CURRENT ROW, and aggregate windows default to peers-inclusive peers or the whole partition |
-| Functions | COALESCE/IFNULL/NULLIF/TYPEOF; text case/length/trim/substring/replace/concat; ABS/FLOOR/CEIL/ROUND/SQRT/POWER |
+| Functions | COALESCE/IFNULL/NULLIF/TYPEOF; text case/length/trim (optional character set)/substring/replace/instr/hex/unhex/quote/unicode/char/concat/concat_ws; ABS/FLOOR/CEIL/ROUND/SQRT/POWER/SIGN/MOD/LN/LOG/LOG2/LOG10/EXP; IIF/IF, LIKELY/UNLIKELY/LIKELIHOOD, LIKE/GLOB, PRINTF/FORMAT; scalar MIN/MAX with two or more arguments |
 | Transactions | BEGIN / START TRANSACTION, COMMIT / END, ROLLBACK; SAVEPOINT name, RELEASE [SAVEPOINT] name, ROLLBACK [TRANSACTION] TO [SAVEPOINT] name |
 | Comments | line comments and nested block comments |
 
@@ -191,6 +191,8 @@ Triggers run per row in the memory, v2 and disk engines. Body statements must be
 
 `ATTACH` makes another database visible as `name.table` for SELECT, JOIN, INSERT, UPDATE and DELETE. A catalog-format file is read and written, and writes are saved back to its file. A paged disk-format file is readable but read-only (`attached database name is read-only`). Triggers cannot be created on attached tables, and DDL (`CREATE TABLE` etc.) on attached tables is not supported. Attached databases are not part of SQL dump. In the v2 and disk engines attachment state is kept in commit metadata, so it also survives reopening the main database; this differs from SQLite where ATTACH is per connection.
 
+Bitwise operators work on 64-bit integers; REAL operands truncate, and TEXT/BLOB operands fail (unlike SQLite's implicit numeric conversion). A negative shift count reverses the direction, and counts of 64 or more yield zero or the sign fill. `IS` / `IS NOT` is null-safe value equality with RUSQL's typed values, so `1 IS '1'` is false. `GLOB` is case-sensitive and supports `*`, `?`, `[...]`, `^` negation and `a-z` ranges. `min(a, b, ...)` and `max(a, b, ...)` are scalar when given two or more arguments and aggregates with one; any NULL argument makes the scalar form NULL. `printf`/`format` supports flags `- + space 0 #`, width and precision (including `*`), and conversions `d i u o x X f e E g G s q Q w c %`; unknown conversions are emitted literally and missing arguments act as NULL or 0.
+
 Unsupported syntax returns an error: `GROUPS` window frames, `INTERSECT DISTINCT` / `EXCEPT DISTINCT`, `VALUES` as a compound arm, DISTINCT ordering outside its select list, `INSTEAD OF` triggers, and PRAGMA setters. This is an independently developed dialect, API and file format.
 
 ## Binary values and interchange
@@ -215,7 +217,7 @@ Exact portable export preserves schema, identities, metadata, sequence and REAL 
 
 SQLite-style API helpers are available on the disk `Database`: `execute_batch` runs a script and stops at the first error, `changes` reports rows changed by the last INSERT/UPDATE/DELETE, and `last_insert_rowid` reports the inserted INTEGER primary key (or the internal row id for other tables). `schema_sql` emits schema definitions only.
 
-Scripts passed to the CLI may use sqlite3-style dot commands: `.tables [pattern]`, `.schema`, `.indexes [pattern]`, `.databases`, `.mode list|tabs|csv|insert [table]`, `.headers on|off`, `.footer on|off`, `.separator text`, `.nullvalue text`, `.read file`, `.import file table`, `.dump`, `.quit` and `.help`. Flags `-header`, `-noheader`, `-list`, `-tabs`, `-csv`, `-separator`, `-nullvalue` and `-cmd command` set the initial state. Default output keeps tab-separated headers and the `(N rows)` footer; `.mode column` and pattern filters for `.schema`/`.dump` are not supported.
+Scripts passed to the CLI may use sqlite3-style dot commands: `.tables [pattern]`, `.schema`, `.indexes [pattern]`, `.databases`, `.mode list|tabs|csv|column|insert [table]`, `.headers on|off`, `.footer on|off`, `.separator text`, `.nullvalue text`, `.read file`, `.import file table`, `.dump`, `.quit` and `.help`. Flags `-header`, `-noheader`, `-list`, `-tabs`, `-csv`, `-separator`, `-nullvalue` and `-cmd command` set the initial state. Default output keeps tab-separated headers and the `(N rows)` footer. `.mode column` draws fixed-width aligned columns with a dashed rule under the headers and right-aligns numeric columns; it buffers the whole result, so it fails above 1,000,000 rows or 64 MiB of cell text (use `list` or `csv` for larger output). Pattern filters for `.schema`/`.dump` are not supported.
 
 ## Persistence and resource bounds
 

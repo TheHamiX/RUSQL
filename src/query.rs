@@ -1290,6 +1290,24 @@ fn expand_expr(
             pattern: Box::new(recurse(pattern, state, stack)?),
             negated: *negated,
         },
+        Expr::Glob {
+            expr: inner,
+            pattern,
+            negated,
+        } => Expr::Glob {
+            expr: Box::new(recurse(inner, state, stack)?),
+            pattern: Box::new(recurse(pattern, state, stack)?),
+            negated: *negated,
+        },
+        Expr::Is {
+            left,
+            right,
+            negated,
+        } => Expr::Is {
+            left: Box::new(recurse(left, state, stack)?),
+            right: Box::new(recurse(right, state, stack)?),
+            negated: *negated,
+        },
         Expr::Function {
             name,
             args,

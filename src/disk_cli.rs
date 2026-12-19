@@ -61,7 +61,7 @@ const DOT_HELP: &str = ".databases              List databases and their files
 .help                   Show this message
 .import FILE TABLE      Import CSV records into a table
 .indexes [PATTERN]      List index names
-.mode list|tabs|csv|insert [TABLE]  Set output mode
+.mode list|tabs|csv|column|insert [TABLE]  Set output mode
 .nullvalue TEXT         Set the text printed for NULL
 .quit                   Exit the script
 .read FILE              Run a script file
@@ -346,6 +346,7 @@ fn is_read(statement: &Statement) -> bool {
 enum Mode {
     List,
     Csv,
+    Column,
     Insert(Option<String>),
 }
 
@@ -373,7 +374,7 @@ impl Default for Format {
 impl Format {
     fn write_header(&self, out: &mut impl Write, columns: &[String]) -> io::Result<()> {
         match self.mode {
-            Mode::Insert(_) => Ok(()),
+            Mode::Insert(_) | Mode::Column => Ok(()),
             Mode::Csv => {
                 if !self.headers {
                     return Ok(());
@@ -393,6 +394,71 @@ impl Format {
                 out.write_all(b"\n")
             }
         }
+    }
+
+    /// SQLite-style fixed-width table: numeric columns are right aligned,
+    /// columns are separated by two spaces, and headers have a dashed rule.
+    fn write_column(
+        &self,
+        out: &mut impl Write,
+        columns: &[String],
+        rows: &[Vec<Value>],
+    ) -> io::Result<()> {
+        let width = columns.len();
+        let cell = |value: &Value| -> String {
+            if value.is_null() {
+                self.nullvalue.clone()
+            } else {
+                value.to_display()
+            }
+        };
+        let mut numeric = vec![true; width];
+        for row in rows {
+            for (index, value) in row.iter().enumerate().take(width) {
+                numeric[index] = numeric[index]
+                    && matches!(
+                        value,
+                        Value::Integer(_) | Value::Real(_) | Value::Boolean(_) | Value::Null
+                    );
+            }
+        }
+        let mut widths: Vec<usize> = columns.iter().map(|c| c.chars().count()).collect();
+        let rendered: Vec<Vec<String>> = rows
+            .iter()
+            .map(|row| row.iter().take(width).map(cell).collect())
+            .collect();
+        for row in &rendered {
+            for (index, text) in row.iter().enumerate() {
+                widths[index] = widths[index].max(text.chars().count());
+            }
+        }
+        let write_line =
+            |out: &mut dyn Write, parts: Vec<String>, right: &[bool]| -> io::Result<()> {
+                for (index, part) in parts.iter().enumerate() {
+                    let len = part.chars().count();
+                    let padding = widths[index].saturating_sub(len);
+                    if right.get(index).copied().unwrap_or(false) && padding > 0 {
+                        out.write_all(" ".repeat(padding).as_bytes())?;
+                    }
+                    out.write_all(part.as_bytes())?;
+                    if !right.get(index).copied().unwrap_or(false) && padding > 0 {
+                        out.write_all(" ".repeat(padding).as_bytes())?;
+                    }
+                    if index + 1 < widths.len() {
+                        out.write_all(b"  ")?;
+                    }
+                }
+                out.write_all(b"\n")
+            };
+        if self.headers {
+            write_line(&mut *out, columns.to_vec(), &vec![false; width])?;
+            let rule: Vec<String> = widths.iter().map(|w| "-".repeat(*w)).collect();
+            write_line(&mut *out, rule, &vec![false; width])?;
+        }
+        for row in rendered {
+            write_line(out, row, &numeric)?;
+        }
+        Ok(())
     }
 
     fn write_csv<'a>(
@@ -432,6 +498,7 @@ impl Format {
 
     fn write_row(&self, out: &mut impl Write, row: &[Value]) -> io::Result<()> {
         match &self.mode {
+            Mode::Column => Ok(()),
             Mode::Insert(table) => {
                 let table = table.as_deref().unwrap_or("table");
                 write!(
@@ -502,6 +569,10 @@ fn apply_mode(format: &mut Format, mode: &str, table: Option<String>) -> Result<
             format.separator = ",".into();
             format.footer = false;
         }
+        "column" => {
+            format.mode = Mode::Column;
+            format.footer = false;
+        }
         "insert" => {
             format.mode = Mode::Insert(table);
             format.footer = false;
@@ -549,6 +620,33 @@ impl Shell {
             if is_read(&statement) {
                 let mut rows = db.query(sql).map_err(|e| e.to_string())?;
                 let columns = rows.columns().to_vec();
+                if matches!(self.format.mode, Mode::Column) {
+                    const MAX_COLUMN_ROWS: usize = 1_000_000;
+                    const MAX_COLUMN_BYTES: usize = 64 * 1024 * 1024;
+                    let mut collected = Vec::new();
+                    let mut bytes = 0usize;
+                    for row in &mut rows {
+                        let row = row.map_err(|e| e.to_string())?;
+                        for value in &row {
+                            bytes = bytes.saturating_add(value.to_display().len());
+                        }
+                        collected.push(row);
+                        if collected.len() > MAX_COLUMN_ROWS || bytes > MAX_COLUMN_BYTES {
+                            return Err(
+                                ".mode column buffers the whole result; it exceeds the row or byte ceiling"
+                                    .into(),
+                            );
+                        }
+                    }
+                    let count = collected.len();
+                    self.format
+                        .write_column(&mut self.output, &columns, &collected)
+                        .map_err(|e| e.to_string())?;
+                    if self.format.footer {
+                        writeln!(self.output, "({count} rows)").map_err(|e| e.to_string())?;
+                    }
+                    continue;
+                }
                 self.format
                     .write_header(&mut self.output, &columns)
                     .map_err(|e| e.to_string())?;

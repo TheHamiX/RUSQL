@@ -1239,9 +1239,13 @@ impl Parser {
                     push(low.as_ref());
                     push(high.as_ref());
                 }
-                Expr::Like { expr, pattern, .. } => {
+                Expr::Like { expr, pattern, .. } | Expr::Glob { expr, pattern, .. } => {
                     push(expr.as_ref());
                     push(pattern.as_ref());
+                }
+                Expr::Is { left, right, .. } => {
+                    push(left.as_ref());
+                    push(right.as_ref());
                 }
                 Expr::InList { expr, list, .. } => {
                     push(expr.as_ref());
@@ -1328,15 +1332,23 @@ impl Parser {
     }
 
     fn parse_comparison(&mut self) -> Result<Expr> {
-        let mut left = self.parse_add()?;
+        let mut left = self.parse_bitwise()?;
         loop {
             if self.match_word("is") {
                 let negated = self.match_word("not");
-                self.expect_word("null")?;
-                left = Self::checked_expr(Expr::IsNull {
-                    expr: Box::new(left),
-                    negated,
-                })?;
+                if self.match_word("null") {
+                    left = Self::checked_expr(Expr::IsNull {
+                        expr: Box::new(left),
+                        negated,
+                    })?;
+                } else {
+                    let right = self.parse_bitwise()?;
+                    left = Self::checked_expr(Expr::Is {
+                        left: Box::new(left),
+                        right: Box::new(right),
+                        negated,
+                    })?;
+                }
                 continue;
             }
             let mut negated = false;
@@ -1344,7 +1356,7 @@ impl Parser {
                 let follows = match self.peek_n(1) {
                     Some(Token::Word(w)) => {
                         let l = w.to_ascii_lowercase();
-                        l == "between" || l == "in" || l == "like"
+                        l == "between" || l == "in" || l == "like" || l == "glob"
                     }
                     _ => false,
                 };
@@ -1354,9 +1366,9 @@ impl Parser {
                 }
             }
             if self.match_word("between") {
-                let low = self.parse_add()?;
+                let low = self.parse_bitwise()?;
                 self.expect_word("and")?;
-                let high = self.parse_add()?;
+                let high = self.parse_bitwise()?;
                 left = Self::checked_expr(Expr::Between {
                     expr: Box::new(left),
                     low: Box::new(low),
@@ -1393,7 +1405,7 @@ impl Parser {
                 continue;
             }
             if self.match_word("like") {
-                let pattern = self.parse_add()?;
+                let pattern = self.parse_bitwise()?;
                 left = Self::checked_expr(Expr::Like {
                     expr: Box::new(left),
                     pattern: Box::new(pattern),
@@ -1401,8 +1413,17 @@ impl Parser {
                 })?;
                 continue;
             }
+            if self.match_word("glob") {
+                let pattern = self.parse_bitwise()?;
+                left = Self::checked_expr(Expr::Glob {
+                    expr: Box::new(left),
+                    pattern: Box::new(pattern),
+                    negated,
+                })?;
+                continue;
+            }
             if let Some(op) = self.parse_cmp_op() {
-                let right = self.parse_add()?;
+                let right = self.parse_bitwise()?;
                 left = Self::checked_expr(Expr::Binary {
                     left: Box::new(left),
                     op,
@@ -1429,6 +1450,30 @@ impl Parser {
             self.pos += 1;
         }
         op
+    }
+
+    fn parse_bitwise(&mut self) -> Result<Expr> {
+        let mut left = self.parse_add()?;
+        loop {
+            let op = if self.match_symbol(Sym::Amp) {
+                BinaryOp::BitAnd
+            } else if self.match_symbol(Sym::Pipe) {
+                BinaryOp::BitOr
+            } else if self.match_symbol(Sym::Shl) {
+                BinaryOp::Shl
+            } else if self.match_symbol(Sym::Shr) {
+                BinaryOp::Shr
+            } else {
+                break;
+            };
+            let right = self.parse_add()?;
+            left = Self::checked_expr(Expr::Binary {
+                left: Box::new(left),
+                op,
+                right: Box::new(right),
+            })?;
+        }
+        Ok(left)
     }
 
     fn parse_add(&mut self) -> Result<Expr> {
@@ -1484,6 +1529,12 @@ impl Parser {
             let expr = self.nested(Self::parse_unary)?;
             Ok(Expr::Unary {
                 op: UnaryOp::Neg,
+                expr: Box::new(expr),
+            })
+        } else if self.match_symbol(Sym::Tilde) {
+            let expr = self.nested(Self::parse_unary)?;
+            Ok(Expr::Unary {
+                op: UnaryOp::BitNot,
                 expr: Box::new(expr),
             })
         } else if self.match_symbol(Sym::Plus) {

@@ -40,11 +40,20 @@ ATTACH/DETACH; then ordered composite/range disk indexes, a cost-based access
 planner, in-place page reuse for unobserved pages and smaller row-only commits;
 then SQLite 3 file import (read-only through `Database::import` and
 `--import`), SQLite-style API helpers (`execute_batch`, `changes`,
-`last_insert_rowid`) and sqlite3-style CLI dot commands and output flags.
+`last_insert_rowid`) and sqlite3-style CLI dot commands and output flags;
+then SQLite-style expressions (bitwise operators, `IS`/`IS NOT`, `GLOB`),
+more scalar functions including `printf`/`format` and scalar `min`/`max`,
+seven more read-only pragmas and CLI `.mode column`.
 RUSQL still writes only its own file format and dialect; remaining catch-up is
-behavioral parity, not byte compatibility. Further releases may select wider
-window frames, persisted planner statistics, full index tombstone cleanup or
-stronger platform/hardware durability certification.
+behavioral parity, not byte compatibility. Known SQLite gaps that still need
+work: UPSERT and `INSERT OR ...` conflict clauses, `RETURNING`, `WITHOUT ROWID`
+tables, `CREATE TABLE ... AS SELECT`, temp tables, `INSTEAD OF` triggers on
+views, `COLLATE` and expression/partial indexes, `UPDATE ... FROM`,
+`GROUPS`/`EXCLUDE`/`FILTER` window features, more window and date/time/JSON
+functions, PRAGMA setters, `WITHOUT ROWID`/virtual-table import, interactive
+CLI mode, CLI `.schema`/`.dump` pattern filters and writing SQLite files.
+Further releases may also select persisted planner statistics, full index
+tombstone cleanup or stronger platform/hardware durability certification.
 The additive v2 profile below supplies immutable committed snapshot readers and
 bounded replication through its companion crate. Multiple concurrent writers,
 network server protocols, arbitrary replicated SQL conflict resolution and

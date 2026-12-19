@@ -16,6 +16,11 @@ pub enum Sym {
     Slash,
     Percent,
     Concat,
+    Amp,
+    Pipe,
+    Tilde,
+    Shl,
+    Shr,
     LParen,
     RParen,
     Comma,
@@ -52,6 +57,11 @@ pub fn sym_str(s: Sym) -> &'static str {
         Sym::Slash => "/",
         Sym::Percent => "%",
         Sym::Concat => "||",
+        Sym::Amp => "&",
+        Sym::Pipe => "|",
+        Sym::Tilde => "~",
+        Sym::Shl => "<<",
+        Sym::Shr => ">>",
         Sym::LParen => "(",
         Sym::RParen => ")",
         Sym::Comma => ",",
@@ -273,6 +283,9 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>> {
                 } else if i + 1 < n && chars[i + 1] == '>' {
                     i += 2;
                     Sym::Neq
+                } else if i + 1 < n && chars[i + 1] == '<' {
+                    i += 2;
+                    Sym::Shl
                 } else {
                     i += 1;
                     Sym::Lt
@@ -282,6 +295,9 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>> {
                 if i + 1 < n && chars[i + 1] == '=' {
                     i += 2;
                     Sym::GtEq
+                } else if i + 1 < n && chars[i + 1] == '>' {
+                    i += 2;
+                    Sym::Shr
                 } else {
                     i += 1;
                     Sym::Gt
@@ -312,8 +328,17 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>> {
                     i += 2;
                     Sym::Concat
                 } else {
-                    return Err(Error::new("unexpected '|'"));
+                    i += 1;
+                    Sym::Pipe
                 }
+            }
+            '&' => {
+                i += 1;
+                Sym::Amp
+            }
+            '~' => {
+                i += 1;
+                Sym::Tilde
             }
             '(' => {
                 i += 1;

@@ -1401,6 +1401,24 @@ fn plan_having(
                 pattern: Box::new(recurse(pattern)?),
                 negated: *negated,
             },
+            Expr::Glob {
+                expr: inner,
+                pattern,
+                negated,
+            } => Expr::Glob {
+                expr: Box::new(recurse(inner)?),
+                pattern: Box::new(recurse(pattern)?),
+                negated: *negated,
+            },
+            Expr::Is {
+                left,
+                right,
+                negated,
+            } => Expr::Is {
+                left: Box::new(recurse(left)?),
+                right: Box::new(recurse(right)?),
+                negated: *negated,
+            },
             Expr::Function {
                 name,
                 args,

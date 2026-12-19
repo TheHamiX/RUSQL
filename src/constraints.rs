@@ -687,22 +687,29 @@ fn expression_precedence(expr: &Expr) -> u8 {
         Expr::Binary {
             op: BinaryOp::Add | BinaryOp::Sub | BinaryOp::Concat,
             ..
-        } => 5,
+        } => 6,
         Expr::Binary {
             op: BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod,
             ..
-        } => 6,
+        } => 7,
+        Expr::Binary {
+            op: BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::Shl | BinaryOp::Shr,
+            ..
+        } => 5,
         Expr::Binary { .. }
         | Expr::IsNull { .. }
         | Expr::Between { .. }
         | Expr::InList { .. }
-        | Expr::Like { .. } => 4,
+        | Expr::Like { .. }
+        | Expr::Glob { .. }
+        | Expr::Is { .. } => 4,
         Expr::Unary {
-            op: UnaryOp::Neg, ..
-        } => 7,
-        Expr::Literal(Value::Integer(value)) if *value < 0 => 7,
-        Expr::Literal(Value::Real(value)) if value.is_sign_negative() && value.is_finite() => 7,
-        _ => 8,
+            op: UnaryOp::Neg | UnaryOp::BitNot,
+            ..
+        } => 8,
+        Expr::Literal(Value::Integer(value)) if *value < 0 => 8,
+        Expr::Literal(Value::Real(value)) if value.is_sign_negative() && value.is_finite() => 8,
+        _ => 9,
     }
 }
 
@@ -738,6 +745,7 @@ fn expression_sql_at(expr: &Expr, minimum_precedence: u8) -> Result<String> {
             match op {
                 UnaryOp::Neg => "-",
                 UnaryOp::Not => "NOT",
+                UnaryOp::BitNot => "~",
             },
             expression_sql_at(expr, precedence)?
         ),
@@ -759,6 +767,10 @@ fn expression_sql_at(expr: &Expr, minimum_precedence: u8) -> Result<String> {
                 BinaryOp::GtEq => ">=",
                 BinaryOp::And => "AND",
                 BinaryOp::Or => "OR",
+                BinaryOp::BitAnd => "&",
+                BinaryOp::BitOr => "|",
+                BinaryOp::Shl => "<<",
+                BinaryOp::Shr => ">>",
             },
             expression_sql_at(right, precedence + 1)?
         ),
@@ -814,6 +826,26 @@ fn expression_sql_at(expr: &Expr, minimum_precedence: u8) -> Result<String> {
             expression_sql_at(expr, precedence)?,
             if *negated { "NOT " } else { "" },
             expression_sql_at(pattern, precedence + 1)?
+        ),
+        Expr::Glob {
+            expr,
+            pattern,
+            negated,
+        } => format!(
+            "{} {}GLOB {}",
+            expression_sql_at(expr, precedence)?,
+            if *negated { "NOT " } else { "" },
+            expression_sql_at(pattern, precedence + 1)?
+        ),
+        Expr::Is {
+            left,
+            right,
+            negated,
+        } => format!(
+            "{} IS {} {}",
+            expression_sql_at(left, precedence)?,
+            if *negated { "NOT" } else { "" },
+            expression_sql_at(right, precedence + 1)?
         ),
         Expr::Case {
             operand,
@@ -897,9 +929,13 @@ fn visit_expr(expr: &mut Expr, table: &str, old: &str, new: &str, table_rename: 
                 visit_expr(expr, table, old, new, table_rename);
             }
         }
-        Expr::Like { expr, pattern, .. } => {
+        Expr::Like { expr, pattern, .. } | Expr::Glob { expr, pattern, .. } => {
             visit_expr(expr, table, old, new, table_rename);
             visit_expr(pattern, table, old, new, table_rename);
+        }
+        Expr::Is { left, right, .. } => {
+            visit_expr(left, table, old, new, table_rename);
+            visit_expr(right, table, old, new, table_rename);
         }
         Expr::Case {
             operand,

@@ -78,6 +78,7 @@ impl BoundExpr {
                             Value::Boolean(!truth)
                         }
                     }
+                    UnaryOp::BitNot => eval::bit_not(&value)?,
                 })
             }
             Self::IsNull(expr, negated) => {

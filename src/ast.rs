@@ -272,6 +272,8 @@ pub struct OrderBy {
 pub enum UnaryOp {
     Neg,
     Not,
+    /// `~expr`: bitwise NOT on a 64-bit signed integer.
+    BitNot,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -290,6 +292,14 @@ pub enum BinaryOp {
     GtEq,
     And,
     Or,
+    /// Bitwise AND (`&`).
+    BitAnd,
+    /// Bitwise OR (`|`).
+    BitOr,
+    /// Left shift (`<<`).
+    Shl,
+    /// Arithmetic right shift (`>>`).
+    Shr,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -341,6 +351,18 @@ pub enum Expr {
     Like {
         expr: Box<Expr>,
         pattern: Box<Expr>,
+        negated: bool,
+    },
+    /// Case-sensitive `GLOB` / `NOT GLOB` wildcard match.
+    Glob {
+        expr: Box<Expr>,
+        pattern: Box<Expr>,
+        negated: bool,
+    },
+    /// Null-safe equality `left IS [NOT] right` (values, not only NULL).
+    Is {
+        left: Box<Expr>,
+        right: Box<Expr>,
         negated: bool,
     },
     Case {

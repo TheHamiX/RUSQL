@@ -127,6 +127,13 @@ pub fn is_aggregate_name(name: &str) -> bool {
     )
 }
 
+/// `min(a, b, ...)` and `max(a, b, ...)` with two or more arguments are scalar
+/// functions; the one-argument forms are aggregates like in SQLite.
+pub(crate) fn is_aggregate_call(name: &str, arity: usize) -> bool {
+    let lower = name.to_ascii_lowercase();
+    is_aggregate_name(&lower) && !(matches!(lower.as_str(), "min" | "max") && arity > 1)
+}
+
 /// Validate function syntax without evaluating any argument. The binder calls
 /// this even for empty inputs or expressions skipped by lazy evaluation.
 pub(crate) fn validate_function(
@@ -136,7 +143,7 @@ pub(crate) fn validate_function(
     star: bool,
 ) -> Result<()> {
     let lower = name.to_ascii_lowercase();
-    let aggregate = is_aggregate_name(&lower);
+    let aggregate = is_aggregate_call(&lower, arity);
     if distinct && !aggregate {
         return Err(Error::new("DISTINCT is only valid in aggregate functions"));
     }
@@ -144,15 +151,23 @@ pub(crate) fn validate_function(
         return Err(Error::new("'*' is only valid in COUNT(*)"));
     }
     let valid_arity = match lower.as_str() {
-        "count" | "sum" | "avg" | "min" | "max" | "typeof" | "lower" | "upper" | "length"
-        | "char_length" | "len" | "trim" | "ltrim" | "rtrim" | "abs" | "floor" | "ceil"
-        | "ceiling" | "sqrt" => arity == 1,
-        "ifnull" | "nullif" | "power" | "pow" => arity == 2,
+        "count" | "sum" | "avg" | "typeof" | "lower" | "upper" | "length" | "char_length"
+        | "len" | "abs" | "floor" | "ceil" | "ceiling" | "sqrt" | "hex" | "quote" | "unicode"
+        | "sign" | "ln" | "exp" | "log2" | "log10" | "likely" | "unlikely" => arity == 1,
+        "min" | "max" => arity >= 1,
+        "ifnull" | "nullif" | "power" | "pow" | "mod" | "instr" | "like" | "glob"
+        | "likelihood" => arity == 2,
         "replace" => arity == 3,
+        "iif" | "if" => arity == 3,
         "substr" | "substring" => arity == 2 || arity == 3,
         "round" => arity == 1 || arity == 2,
+        "trim" | "ltrim" | "rtrim" => arity == 1 || arity == 2,
+        "log" => arity == 1 || arity == 2,
+        "unhex" => arity == 1 || arity == 2,
         "coalesce" => arity >= 1,
-        "concat" => true,
+        "char" | "concat" => true,
+        "concat_ws" => arity >= 2,
+        "printf" | "format" => arity >= 1,
         _ => return Err(Error::new(format!("unknown function: {name}"))),
     };
     if valid_arity {
@@ -167,7 +182,7 @@ pub(crate) fn validate_function(
 pub fn contains_aggregate(expr: &Expr) -> bool {
     match expr {
         Expr::Function { name, args, .. } => {
-            is_aggregate_name(name) || args.iter().any(contains_aggregate)
+            is_aggregate_call(name, args.len()) || args.iter().any(contains_aggregate)
         }
         Expr::Unary { expr, .. } => contains_aggregate(expr),
         Expr::Binary { left, right, .. } => contains_aggregate(left) || contains_aggregate(right),
@@ -178,7 +193,10 @@ pub fn contains_aggregate(expr: &Expr) -> bool {
         Expr::InList { expr, list, .. } => {
             contains_aggregate(expr) || list.iter().any(contains_aggregate)
         }
-        Expr::Like { expr, pattern, .. } => contains_aggregate(expr) || contains_aggregate(pattern),
+        Expr::Like { expr, pattern, .. } | Expr::Glob { expr, pattern, .. } => {
+            contains_aggregate(expr) || contains_aggregate(pattern)
+        }
+        Expr::Is { left, right, .. } => contains_aggregate(left) || contains_aggregate(right),
         Expr::Case {
             operand,
             branches,
@@ -293,6 +311,24 @@ pub(crate) fn extract_windows(expr: &Expr, windows: &mut Vec<WindowExpr>) -> Exp
             } => Expr::Like {
                 expr: Box::new(walk(expr, windows)),
                 pattern: Box::new(walk(pattern, windows)),
+                negated: *negated,
+            },
+            Expr::Glob {
+                expr,
+                pattern,
+                negated,
+            } => Expr::Glob {
+                expr: Box::new(walk(expr, windows)),
+                pattern: Box::new(walk(pattern, windows)),
+                negated: *negated,
+            },
+            Expr::Is {
+                left,
+                right,
+                negated,
+            } => Expr::Is {
+                left: Box::new(walk(left, windows)),
+                right: Box::new(walk(right, windows)),
                 negated: *negated,
             },
             Expr::Case {
@@ -715,6 +751,7 @@ pub(crate) fn eval_expr_bound(
             match op {
                 UnaryOp::Neg => negate(&v),
                 UnaryOp::Not => sql_not(v),
+                UnaryOp::BitNot => bit_not(&v),
             }
         }
         Expr::Binary { left, op, right } => {
@@ -802,6 +839,34 @@ pub(crate) fn eval_expr_bound(
             reject_blobs([&v, &p])?;
             let matched = like_match(&v.to_text(), &p.to_text(), bindings)?;
             Ok(Value::Boolean(if *negated { !matched } else { matched }))
+        }
+        Expr::Glob {
+            expr,
+            pattern,
+            negated,
+        } => {
+            let v = eval_expr_bound(expr, scope, group, bindings)?;
+            let p = eval_expr_bound(pattern, scope, group, bindings)?;
+            if v.is_null() || p.is_null() {
+                return Ok(Value::Null);
+            }
+            reject_blobs([&v, &p])?;
+            let matched = glob_match(&v.to_text(), &p.to_text(), bindings)?;
+            Ok(Value::Boolean(if *negated { !matched } else { matched }))
+        }
+        Expr::Is {
+            left,
+            right,
+            negated,
+        } => {
+            let l = eval_expr_bound(left, scope, group, bindings)?;
+            let r = eval_expr_bound(right, scope, group, bindings)?;
+            let equal = match (l.is_null(), r.is_null()) {
+                (true, true) => true,
+                (true, false) | (false, true) => false,
+                _ => l.cmp(&r) == Ordering::Equal,
+            };
+            Ok(Value::Boolean(equal != *negated))
         }
         Expr::Case {
             operand,
@@ -973,6 +1038,66 @@ pub(crate) fn eval_binary(op: &BinaryOp, l: &Value, r: &Value) -> Result<Value> 
             }
             eval_arith(op, l, r)
         }
+        BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::Shl | BinaryOp::Shr => {
+            let (Some(a), Some(b)) = (bit_int(l)?, bit_int(r)?) else {
+                return Ok(Value::Null);
+            };
+            Ok(Value::Integer(match op {
+                BinaryOp::BitAnd => a & b,
+                BinaryOp::BitOr => a | b,
+                BinaryOp::Shl => shift(a, b, true),
+                BinaryOp::Shr => shift(a, b, false),
+                _ => unreachable!(),
+            }))
+        }
+    }
+}
+
+fn bit_int(value: &Value) -> Result<Option<i64>> {
+    match value {
+        Value::Null => Ok(None),
+        Value::Integer(i) => Ok(Some(*i)),
+        Value::Boolean(b) => Ok(Some(i64::from(*b))),
+        Value::Real(f) => {
+            if !f.is_finite() || *f < i64::MIN as f64 || *f >= -(i64::MIN as f64) {
+                Err(Error::new("REAL is outside the INTEGER range"))
+            } else {
+                Ok(Some(f.trunc() as i64))
+            }
+        }
+        other => Err(Error::new(format!(
+            "cannot apply a bitwise operator to {}",
+            other.type_name()
+        ))),
+    }
+}
+
+pub(crate) fn bit_not(value: &Value) -> Result<Value> {
+    match bit_int(value)? {
+        None => Ok(Value::Null),
+        Some(v) => Ok(Value::Integer(!v)),
+    }
+}
+
+/// SQLite shift rule: a negative count reverses the direction, and a count
+/// magnitude of 64 or more yields zero (or the sign fill for right shifts).
+fn shift(value: i64, amount: i64, left: bool) -> i64 {
+    let left = if amount < 0 { !left } else { left };
+    let amount = amount.unsigned_abs();
+    if left {
+        if amount >= 64 {
+            0
+        } else {
+            value.wrapping_shl(amount as u32)
+        }
+    } else if amount >= 64 {
+        if value < 0 {
+            -1
+        } else {
+            0
+        }
+    } else {
+        value >> (amount as u32)
     }
 }
 
@@ -991,7 +1116,7 @@ fn eval_function(
         distinct,
         args.iter().any(|arg| matches!(arg, Expr::Star)),
     )?;
-    if is_aggregate_name(&lower) {
+    if is_aggregate_call(&lower, args.len()) {
         if let Some(group) = bindings.disk_group() {
             return group.aggregate(&lower, args, distinct, bindings);
         }
@@ -1003,8 +1128,20 @@ fn eval_function(
     if distinct {
         return Err(Error::new("DISTINCT is only valid in aggregate functions"));
     }
-    // Null selection functions are lazy, like CASE. Do not evaluate arguments
-    // that cannot contribute to the result (e.g. COALESCE(1, 1 / 0)).
+    // Conditional and null-selection functions are lazy, like CASE.
+    if matches!(lower.as_str(), "iif" | "if") {
+        let cond = eval_expr_bound(&args[0], scope, group, bindings)?;
+        let truthy = !cond.is_null() && sql_truthy(&cond)?;
+        return eval_expr_bound(
+            if truthy { &args[1] } else { &args[2] },
+            scope,
+            group,
+            bindings,
+        );
+    }
+    if matches!(lower.as_str(), "likely" | "unlikely" | "likelihood") {
+        return eval_expr_bound(&args[0], scope, group, bindings);
+    }
     if lower == "coalesce" || lower == "ifnull" {
         if (lower == "ifnull" && args.len() != 2) || args.is_empty() {
             return Err(Error::new(if lower == "ifnull" {
@@ -1263,18 +1400,278 @@ fn eval_scalar(name: &str, args: &[Value], bindings: &Bindings<'_>) -> Result<Va
             }
         }
         "trim" | "ltrim" | "rtrim" => {
+            if args.is_empty() || args.len() > 2 {
+                return Err(Error::new(format!("{name}() expects 1 or 2 arguments")));
+            }
+            if args.iter().any(Value::is_null) {
+                return Ok(Value::Null);
+            }
+            let s = args[0].to_text();
+            let out = if let Some(set) = args.get(1) {
+                let chars: Vec<char> = set.to_text().chars().collect();
+                let in_set = |c: char| chars.contains(&c);
+                match name {
+                    "ltrim" => s.trim_start_matches(in_set).to_string(),
+                    "rtrim" => s.trim_end_matches(in_set).to_string(),
+                    _ => s.trim_matches(in_set).to_string(),
+                }
+            } else {
+                match name {
+                    "ltrim" => s.trim_start().to_string(),
+                    "rtrim" => s.trim_end().to_string(),
+                    _ => s.trim().to_string(),
+                }
+            };
+            Ok(Value::Text(out))
+        }
+        "instr" => {
+            expect_arity(args, 2, name)?;
+            if args.iter().any(Value::is_null) {
+                return Ok(Value::Null);
+            }
+            match (&args[0], &args[1]) {
+                (Value::Blob(hay), Value::Blob(needle)) => {
+                    if needle.is_empty() {
+                        return Ok(Value::Integer(1));
+                    }
+                    let found = hay
+                        .windows(needle.len())
+                        .position(|window| window == needle.as_slice());
+                    Ok(Value::Integer(found.map_or(0, |p| p as i64 + 1)))
+                }
+                (Value::Blob(_), _) | (_, Value::Blob(_)) => {
+                    Err(Error::new("instr() requires two BLOBs or two text values"))
+                }
+                _ => {
+                    let hay = args[0].to_text();
+                    let needle = args[1].to_text();
+                    if needle.is_empty() {
+                        return Ok(Value::Integer(1));
+                    }
+                    Ok(Value::Integer(
+                        hay.find(&needle)
+                            .map_or(0, |byte| hay[..byte].chars().count() as i64 + 1),
+                    ))
+                }
+            }
+        }
+        "hex" => {
+            expect_arity(args, 1, name)?;
+            let bytes: Vec<u8> = match &args[0] {
+                Value::Null => Vec::new(),
+                Value::Blob(bytes) => bytes.clone(),
+                other => other.to_text().into_bytes(),
+            };
+            check_text_bytes(bindings, bytes.len().checked_mul(2))?;
+            Ok(Value::Text(
+                crate::value::encode_hex(&bytes).to_ascii_uppercase(),
+            ))
+        }
+        "unhex" => {
+            if args.len() != 1 && args.len() != 2 {
+                return Err(Error::new("unhex() expects 1 or 2 arguments"));
+            }
+            if args.iter().any(Value::is_null) {
+                return Ok(Value::Null);
+            }
+            reject_blobs(args)?;
+            let ignore: Vec<char> = args
+                .get(1)
+                .map(|value| value.to_text().chars().collect())
+                .unwrap_or_default();
+            let mut digits = Vec::new();
+            for ch in args[0].to_text().chars() {
+                if ignore.contains(&ch) {
+                    continue;
+                }
+                if !ch.is_ascii_hexdigit() {
+                    return Ok(Value::Null);
+                }
+                digits.push(ch);
+            }
+            if digits.len() % 2 != 0 {
+                return Ok(Value::Null);
+            }
+            let mut bytes = Vec::with_capacity(digits.len() / 2);
+            for pair in digits.chunks(2) {
+                let text: String = pair.iter().collect();
+                let Ok(byte) = u8::from_str_radix(&text, 16) else {
+                    return Ok(Value::Null);
+                };
+                bytes.push(byte);
+            }
+            Ok(Value::Blob(bytes))
+        }
+        "quote" => {
+            expect_arity(args, 1, name)?;
+            let text = match &args[0] {
+                Value::Null => "NULL".to_string(),
+                Value::Boolean(flag) => if *flag { "1" } else { "0" }.to_string(),
+                Value::Integer(n) => n.to_string(),
+                Value::Real(_) => args[0].to_text(),
+                Value::Text(s) => format!("'{}'", s.replace('\'', "''")),
+                Value::Blob(bytes) => format!(
+                    "X'{}'",
+                    crate::value::encode_hex(bytes).to_ascii_uppercase()
+                ),
+            };
+            Ok(Value::Text(text))
+        }
+        "unicode" => {
             expect_arity(args, 1, name)?;
             if args[0].is_null() {
                 return Ok(Value::Null);
             }
-            let s = args[0].to_text();
-            let out = match name {
-                "ltrim" => s.trim_start().to_string(),
-                "rtrim" => s.trim_end().to_string(),
-                _ => s.trim().to_string(),
-            };
+            reject_blobs([&args[0]])?;
+            Ok(args[0]
+                .to_text()
+                .chars()
+                .next()
+                .map_or(Value::Null, |c| Value::Integer(c as i64)))
+        }
+        "char" => {
+            let mut out = String::new();
+            for value in args {
+                let code = match value {
+                    Value::Null => 0,
+                    Value::Integer(i) => *i,
+                    Value::Boolean(flag) => i64::from(*flag),
+                    Value::Real(f) if f.is_finite() => *f as i64,
+                    _ => 0,
+                };
+                let ch = u32::try_from(code)
+                    .ok()
+                    .and_then(char::from_u32)
+                    .unwrap_or('\u{FFFD}');
+                out.push(ch);
+            }
+            check_text_bytes(bindings, Some(out.len()))?;
             Ok(Value::Text(out))
         }
+        "sign" => {
+            expect_arity(args, 1, name)?;
+            let sign = match &args[0] {
+                Value::Integer(i) => Some(i.signum()),
+                Value::Boolean(flag) => Some(i64::from(*flag)),
+                Value::Real(f) => Some(if *f > 0.0 {
+                    1
+                } else if *f < 0.0 {
+                    -1
+                } else {
+                    0
+                }),
+                _ => None,
+            };
+            Ok(sign.map_or(Value::Null, Value::Integer))
+        }
+        "mod" => {
+            expect_arity(args, 2, name)?;
+            if args.iter().any(Value::is_null) {
+                return Ok(Value::Null);
+            }
+            match (args[0].as_f64(), args[1].as_f64()) {
+                (Some(x), Some(y)) if y != 0.0 => Ok(Value::Real(x % y)),
+                _ => Ok(Value::Null),
+            }
+        }
+        "min" | "max" => {
+            if args.len() < 2 {
+                return Err(Error::new(format!(
+                    "{name}() expects at least 2 arguments here"
+                )));
+            }
+            if args.iter().any(Value::is_null) {
+                return Ok(Value::Null);
+            }
+            let mut best = &args[0];
+            for value in &args[1..] {
+                let better = if name == "min" {
+                    value.cmp(best) == Ordering::Less
+                } else {
+                    value.cmp(best) == Ordering::Greater
+                };
+                if better {
+                    best = value;
+                }
+            }
+            Ok(best.clone())
+        }
+        "like" | "glob" => {
+            expect_arity(args, 2, name)?;
+            if args.iter().any(Value::is_null) {
+                return Ok(Value::Null);
+            }
+            reject_blobs(args)?;
+            let pattern = args[0].to_text();
+            let text = args[1].to_text();
+            let matched = if name == "like" {
+                like_match(&text, &pattern, bindings)?
+            } else {
+                glob_match(&text, &pattern, bindings)?
+            };
+            Ok(Value::Boolean(matched))
+        }
+        "concat_ws" => {
+            if args.len() < 2 {
+                return Err(Error::new("concat_ws() expects a separator and a value"));
+            }
+            reject_blobs(args)?;
+            if args[0].is_null() {
+                return Ok(Value::Null);
+            }
+            let separator = args[0].to_text();
+            let parts: Vec<String> = args[1..]
+                .iter()
+                .filter(|value| !value.is_null())
+                .map(Value::to_text)
+                .collect();
+            let count = parts.len();
+            let size = parts
+                .iter()
+                .try_fold(0usize, |size, part| size.checked_add(part.len()));
+            let size = size.and_then(|size| {
+                count
+                    .saturating_sub(1)
+                    .checked_mul(separator.len())
+                    .and_then(|sep| size.checked_add(sep))
+            });
+            check_text_bytes(bindings, size)?;
+            Ok(Value::Text(parts.join(&separator)))
+        }
+        "ln" | "log2" | "log10" | "exp" => {
+            expect_arity(args, 1, name)?;
+            if args[0].is_null() {
+                return Ok(Value::Null);
+            }
+            let Some(f) = args[0].as_f64() else {
+                return Err(Error::new(format!("{name}() requires a number")));
+            };
+            let out = match name {
+                "ln" => f.ln(),
+                "log2" => f.log2(),
+                "log10" => f.log10(),
+                _ => f.exp(),
+            };
+            if matches!(name, "ln" | "log2" | "log10") && f <= 0.0 {
+                Ok(Value::Null)
+            } else {
+                Ok(Value::Real(out))
+            }
+        }
+        "log" => {
+            if args.is_empty() || args.len() > 2 {
+                return Err(Error::new("log() expects 1 or 2 arguments"));
+            }
+            if args.iter().any(Value::is_null) {
+                return Ok(Value::Null);
+            }
+            match (args[0].as_f64(), args.get(1).and_then(Value::as_f64)) {
+                (Some(x), None) if x > 0.0 => Ok(Value::Real(x.log10())),
+                (Some(base), Some(x)) if base > 1.0 && x > 0.0 => Ok(Value::Real(x.log(base))),
+                _ => Ok(Value::Null),
+            }
+        }
+        "printf" | "format" => sql_printf(args, bindings),
         "substr" | "substring" => {
             if args.len() != 2 && args.len() != 3 {
                 return Err(Error::new(format!("{name}() expects 2 or 3 arguments")));
@@ -1476,6 +1873,560 @@ fn like_match(text: &str, pattern: &str, bindings: &Bindings<'_>) -> Result<bool
         }
     }
     Ok(dp[t.len()])
+}
+
+enum GlobToken {
+    Star,
+    Any,
+    Literal(char),
+    Class {
+        negated: bool,
+        items: Vec<GlobClassItem>,
+    },
+}
+
+enum GlobClassItem {
+    Char(char),
+    Range(char, char),
+}
+
+fn glob_tokens(pattern: &str) -> Vec<GlobToken> {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut tokens = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '*' => {
+                tokens.push(GlobToken::Star);
+                i += 1;
+            }
+            '?' => {
+                tokens.push(GlobToken::Any);
+                i += 1;
+            }
+            '[' => {
+                let mut j = i + 1;
+                let mut negated = false;
+                if j < chars.len() && chars[j] == '^' {
+                    negated = true;
+                    j += 1;
+                }
+                let mut items = Vec::new();
+                let mut closed = false;
+                let mut first = true;
+                while j < chars.len() {
+                    if chars[j] == ']' && !first {
+                        closed = true;
+                        j += 1;
+                        break;
+                    }
+                    if j + 2 < chars.len() && chars[j + 1] == '-' && chars[j + 2] != ']' {
+                        items.push(GlobClassItem::Range(chars[j], chars[j + 2]));
+                        j += 3;
+                    } else {
+                        items.push(GlobClassItem::Char(chars[j]));
+                        j += 1;
+                    }
+                    first = false;
+                }
+                if closed {
+                    tokens.push(GlobToken::Class { negated, items });
+                    i = j;
+                } else {
+                    tokens.push(GlobToken::Literal('['));
+                    i += 1;
+                }
+            }
+            c => {
+                tokens.push(GlobToken::Literal(c));
+                i += 1;
+            }
+        }
+    }
+    tokens
+}
+
+/// Case-sensitive SQLite `GLOB` matcher: `*`, `?` and `[...]` character classes
+/// with `^` negation and `a-z` ranges. Memory is O(text length).
+fn glob_match(text: &str, pattern: &str, bindings: &Bindings<'_>) -> Result<bool> {
+    bindings
+        .execution_limits()
+        .charge_bytes(&mut 0, text.len(), "GLOB")?;
+    let t: Vec<char> = text.chars().collect();
+    let tokens = glob_tokens(pattern);
+    let work = (tokens.len().saturating_add(1))
+        .checked_mul(t.len().saturating_add(1))
+        .and_then(|work| u64::try_from(work).ok())
+        .ok_or_else(|| Error::new("execution work limit exceeded"))?;
+    bindings.step(work)?;
+    let mut dp = vec![false; t.len() + 1];
+    dp[0] = true;
+    for token in &tokens {
+        bindings.step(0)?;
+        let mut next = vec![false; t.len() + 1];
+        match token {
+            GlobToken::Star => {
+                let mut seen = false;
+                for (j, slot) in next.iter_mut().enumerate() {
+                    seen = seen || dp[j];
+                    *slot = seen;
+                }
+            }
+            GlobToken::Any => {
+                for j in 0..t.len() {
+                    if dp[j] {
+                        next[j + 1] = true;
+                    }
+                }
+            }
+            GlobToken::Literal(expected) => {
+                for j in 0..t.len() {
+                    if dp[j] && t[j] == *expected {
+                        next[j + 1] = true;
+                    }
+                }
+            }
+            GlobToken::Class { negated, items } => {
+                for j in 0..t.len() {
+                    if !dp[j] {
+                        continue;
+                    }
+                    let c = t[j];
+                    let hit = items.iter().any(|item| match item {
+                        GlobClassItem::Char(x) => *x == c,
+                        GlobClassItem::Range(a, b) => *a <= c && c <= *b,
+                    });
+                    if hit != *negated {
+                        next[j + 1] = true;
+                    }
+                }
+            }
+        }
+        dp = next;
+    }
+    Ok(dp[t.len()])
+}
+
+#[derive(Clone, Copy, Default)]
+struct PrintfFlags {
+    left: bool,
+    plus: bool,
+    space: bool,
+    zero: bool,
+    alt: bool,
+}
+
+fn numeric_prefix_f64(text: &str) -> Option<f64> {
+    let trimmed = text.trim_start();
+    let bytes = trimmed.as_bytes();
+    let mut i = 0;
+    if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+        i += 1;
+    }
+    let mut digits = 0usize;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+        digits += 1;
+    }
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+            digits += 1;
+        }
+    }
+    if digits == 0 {
+        return None;
+    }
+    if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+        let mut j = i + 1;
+        if j < bytes.len() && (bytes[j] == b'+' || bytes[j] == b'-') {
+            j += 1;
+        }
+        let exp_start = j;
+        while j < bytes.len() && bytes[j].is_ascii_digit() {
+            j += 1;
+        }
+        if j > exp_start {
+            i = j;
+        }
+    }
+    trimmed[..i].parse::<f64>().ok()
+}
+
+fn numeric_i64(value: Option<&Value>) -> i64 {
+    match value {
+        None | Some(Value::Null) => 0,
+        Some(Value::Integer(i)) => *i,
+        Some(Value::Boolean(flag)) => i64::from(*flag),
+        Some(Value::Real(f)) => {
+            if f.is_nan() {
+                0
+            } else if *f >= i64::MAX as f64 {
+                i64::MAX
+            } else if *f <= i64::MIN as f64 {
+                i64::MIN
+            } else {
+                f.trunc() as i64
+            }
+        }
+        Some(Value::Text(s)) => {
+            let trimmed = s.trim_start();
+            let bytes = trimmed.as_bytes();
+            let mut i = 0;
+            if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+                i += 1;
+            }
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i > start {
+                if let Ok(n) = trimmed[..i].parse::<i64>() {
+                    return n;
+                }
+            }
+            numeric_prefix_f64(trimmed).map_or(0, |f| {
+                if f >= i64::MAX as f64 {
+                    i64::MAX
+                } else if f <= i64::MIN as f64 {
+                    i64::MIN
+                } else {
+                    f.trunc() as i64
+                }
+            })
+        }
+        Some(Value::Blob(_)) => 0,
+    }
+}
+
+fn numeric_f64(value: Option<&Value>) -> f64 {
+    match value {
+        None | Some(Value::Null) => 0.0,
+        Some(Value::Integer(i)) => *i as f64,
+        Some(Value::Boolean(flag)) => {
+            if *flag {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        Some(Value::Real(f)) => *f,
+        Some(Value::Text(s)) => numeric_prefix_f64(s).unwrap_or(0.0),
+        Some(Value::Blob(_)) => 0.0,
+    }
+}
+
+fn pad_formatted(text: String, prefix_len: usize, width: usize, left: bool, zero: bool) -> String {
+    let len = text.chars().count();
+    if len >= width {
+        return text;
+    }
+    let pad = width - len;
+    if left {
+        let mut out = text;
+        out.extend(std::iter::repeat_n(' ', pad));
+        out
+    } else if zero {
+        let (prefix, rest) = text.split_at(prefix_len);
+        let mut out = String::with_capacity(text.len() + pad);
+        out.push_str(prefix);
+        out.extend(std::iter::repeat_n('0', pad));
+        out.push_str(rest);
+        out
+    } else {
+        let mut out = String::with_capacity(text.len() + pad);
+        out.extend(std::iter::repeat_n(' ', pad));
+        out.push_str(&text);
+        out
+    }
+}
+
+fn format_exponent(magnitude: f64, precision: usize, upper: bool) -> String {
+    let raw = format!("{:.*e}", precision, magnitude);
+    let (mantissa, exponent) = raw
+        .split_once('e')
+        .expect("scientific format has an exponent");
+    let exp: i32 = exponent.parse().unwrap_or(0);
+    let marker = if upper { 'E' } else { 'e' };
+    format!("{mantissa}{marker}{exp:+03}")
+}
+
+fn trim_fraction_zeros(text: &str) -> &str {
+    if text.contains('.') {
+        text.trim_end_matches('0').trim_end_matches('.')
+    } else {
+        text
+    }
+}
+
+fn format_general(magnitude: f64, precision: usize, upper: bool) -> String {
+    let p = precision.max(1);
+    if magnitude == 0.0 {
+        return "0".into();
+    }
+    let sci = format!("{:.*e}", p - 1, magnitude);
+    let (mantissa, exponent) = sci
+        .split_once('e')
+        .expect("scientific format has an exponent");
+    let exp: i32 = exponent.parse().unwrap_or(0);
+    if exp < -4 || exp >= p as i32 {
+        let trimmed = trim_fraction_zeros(mantissa);
+        let marker = if upper { 'E' } else { 'e' };
+        format!("{trimmed}{marker}{exp:+03}")
+    } else {
+        let decimals = (p as i32 - 1 - exp).max(0) as usize;
+        let fixed = format!("{:.*}", decimals, magnitude);
+        trim_fraction_zeros(&fixed).to_string()
+    }
+}
+
+fn sql_printf(args: &[Value], bindings: &Bindings<'_>) -> Result<Value> {
+    let Some(format_value) = args.first() else {
+        return Err(Error::new("printf() requires a format string"));
+    };
+    if format_value.is_null() {
+        return Ok(Value::Null);
+    }
+    reject_blobs([format_value])?;
+    let fmt = format_value.to_text();
+    let chars: Vec<char> = fmt.chars().collect();
+    let mut out = String::new();
+    let mut next_arg = 1usize;
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        i += 1;
+        if c != '%' {
+            out.push(c);
+            continue;
+        }
+        if i < chars.len() && chars[i] == '%' {
+            out.push('%');
+            i += 1;
+            continue;
+        }
+        let mut flags = PrintfFlags::default();
+        while i < chars.len() {
+            match chars[i] {
+                '-' => flags.left = true,
+                '+' => flags.plus = true,
+                ' ' => flags.space = true,
+                '0' => flags.zero = true,
+                '#' => flags.alt = true,
+                _ => break,
+            }
+            i += 1;
+        }
+        let mut width = 0usize;
+        if i < chars.len() && chars[i] == '*' {
+            i += 1;
+            let w = args.get(next_arg).and_then(Value::as_i64).unwrap_or(0);
+            next_arg += 1;
+            if w < 0 {
+                flags.left = true;
+                width = usize::try_from(w.unsigned_abs()).unwrap_or(usize::MAX);
+            } else {
+                width = usize::try_from(w).unwrap_or(usize::MAX);
+            }
+        } else {
+            while i < chars.len() && chars[i].is_ascii_digit() {
+                width = width
+                    .saturating_mul(10)
+                    .saturating_add(chars[i] as usize - '0' as usize);
+                i += 1;
+            }
+        }
+        let mut precision = None;
+        if i < chars.len() && chars[i] == '.' {
+            i += 1;
+            let mut precision_value = 0usize;
+            if i < chars.len() && chars[i] == '*' {
+                i += 1;
+                let value = args.get(next_arg).and_then(Value::as_i64).unwrap_or(0);
+                next_arg += 1;
+                if value > 0 {
+                    precision_value = value as usize;
+                }
+            } else {
+                while i < chars.len() && chars[i].is_ascii_digit() {
+                    precision_value = precision_value
+                        .saturating_mul(10)
+                        .saturating_add(chars[i] as usize - '0' as usize);
+                    i += 1;
+                }
+            }
+            precision = Some(precision_value.min(100_000));
+        }
+        if width > 100_000 {
+            return Err(Error::new("printf() width is too large"));
+        }
+        if i >= chars.len() {
+            out.push('%');
+            break;
+        }
+        let conv = chars[i];
+        i += 1;
+        let value = args.get(next_arg);
+        next_arg += 1;
+        let rendered = match conv {
+            'd' | 'i' => {
+                let n = numeric_i64(value);
+                let (negative, magnitude) = (n < 0, n.unsigned_abs());
+                let mut digits = magnitude.to_string();
+                if let Some(p) = precision {
+                    if p == 0 && magnitude == 0 {
+                        digits.clear();
+                    } else if digits.len() < p {
+                        digits = format!("{}{digits}", "0".repeat(p - digits.len()));
+                    }
+                }
+                let sign = if negative {
+                    "-"
+                } else if flags.plus {
+                    "+"
+                } else if flags.space {
+                    " "
+                } else {
+                    ""
+                };
+                let text = format!("{sign}{digits}");
+                pad_formatted(
+                    text,
+                    sign.len(),
+                    width,
+                    flags.left,
+                    flags.zero && precision.is_none(),
+                )
+            }
+            'u' | 'o' | 'x' | 'X' => {
+                let n = numeric_i64(value) as u64;
+                let radix = match conv {
+                    'o' => 8,
+                    'x' | 'X' => 16,
+                    _ => 10,
+                };
+                let mut digits = match radix {
+                    8 => format!("{n:o}"),
+                    16 => format!("{n:x}"),
+                    _ => n.to_string(),
+                };
+                if conv == 'X' {
+                    digits = digits.to_ascii_uppercase();
+                }
+                if let Some(p) = precision {
+                    if p == 0 && n == 0 {
+                        digits.clear();
+                    } else if digits.len() < p {
+                        digits = format!("{}{digits}", "0".repeat(p - digits.len()));
+                    }
+                }
+                let prefix = if flags.alt && radix == 8 && !digits.starts_with('0') {
+                    "0"
+                } else if flags.alt && radix == 16 && n != 0 {
+                    if conv == 'X' {
+                        "0X"
+                    } else {
+                        "0x"
+                    }
+                } else {
+                    ""
+                };
+                let text = format!("{prefix}{digits}");
+                pad_formatted(
+                    text,
+                    prefix.len(),
+                    width,
+                    flags.left,
+                    flags.zero && precision.is_none(),
+                )
+            }
+            'f' | 'F' | 'e' | 'E' | 'g' | 'G' => {
+                let x = numeric_f64(value);
+                let p = precision.unwrap_or(6);
+                let (sign, body) = if x.is_nan() {
+                    ("", "NaN".to_string())
+                } else if x.is_infinite() {
+                    let sign = if x < 0.0 {
+                        "-"
+                    } else if flags.plus {
+                        "+"
+                    } else if flags.space {
+                        " "
+                    } else {
+                        ""
+                    };
+                    (sign, "Inf".to_string())
+                } else {
+                    let sign = if x.is_sign_negative() {
+                        "-"
+                    } else if flags.plus {
+                        "+"
+                    } else if flags.space {
+                        " "
+                    } else {
+                        ""
+                    };
+                    let magnitude = x.abs();
+                    let body = match conv {
+                        'f' | 'F' => format!("{:.*}", p, magnitude),
+                        'e' | 'E' => format_exponent(magnitude, p, conv == 'E'),
+                        _ => format_general(magnitude, p, conv == 'G'),
+                    };
+                    (sign, body)
+                };
+                let text = format!("{sign}{body}");
+                pad_formatted(text, sign.len(), width, flags.left, flags.zero)
+            }
+            's' => {
+                let mut text = match value {
+                    Some(v) if !v.is_null() => v.to_text(),
+                    _ => String::new(),
+                };
+                if let Some(p) = precision {
+                    text = text.chars().take(p).collect();
+                }
+                pad_formatted(text, 0, width, flags.left, false)
+            }
+            'q' => {
+                let text = match value {
+                    None | Some(Value::Null) => "(NULL)".to_string(),
+                    Some(v) => v.to_text().replace('\'', "''"),
+                };
+                pad_formatted(text, 0, width, flags.left, false)
+            }
+            'Q' => {
+                let text = match value {
+                    None | Some(Value::Null) => "NULL".to_string(),
+                    Some(v) => format!("'{}'", v.to_text().replace('\'', "''")),
+                };
+                pad_formatted(text, 0, width, flags.left, false)
+            }
+            'w' => {
+                let text = match value {
+                    None | Some(Value::Null) => String::new(),
+                    Some(v) => v.to_text().replace('"', "\"\""),
+                };
+                pad_formatted(text, 0, width, flags.left, false)
+            }
+            'c' => {
+                let text: String = match value {
+                    None | Some(Value::Null) => String::new(),
+                    Some(v) => v.to_text().chars().take(1).collect(),
+                };
+                pad_formatted(text, 0, width, flags.left, false)
+            }
+            _ => {
+                out.push('%');
+                out.push(conv);
+                continue;
+            }
+        };
+        out.push_str(&rendered);
+    }
+    check_text_bytes(bindings, Some(out.len()))?;
+    bindings.step(out.len() as u64)?;
+    Ok(Value::Text(out))
 }
 
 /// Evaluate with no parameter bindings, checking even skipped branches.
