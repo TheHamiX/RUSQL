@@ -155,7 +155,8 @@ impl<'a> Bindings<'a> {
     }
 
     pub(crate) fn partial_statement(&self) -> bool {
-        self.control().is_some_and(|control| control.partial_statement())
+        self.control()
+            .is_some_and(|control| control.partial_statement())
     }
 
     pub(crate) fn flag_rollback_transaction(&self) {
@@ -306,9 +307,7 @@ fn conflict_roots<'a>(on_conflict: &'a Option<crate::ast::OnConflict>, roots: &m
 pub(crate) fn statement_roots<'a>(stmt: &'a Statement, roots: &mut Vec<&'a Expr>) {
     match stmt {
         Statement::Insert {
-            rows,
-            on_conflict,
-            ..
+            rows, on_conflict, ..
         } => {
             roots.extend(rows.iter().flatten());
             conflict_roots(on_conflict, roots);

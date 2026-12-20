@@ -78,16 +78,10 @@ impl Engine for Disk {
 fn engines() -> Vec<(&'static str, Box<dyn Engine>)> {
     let mut engines: Vec<(&'static str, Box<dyn Engine>)> = vec![
         ("memory", Box::new(Memory(rusql::MemoryDatabase::new()))),
-        (
-            "v2",
-            Box::new(V2(rusql::v2::MemoryDatabase::new())),
-        ),
+        ("v2", Box::new(V2(rusql::v2::MemoryDatabase::new()))),
     ];
     #[cfg(unix)]
-    engines.push((
-        "disk",
-        Box::new(Disk::open(rusql::v2::Options::default())),
-    ));
+    engines.push(("disk", Box::new(Disk::open(rusql::v2::Options::default()))));
     engines
 }
 
@@ -106,9 +100,7 @@ fn low_work_engines(limit: u64) -> Vec<(&'static str, Box<dyn Engine>)> {
         ("memory", Box::new(Memory(memory))),
         (
             "v2",
-            Box::new(V2(rusql::v2::MemoryDatabase::with_options(
-                options.clone(),
-            ))),
+            Box::new(V2(rusql::v2::MemoryDatabase::with_options(options.clone()))),
         ),
     ];
     #[cfg(unix)]
@@ -146,7 +138,10 @@ fn parser_accepts_conflict_clauses_and_rejects_unsupported_targets() {
         assert!(parse_statements(sql).is_ok(), "{sql}");
     }
     for (sql, needle) in [
-        ("INSERT OR WHAT INTO t VALUES (1)", "unknown INSERT conflict algorithm"),
+        (
+            "INSERT OR WHAT INTO t VALUES (1)",
+            "unknown INSERT conflict algorithm",
+        ),
         (
             "INSERT INTO t VALUES (1) ON CONFLICT (lower(a)) DO NOTHING",
             "unsupported ON CONFLICT target expression",
@@ -167,7 +162,10 @@ fn parser_accepts_conflict_clauses_and_rejects_unsupported_targets() {
             "INSERT INTO t VALUES (1) ON CONFLICT DO UPDATE SET a = 1",
             "requires a conflict target",
         ),
-        ("INSERT INTO t VALUES (1) ON CONFLICT () DO NOTHING", "at least one column"),
+        (
+            "INSERT INTO t VALUES (1) ON CONFLICT () DO NOTHING",
+            "at least one column",
+        ),
         (
             "INSERT INTO t VALUES (1) ON CONFLICT (a) DO",
             "expected NOTHING or UPDATE",
@@ -272,11 +270,7 @@ fn insert_or_ignore_skips_local_and_unique_conflicts() {
         );
         assert_eq!(
             db.rows("SELECT a,b FROM u ORDER BY b"),
-            vec![
-                vec![i(1), Value::Null],
-                vec![i(1), i(1)],
-                vec![i(1), i(2)]
-            ],
+            vec![vec![i(1), Value::Null], vec![i(1), i(1)], vec![i(1), i(2)]],
             "{engine}"
         );
     }
@@ -285,8 +279,10 @@ fn insert_or_ignore_skips_local_and_unique_conflicts() {
 #[test]
 fn conflict_algorithms_abort_fail_ignore_and_rollback_as_documented() {
     for (engine, mut db) in engines() {
-        db.execute_sql("CREATE TABLE t(id INT PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1,'seed')")
-            .unwrap_or_else(|error| panic!("{engine}: {error}"));
+        db.execute_sql(
+            "CREATE TABLE t(id INT PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1,'seed')",
+        )
+        .unwrap_or_else(|error| panic!("{engine}: {error}"));
         for (algorithm, ids) in [
             ("", vec![vec![i(1)], vec![i(2)]]),
             ("OR ABORT ", vec![vec![i(1)], vec![i(2)]]),
@@ -296,9 +292,7 @@ fn conflict_algorithms_abort_fail_ignore_and_rollback_as_documented() {
             assert!(
                 exec(
                     &mut *db,
-                    &format!(
-                        "INSERT {algorithm}INTO t VALUES (3,'a'),(1,'dup'),(4,'b')"
-                    )
+                    &format!("INSERT {algorithm}INTO t VALUES (3,'a'),(1,'dup'),(4,'b')")
                 )
                 .is_err(),
                 "{engine} {algorithm}"
@@ -367,11 +361,7 @@ fn conflict_algorithms_abort_fail_ignore_and_rollback_as_documented() {
             vec![vec![i(1)], vec![i(10)]],
             "{engine} autocommit fail"
         );
-        assert!(exec(
-            &mut *db,
-            "INSERT OR ABORT INTO t VALUES (12,'a'),(1,'dup')"
-        )
-        .is_err());
+        assert!(exec(&mut *db, "INSERT OR ABORT INTO t VALUES (12,'a'),(1,'dup')").is_err());
         assert!(exec(
             &mut *db,
             "INSERT OR ROLLBACK INTO t VALUES (13,'a'),(1,'dup')"
@@ -659,11 +649,7 @@ fn work_limits_abort_conflict_statements_without_partial_rows() {
             .unwrap_or_else(|error| panic!("{engine}: {error}"));
         db.execute_sql("INSERT INTO t VALUES (1,'a')")
             .unwrap_or_else(|error| panic!("{engine}: {error}"));
-        let error = exec(
-            &mut *db,
-            "INSERT OR IGNORE INTO t VALUES (2,'a'),(3,'b')",
-        )
-        .unwrap_err();
+        let error = exec(&mut *db, "INSERT OR IGNORE INTO t VALUES (2,'a'),(3,'b')").unwrap_err();
         assert!(
             error.contains("execution work limit exceeded"),
             "{engine}: {error}"

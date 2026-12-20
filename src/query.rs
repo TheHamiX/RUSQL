@@ -75,9 +75,7 @@ fn local_column(scope: &Scope, table: Option<&str>, name: &str) -> Result<Option
         scope.entries.iter().filter(move |(label, column, _)| {
             column.eq_ignore_ascii_case(name)
                 && table.is_none_or(|table| table.eq_ignore_ascii_case(label))
-                && (table.is_some()
-                    || include_excluded
-                    || !label.eq_ignore_ascii_case("excluded"))
+                && (table.is_some() || include_excluded || !label.eq_ignore_ascii_case("excluded"))
         })
     };
     let mut candidates = matches(false);
@@ -1255,9 +1253,7 @@ fn expand_on_conflict(
         } => OnConflictAction::Update {
             assignments: assignments
                 .iter()
-                .map(|(column, expr)| {
-                    Ok((column.clone(), expand_expr(cat, expr, state, stack)?))
-                })
+                .map(|(column, expr)| Ok((column.clone(), expand_expr(cat, expr, state, stack)?)))
                 .collect::<Result<Vec<_>>>()?,
             where_clause: where_clause
                 .as_ref()

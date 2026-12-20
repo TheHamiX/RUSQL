@@ -1266,11 +1266,7 @@ impl MemoryDatabase {
                     self.admit_write()?;
                     let tx = self.tx.as_mut().expect("active transaction");
                     let mut staged = tx.staged.as_ref().expect("staged").clone();
-                    let result = staged.execute(
-                        stmt,
-                        bindings,
-                        self.shared.options.query_limits,
-                    );
+                    let result = staged.execute(stmt, bindings, self.shared.options.query_limits);
                     if result.is_ok() || bindings.partial_statement() {
                         tx.staged = Some(staged);
                     }

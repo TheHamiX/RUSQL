@@ -828,7 +828,9 @@ impl Parser {
         if self.match_symbol(Sym::LParen) {
             parenthesized = true;
             if matches!(self.peek(), Token::Symbol(Sym::RParen)) {
-                return Err(Error::new("ON CONFLICT target requires at least one column"));
+                return Err(Error::new(
+                    "ON CONFLICT target requires at least one column",
+                ));
             }
             loop {
                 let column = match self.peek() {
@@ -843,14 +845,10 @@ impl Parser {
                 };
                 if self.match_word("collate") {
                     let _ = self.parse_ident()?;
-                    return Err(Error::new(
-                        "COLLATE in ON CONFLICT target is not supported",
-                    ));
+                    return Err(Error::new("COLLATE in ON CONFLICT target is not supported"));
                 }
                 if self.peek_word("asc") || self.peek_word("desc") {
-                    return Err(Error::new(
-                        "ordered ON CONFLICT targets are not supported",
-                    ));
+                    return Err(Error::new("ordered ON CONFLICT targets are not supported"));
                 }
                 match self.peek() {
                     Token::Symbol(Sym::Comma) | Token::Symbol(Sym::RParen) => {}

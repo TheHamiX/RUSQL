@@ -12,7 +12,10 @@ use crate::validate;
 use crate::{Error, Result, Row, Value};
 
 fn inner(mut constraint: &TableConstraint) -> &TableConstraint {
-    while let TableConstraint::Named { constraint: nested, .. } = constraint {
+    while let TableConstraint::Named {
+        constraint: nested, ..
+    } = constraint
+    {
         constraint = nested;
     }
     constraint
@@ -30,7 +33,10 @@ pub(crate) fn unique_keys(cat: &Catalog, table: &Table) -> Result<Vec<UniqueKey>
     let mut keys = Vec::new();
     for index in table.indexes.values().filter(|index| index.unique) {
         let positions = resolve_columns(&table.columns, &index.columns)?;
-        if !keys.iter().any(|key: &UniqueKey| key.positions == positions) {
+        if !keys
+            .iter()
+            .any(|key: &UniqueKey| key.positions == positions)
+        {
             keys.push(UniqueKey {
                 positions,
                 name: Some(index.name.clone()),
@@ -44,7 +50,9 @@ pub(crate) fn unique_keys(cat: &Catalog, table: &Table) -> Result<Vec<UniqueKey>
         .flatten()
     {
         let columns = match inner(constraint) {
-            TableConstraint::PrimaryKey { columns } | TableConstraint::Unique { columns } => columns,
+            TableConstraint::PrimaryKey { columns } | TableConstraint::Unique { columns } => {
+                columns
+            }
             _ => continue,
         };
         let positions = resolve_columns(&table.columns, columns)?;
@@ -76,7 +84,9 @@ pub(crate) fn matches(key: &UniqueKey, candidate: &Row, existing: &Row) -> bool 
 
 pub(crate) fn unique_error(key: &UniqueKey) -> Error {
     match &key.name {
-        Some(name) => Error::new(format!("duplicate value violates unique constraint '{name}'")),
+        Some(name) => Error::new(format!(
+            "duplicate value violates unique constraint '{name}'"
+        )),
         None => Error::new("duplicate value violates table key constraint"),
     }
 }
@@ -88,13 +98,7 @@ fn row_scope(table: &Table, row: &Row) -> Scope {
             .columns
             .iter()
             .zip(row)
-            .map(|(column, value)| {
-                (
-                    label.clone(),
-                    Rc::from(column.name.as_str()),
-                    value.clone(),
-                )
-            })
+            .map(|(column, value)| (label.clone(), Rc::from(column.name.as_str()), value.clone()))
             .collect(),
     }
 }
@@ -115,9 +119,7 @@ fn non_null_violation(columns: &[ColumnDef], row: &Row) -> Option<Error> {
     columns
         .iter()
         .zip(row)
-        .find(|(column, value)| {
-            value.is_null() && (column.not_null || column.primary_key)
-        })
+        .find(|(column, value)| value.is_null() && (column.not_null || column.primary_key))
         .map(|(column, _)| Error::new(format!("column '{}' cannot be NULL", column.name)))
 }
 

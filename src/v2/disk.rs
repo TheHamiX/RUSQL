@@ -1608,11 +1608,7 @@ fn disk_conflicts(
     Ok(out)
 }
 
-fn commit_autoincrement(
-    row: &Row,
-    auto_col: Option<usize>,
-    auto_base: &mut i64,
-) {
+fn commit_autoincrement(row: &Row, auto_col: Option<usize>, auto_base: &mut i64) {
     if let Some(ci) = auto_col {
         if let Some(Value::Integer(value)) = row.get(ci) {
             *auto_base = (*auto_base).max(*value);
@@ -1847,9 +1843,7 @@ fn insert_disk_candidate(
             commit_autoincrement(&row, auto_col, auto_base);
             Ok(true)
         }
-        ConflictAlgorithm::Fail
-        | ConflictAlgorithm::Rollback
-        | ConflictAlgorithm::Abort => {
+        ConflictAlgorithm::Fail | ConflictAlgorithm::Rollback | ConflictAlgorithm::Abort => {
             let error = crate::conflict::unique_error(&keys[matches[0].0]);
             Err(crate::conflict::mark_error(algorithm, b, error))
         }

@@ -76,14 +76,10 @@ pub(crate) fn execute_stmt_depth(
     if let Statement::With { ctes, body } | Statement::WithRecursive { ctes, body } = stmt {
         let recursive = matches!(stmt, Statement::WithRecursive { .. });
         let mut staged = cat.clone();
-        let result = crate::query::with_definitions(
-            cat,
-            ctes,
-            recursive,
-            bindings,
-            query_limits,
-            |bound| execute_stmt_depth(&mut staged, body, bound, query_limits, depth),
-        );
+        let result =
+            crate::query::with_definitions(cat, ctes, recursive, bindings, query_limits, |bound| {
+                execute_stmt_depth(&mut staged, body, bound, query_limits, depth)
+            });
         match result {
             Ok(result) => {
                 *cat = staged;
@@ -790,7 +786,8 @@ fn insert_rows(
             .iter()
             .map(|c| c.default.clone().unwrap_or(Value::Null))
             .collect();
-        let data_types: Vec<crate::value::DataType> = t.columns.iter().map(|c| c.data_type).collect();
+        let data_types: Vec<crate::value::DataType> =
+            t.columns.iter().map(|c| c.data_type).collect();
         (
             col_indices,
             t.columns.clone(),
@@ -877,13 +874,8 @@ fn insert_rows(
                     depth,
                 )?;
                 cat.get_table_mut(table)?.append_rows(vec![row.clone()])?;
-                let after = matching_triggers(
-                    cat,
-                    table,
-                    TriggerTiming::After,
-                    TriggerEvent::Insert,
-                    None,
-                );
+                let after =
+                    matching_triggers(cat, table, TriggerTiming::After, TriggerEvent::Insert, None);
                 fire_triggers(
                     cat,
                     &after,
@@ -922,8 +914,7 @@ fn insert_rows(
                     let take = match plan.where_clause {
                         Some(expr) => {
                             let table_ref = cat.get_table(table)?;
-                            let scope =
-                                crate::conflict::upsert_scope(table_ref, &existing, &row);
+                            let scope = crate::conflict::upsert_scope(table_ref, &existing, &row);
                             sql_truthy(&eval_expr_bound(expr, &scope, None, bindings)?)?
                         }
                         None => true,

@@ -119,9 +119,7 @@ fn insert_sql(
             } => {
                 let rendered = assignments
                     .iter()
-                    .map(|(column, value)| {
-                        Ok(format!("{} = {}", quote(column), expr_sql(value)?))
-                    })
+                    .map(|(column, value)| Ok(format!("{} = {}", quote(column), expr_sql(value)?)))
                     .collect::<Result<Vec<_>>>()?;
                 out.push_str(&format!(" DO UPDATE SET {}", rendered.join(", ")));
                 if let Some(where_clause) = where_clause {
