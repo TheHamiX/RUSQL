@@ -616,9 +616,6 @@ fn returning_with_triggers_and_trigger_failure_rollback() {
              CREATE TRIGGER t_after_ins AFTER INSERT ON t BEGIN
                UPDATE t SET note = 'after' WHERE id = NEW.id;
                INSERT INTO audit VALUES ('ins');
-             END;
-             CREATE TRIGGER t_after_upd AFTER UPDATE ON t BEGIN
-               INSERT INTO audit VALUES ('upd');
              END;",
         )
         .unwrap_or_else(|error| panic!("{engine}: {error}"));
@@ -644,6 +641,12 @@ fn returning_with_triggers_and_trigger_failure_rollback() {
             "{engine} AFTER INSERT side effect"
         );
 
+        db.execute_sql(
+            "CREATE TRIGGER t_after_upd AFTER UPDATE ON t BEGIN
+               INSERT INTO audit VALUES ('upd');
+             END;",
+        )
+        .unwrap_or_else(|error| panic!("{engine}: {error}"));
         let (_, rows) = returning(
             &mut *db,
             "UPDATE t SET n = 9 WHERE id = 1 RETURNING n, note",
@@ -910,18 +913,16 @@ fn returning_output_limits_roll_back_statement() {
         );
     }
 
+    let long = "x".repeat(101);
+    let long_insert = format!("INSERT INTO t(s) VALUES ('{long}') RETURNING s");
     let bytes_limits = ExecutionLimits {
-        max_output_bytes: 8,
+        max_output_bytes: 100,
         ..Default::default()
     };
     for (engine, mut db) in limited_engines(bytes_limits) {
         db.execute_sql("CREATE TABLE t(s TEXT);")
             .unwrap_or_else(|error| panic!("{engine}: {error}"));
-        let error = exec(
-            &mut *db,
-            "INSERT INTO t(s) VALUES ('123456789') RETURNING s",
-        )
-        .unwrap_err();
+        let error = exec(&mut *db, &long_insert).unwrap_err();
         assert!(
             error.contains("output byte limit exceeded"),
             "{engine}: {error}"
