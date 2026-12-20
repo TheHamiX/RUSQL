@@ -678,11 +678,7 @@ fn disk_collated_expression_partial_indexes_persist_and_migrate_layout() {
     {
         let store = DiskStore::open(&path, options.pager_options).unwrap();
         assert_eq!(
-            store
-                .snapshot()
-                .get(&[Value::Integer(3)])
-                .unwrap()
-                .unwrap(),
+            store.snapshot().get(&[Value::Integer(3)]).unwrap().unwrap(),
             b"3"
         );
     }
