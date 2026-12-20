@@ -15,8 +15,9 @@ jobs:
           components: clippy
       - run: |
           set +e
-          cargo clippy --all-targets -- -D warnings > clippy.log 2>&1
+          export CARGO_TERM_COLOR=never
+          cargo clippy --all-targets --message-format short -- -D warnings > clippy.log 2>&1
           status=$?
-          grep -E '^error|^ *-->|^warning:' clippy.log | head -n 200
+          grep -E 'error|-->' clippy.log | head -n 100
           echo "CLIPPY_STATUS=$status"
           exit 0
