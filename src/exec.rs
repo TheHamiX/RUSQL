@@ -513,7 +513,12 @@ pub(crate) fn create_table_as(
         }
         names.push(key);
     }
-    let static_types = ctas_static_types(cat, query, bindings, columns.len());
+    let execution = bindings.execution_limits();
+    execution.check_rows(rows.len(), "output")?;
+    let mut output_bytes = 0usize;
+    for row in &rows {
+        execution.charge_bytes(&mut output_bytes, row_bytes(row), "output")?;
+    }    let static_types = ctas_static_types(cat, query, bindings, columns.len());
     let mut defs = Vec::with_capacity(names.len());
     for (index, column) in names.iter().enumerate() {
         let row_type = ctas_row_type(&rows, index);
