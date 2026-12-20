@@ -1724,6 +1724,7 @@ fn conflict_index_numbers(
     Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn disk_conflicts(
     tx: &Transaction,
     table: &Table,

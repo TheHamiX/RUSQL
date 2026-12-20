@@ -308,6 +308,9 @@ pub(crate) fn execute(
     })
 }
 
+/// Source column labels (table, column, collation) and the spilled relation.
+type SourceRows = (Vec<(String, String, Collation)>, Relation);
+
 /// Build the joined source rows of an UPDATE ... FROM clause against one
 /// statement snapshot, returning column labels and a spilled relation.
 pub(crate) fn from_rows(
@@ -316,7 +319,7 @@ pub(crate) fn from_rows(
     bindings: &Bindings<'_>,
     limits: QueryLimits,
     config: Config,
-) -> Result<(Vec<(String, String, Collation)>, Relation)> {
+) -> Result<SourceRows> {
     let context = Context {
         source: read,
         parent: bindings.disk_context(),
