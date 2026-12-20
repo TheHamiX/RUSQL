@@ -5,8 +5,8 @@
 //! and only then replace a checksummed root manifest. Deletes are tombstones.
 use super::io::{read_exact_at, write_all_at, FileIo, IoBackend};
 use super::wal::{
-    atomic_replace_with, checksum, reject_file_alias, sidecar, sync_directory,
-    IoFactory, ReplaceBarrier, StorageError, StorageErrorKind, StorageResult,
+    atomic_replace_with, checksum, reject_file_alias, sidecar, sync_directory, IoFactory,
+    ReplaceBarrier, StorageError, StorageErrorKind, StorageResult,
 };
 use crate::Value;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -314,8 +314,7 @@ impl PagedMap {
                         (u64at(&m, 24), u64at(&m, 32), u64at(&m, 40))
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound && length == PAGE as u64 => {
-                        let factory: IoFactory =
-                            Arc::new(|file| Ok(Box::new(FileIo::new(file))));
+                        let factory: IoFactory = Arc::new(|file| Ok(Box::new(FileIo::new(file))));
                         atomic_replace_with(
                             &sidecar(&path, ".root"),
                             &manifest_bytes(id, 0, 0, 0),

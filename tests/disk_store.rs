@@ -452,10 +452,7 @@ fn store_with_torn_tails(path: &Path) {
         tx.put(key(1), b"one".to_vec()).unwrap();
         store.commit(tx).unwrap();
     }
-    let mut wal = std::fs::OpenOptions::new()
-        .append(true)
-        .open(path)
-        .unwrap();
+    let mut wal = std::fs::OpenOptions::new().append(true).open(path).unwrap();
     wal.write_all(&[0xAA; 17]).unwrap();
     wal.sync_all().unwrap();
     let pages = sidecar(path, ".pages");
@@ -569,8 +566,7 @@ fn repeated_crashes_during_recovery_converge_to_the_durable_root() {
     let mut store = DiskStore::open(&path, options()).unwrap();
     assert_eq!(store.snapshot().get(&key(1)).unwrap().unwrap(), b"one");
     let mut tx = store.begin().unwrap();
-    tx.put(key(2), b"after repeated crashes".to_vec())
-        .unwrap();
+    tx.put(key(2), b"after repeated crashes".to_vec()).unwrap();
     assert_eq!(store.commit(tx).unwrap().commit_seq, 2);
 }
 
