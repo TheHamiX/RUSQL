@@ -1,3 +1,83 @@
+# COLLATE, expression and partial indexes (2026-12-21)
+
+Commit `330c63b1c69772c4124daa629beec6aef01619e1` on `main` passed the
+complete GitHub Actions matrix
+([run 50688967329](https://github.com/TheHamiX/RUSQL/actions/runs/50688967329)):
+
+| Job | Measured result |
+| --- | --- |
+| `msrv` (`cargo +1.89.0 check --all-targets`) | passed |
+| `check (ubuntu-latest)` | passed — fmt, denied-warning Clippy, debug/release all-target tests, doc tests, examples and CLI smoke |
+| `check (macos-latest)` | passed — same steps |
+| `check (windows-latest)` | passed — same steps |
+| `optional (accelerated\|bwtree\|replication\|uring)` | all passed — locked fmt, Clippy, tests, bench check, doc tests and Rust 1.89 checks |
+| `disk-memory` | skipped — manual `workflow_dispatch` 512 MiB/128 MiB acceptance |
+
+SQL behavior added in this change:
+
+- `COLLATE BINARY|NOCASE|RTRIM` applies to TEXT values in comparisons
+  (`=`, `!=`, `<`, `<=`, `>`, `>=`, `BETWEEN`, `IN`, `IS`, `CASE` and join
+  equality), `ORDER BY`, `GROUP BY` and index keys; non-TEXT values keep their
+  normal order and NULLs remain distinct/unknown. Declared column `COLLATE`
+  becomes the default for comparisons, ordering and index definitions; postfix
+  `expr COLLATE name` overrides it (explicit COLLATE wins, right explicit over
+  column defaults, then left column collation, otherwise BINARY). NOCASE folds
+  ASCII A-Z only and RTRIM strips trailing ASCII spaces only. Unknown names,
+  duplicate column `COLLATE` and `COLLATE` in `ON CONFLICT` targets fail
+  explicitly. UNIQUE/PRIMARY KEY constraints and unique indexes compare under
+  effective collations while NULL keys stay distinct, and rollback restores
+  index maps and rows. `ColumnDef` gained `collation` and `Expr` gained
+  `Collate`.
+- `CREATE [UNIQUE] INDEX name ON table (expr [COLLATE name], ...) [WHERE
+  predicate]` accepts deterministic scalar expressions over the target table's
+  columns (no parameters, subqueries, aggregates, windows, `*` or other-table
+  qualifiers) and partial predicates with the same restrictions. Index maps
+  and disk index pages normalize keys by effective collation, include only
+  predicate-true partial rows, and update on INSERT/UPDATE/DELETE/ALTER
+  RENAME/rollback. The resident and disk cost planners use an index only when
+  the predicate has a matching expression and effective collation and, for a
+  partial index, a top-level query conjunct matching its predicate; mismatches
+  scan safely. Expression keys report cid -2/NULL in `PRAGMA index_info`,
+  `ALTER TABLE DROP COLUMN` rejects columns used by index
+  expressions/predicates, and RENAME rewrites them. `IndexDef` gained
+  `keys`/`where_clause` and `Statement::CreateIndex` gained
+  `keys`/`where_clause`.
+- Catalog storage keeps legacy `COL`/`IDX` records readable and adds optional
+  trailing AUTOINCREMENT/`COLLATE` column fields, `FORMAT` versions 1/2 and
+  `IDX2` expression/predicate records only when needed; plain catalogs keep
+  their legacy bytes. Disk index layout marker `3` replaces `2`; files with
+  marker `2` remain readable through scans and rebuild as `3` on first write,
+  and unmarked hashed-layout files keep legacy probes and upgrade on first
+  write. Dumps, restores and schema export preserve column `COLLATE`,
+  expression keys and partial `WHERE` clauses.
+- The full matrix caught and fixed two regressions from the index rewrite:
+  resident candidate lookups now iterate composite index key prefixes and
+  non-final range components instead of exact-key lookups, and CREATE INDEX
+  charges work per scanned row before publishing the index.
+
+New deterministic tests in `tests/collation_indexes.rs` (11 tests) cover
+parser acceptance/rejection, comparison/order/group and override precedence,
+collated unique constraints/indexes/expressions, expression index
+use/maintenance/rollback, partial-index filtering and unique scope,
+NULL/empty/rollback cases, validation errors, `PRAGMA index_info` and schema
+changes, disk persistence and marker-2 upgrade, schema dump/restore roundtrip,
+and legacy catalog format compatibility. Disk persistence cases are
+`cfg(unix)` and ran on Linux and macOS. The `v2::plan` unit suite (3 tests)
+includes `planner_handles_collations_expressions_and_partial_indexes`, which
+asserts normalized probe keys, collation/expression mismatches and partial
+conjunct planning. `tests/blobs.rs` covers composite index prefix probes,
+non-final range bounds and unique/composite update conflicts. Existing suites
+passed unchanged.
+
+SQLite differences kept explicit: partial-index planner use requires a
+matching top-level query conjunct, expression matching is structural (no
+algebraic rewrites), expression/partial index keys reject parameters,
+subqueries, aggregates, windows, `*` and foreign-table qualifiers, and
+`ON CONFLICT` targets cannot name a `COLLATE` column. Old marker-2 and
+unmarked disk layouts are read through scans and rebuilt on first write.
+
+---
+
 # CTAS, temporary tables and UPDATE FROM (2026-12-20)
 
 Commit `bf779e006f50bae8d3b128520daf6bbe3bf347b7` on `main` passed the
