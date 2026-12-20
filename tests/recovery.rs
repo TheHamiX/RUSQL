@@ -143,7 +143,7 @@ fn save_as_failure_preserves_current_database_and_existing_destination() {
     assert_eq!(std::fs::read(dir.path()).unwrap(), original);
     db.execute_sql("INSERT INTO t VALUES(2)").unwrap();
     drop(db);
-    let reopened = Database::open(dir.path()).unwrap();
+    let mut reopened = Database::open(dir.path()).unwrap();
     assert_eq!(
         reopened.execute_sql("SELECT n FROM t ORDER BY n").unwrap(),
         vec![QueryResult::Select {

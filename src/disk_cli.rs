@@ -1082,20 +1082,19 @@ fn write_file(
     }
     let mut write = Some(write);
     let mut failure = None;
-    let result =
-        rusql::storage::wal::atomic_create_streaming(std::path::Path::new(path), |file| {
-            let write = write.take().expect("write callback is called once");
-            let mut output = BufWriter::new(file);
-            let result =
-                write(&mut output).and_then(|()| output.flush().map_err(|error| error.to_string()));
-            match result {
-                Ok(()) => Ok(()),
-                Err(error) => {
-                    failure = Some(error);
-                    Err(io::Error::other("export write failed"))
-                }
+    let result = rusql::storage::wal::atomic_create_streaming(std::path::Path::new(path), |file| {
+        let write = write.take().expect("write callback is called once");
+        let mut output = BufWriter::new(file);
+        let result =
+            write(&mut output).and_then(|()| output.flush().map_err(|error| error.to_string()));
+        match result {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                failure = Some(error);
+                Err(io::Error::other("export write failed"))
             }
-        });
+        }
+    });
     match result {
         Ok(()) => Ok(()),
         Err(error) => match failure {
