@@ -1,5 +1,5 @@
 //! Per-execution bindings, separate from immutable syntax and public row scopes.
-use crate::ast::{Expr, SelectItem, Select, Statement};
+use crate::ast::{Expr, Select, SelectItem, Statement};
 use crate::{Error, Result, Value};
 use std::collections::BTreeMap;
 

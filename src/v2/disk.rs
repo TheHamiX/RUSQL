@@ -1960,7 +1960,9 @@ fn mutate(
                 None
             } else {
                 Some(crate::returning::ReturningPlan::compile(
-                    &definition, returning, b,
+                    &definition,
+                    returning,
+                    b,
                 )?)
             };
             let algorithm = or_conflict.unwrap_or(ConflictAlgorithm::Abort);
@@ -2084,7 +2086,9 @@ fn mutate(
                 None
             } else {
                 Some(crate::returning::ReturningPlan::compile(
-                    &definition, returning, b,
+                    &definition,
+                    returning,
+                    b,
                 )?)
             };
             let algorithm = or_conflict.unwrap_or(ConflictAlgorithm::Abort);
@@ -2207,7 +2211,9 @@ fn mutate(
                 None
             } else {
                 Some(crate::returning::ReturningPlan::compile(
-                    &definition, returning, b,
+                    &definition,
+                    returning,
+                    b,
                 )?)
             };
             let mut returned_rows = Vec::new();
@@ -2263,13 +2269,7 @@ fn mutate(
                     depth,
                 )?;
                 if let Some(plan) = &returning_plan {
-                    plan.evaluate(
-                        &definition,
-                        &row,
-                        b,
-                        &mut returned_rows,
-                        &mut output_bytes,
-                    )?;
+                    plan.evaluate(&definition, &row, b, &mut returned_rows, &mut output_bytes)?;
                 }
                 put_row(tx, tid, RowId(rid), &row, options)?;
                 let after_trigger = crate::exec::matching_triggers(
@@ -2326,7 +2326,9 @@ fn mutate(
                 None
             } else {
                 Some(crate::returning::ReturningPlan::compile(
-                    &definition, returning, b,
+                    &definition,
+                    returning,
+                    b,
                 )?)
             };
             let mut returned_rows = Vec::new();
@@ -2370,13 +2372,7 @@ fn mutate(
                     depth,
                 )?;
                 if let Some(plan) = &returning_plan {
-                    plan.evaluate(
-                        &definition,
-                        &old,
-                        b,
-                        &mut returned_rows,
-                        &mut output_bytes,
-                    )?;
+                    plan.evaluate(&definition, &old, b, &mut returned_rows, &mut output_bytes)?;
                 }
                 remove_row(tx, tid, RowId(rid))?;
                 let after_trigger = crate::exec::matching_triggers(

@@ -831,9 +831,7 @@ impl Parser {
             || matches!(self.peek(), Token::Symbol(Sym::Semicolon))
             || self.peek_word("end")
         {
-            return Err(Error::new(
-                "RETURNING requires at least one result column",
-            ));
+            return Err(Error::new("RETURNING requires at least one result column"));
         }
         let mut items = Vec::new();
         loop {

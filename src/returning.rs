@@ -76,11 +76,7 @@ impl<'a> ReturningPlan<'a> {
                 .iter()
                 .zip(row)
                 .map(|(column, value)| {
-                    (
-                        label.clone(),
-                        Rc::from(column.name.as_str()),
-                        value.clone(),
-                    )
+                    (label.clone(), Rc::from(column.name.as_str()), value.clone())
                 })
                 .collect(),
         };
@@ -96,9 +92,9 @@ impl<'a> ReturningPlan<'a> {
             values.push(value);
         }
         limits.check_rows(rows.len().saturating_add(1), "output")?;
-        let bytes = values
-            .iter()
-            .fold(0usize, |sum, value| sum.saturating_add(value.payload_bytes()));
+        let bytes = values.iter().fold(0usize, |sum, value| {
+            sum.saturating_add(value.payload_bytes())
+        });
         limits.charge_bytes(output_bytes, bytes, "output")?;
         rows.push(values);
         Ok(())
@@ -113,9 +109,7 @@ pub(crate) fn has_returning(statement: &Statement) -> bool {
         Statement::Update { returning, .. } | Statement::Delete { returning, .. } => {
             !returning.is_empty()
         }
-        Statement::With { body, .. } | Statement::WithRecursive { body, .. } => {
-            has_returning(body)
-        }
+        Statement::With { body, .. } | Statement::WithRecursive { body, .. } => has_returning(body),
         _ => false,
     }
 }
