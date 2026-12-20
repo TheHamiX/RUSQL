@@ -80,10 +80,15 @@ fn simple_constraint_columns(table: &Table, columns: &[String]) -> Vec<IndexKey>
         .collect()
 }
 
-fn same_simple_columns(keys: &[IndexKey], columns: &[String]) -> bool {
+fn same_simple_columns(table: &Table, keys: &[IndexKey], columns: &[String]) -> bool {
     keys.len() == columns.len()
         && keys.iter().zip(columns).all(|(key, column)| {
             matches!(&key.expr, Expr::Column { table: None, name } if name.eq_ignore_ascii_case(column))
+                && key.collation
+                    == table
+                        .column_index(column)
+                        .map(|position| table.columns[position].collation.unwrap_or_default())
+                        .unwrap_or_default()
         })
 }
 
@@ -106,7 +111,8 @@ pub(crate) fn index_definitions(catalog: &Catalog, table: &Table) -> Vec<IndexIn
             unwrap_constraint(constraint)
         {
             if !out.iter().any(|existing| {
-                existing.where_clause.is_none() && same_simple_columns(&existing.keys, columns)
+                existing.where_clause.is_none()
+                    && same_simple_columns(table, &existing.keys, columns)
             }) {
                 out.push(IndexInfo {
                     name: None,

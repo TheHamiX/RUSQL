@@ -1786,7 +1786,10 @@ fn update_rows(
                 }
                 let mut keys = Vec::with_capacity(order_by.len());
                 for order in order_by {
-                    keys.push(eval_expr_bound(&order.expr, &scope, None, bindings)?);
+                    let value = eval_expr_bound(&order.expr, &scope, None, bindings)?;
+                    keys.push(
+                        crate::eval::expression_collation(&order.expr, &scope).normalize(value),
+                    );
                 }
                 matched.push((ri, keys, new_row));
             }
@@ -1836,7 +1839,10 @@ fn update_rows(
                 }
                 let mut keys = Vec::with_capacity(order_by.len());
                 for order in order_by {
-                    keys.push(eval_expr_bound(&order.expr, &scope, None, bindings)?);
+                    let value = eval_expr_bound(&order.expr, &scope, None, bindings)?;
+                    keys.push(
+                        crate::eval::expression_collation(&order.expr, &scope).normalize(value),
+                    );
                 }
                 matched.push((ri, keys));
             }
@@ -1980,7 +1986,10 @@ fn delete_rows(
             }
             let mut keys = Vec::with_capacity(order_by.len());
             for order in order_by {
-                keys.push(eval_expr_bound(&order.expr, &scope, None, bindings)?);
+                let value = eval_expr_bound(&order.expr, &scope, None, bindings)?;
+                keys.push(
+                    crate::eval::expression_collation(&order.expr, &scope).normalize(value),
+                );
             }
             matched.push((ri, keys));
         }

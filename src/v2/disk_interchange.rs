@@ -474,6 +474,10 @@ fn schema(cat: &Catalog, output: &mut impl Write) -> io::Result<()> {
             if column.unique {
                 output.write_all(b" UNIQUE")?;
             }
+            if let Some(collation) = column.collation {
+                output.write_all(b" COLLATE ")?;
+                output.write_all(collation.name().as_bytes())?;
+            }
             if let Some(value) = &column.default {
                 output.write_all(b" DEFAULT ")?;
                 literal(output, value)?;

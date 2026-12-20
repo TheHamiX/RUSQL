@@ -2433,7 +2433,11 @@ fn mutate(
                     };
                     let mut keys = Vec::with_capacity(order_by.len());
                     for order in order_by {
-                        keys.push(eval_expr_bound(&order.expr, &scope, None, b)?);
+                        let value = eval_expr_bound(&order.expr, &scope, None, b)?;
+                        keys.push(
+                            crate::eval::expression_collation(&order.expr, &scope)
+                                .normalize(value),
+                        );
                     }
                     matched.push((keys, rid, old, Some(scope)));
                 }
@@ -2452,7 +2456,11 @@ fn mutate(
                     }
                     let mut keys = Vec::with_capacity(order_by.len());
                     for order in order_by {
-                        keys.push(eval_expr_bound(&order.expr, &scope, None, b)?);
+                        let value = eval_expr_bound(&order.expr, &scope, None, b)?;
+                        keys.push(
+                            crate::eval::expression_collation(&order.expr, &scope)
+                                .normalize(value),
+                        );
                     }
                     matched.push((keys, rid, old, None));
                 }
@@ -2581,7 +2589,10 @@ fn mutate(
                 }
                 let mut keys = Vec::with_capacity(order_by.len());
                 for order in order_by {
-                    keys.push(eval_expr_bound(&order.expr, &scope, None, b)?);
+                    let value = eval_expr_bound(&order.expr, &scope, None, b)?;
+                    keys.push(
+                        crate::eval::expression_collation(&order.expr, &scope).normalize(value),
+                    );
                 }
                 matched.push((keys, rid, old));
             }

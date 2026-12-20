@@ -32,6 +32,17 @@ fn positions(table: &Table, columns: &[String]) -> Result<Vec<usize>> {
 fn key(row: &Row, positions: &[usize]) -> Vec<Value> {
     positions.iter().map(|&i| row[i].clone()).collect()
 }
+fn normalized_key(table: &Table, row: &Row, positions: &[usize]) -> Vec<Value> {
+    positions
+        .iter()
+        .map(|&i| {
+            table.columns[i]
+                .collation
+                .unwrap_or_default()
+                .normalize(row[i].clone())
+        })
+        .collect()
+}
 fn has_null(values: &[Value]) -> bool {
     values.iter().any(Value::is_null)
 }
@@ -145,7 +156,7 @@ pub(crate) fn validate_local_bound(cat: &Catalog, bindings: &Bindings<'_>) -> Re
                     let mut seen = HashSet::new();
                     for row in &table.rows {
                         bindings.step(1)?;
-                        let key = key(row, &positions);
+                        let key = normalized_key(table, row, &positions);
                         if pk && has_null(&key) {
                             return Err(Error::new("PRIMARY KEY columns cannot be NULL"));
                         }

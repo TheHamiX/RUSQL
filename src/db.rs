@@ -860,6 +860,10 @@ impl Database {
                 if c.unique {
                     s.push_str(" UNIQUE");
                 }
+                if let Some(collation) = c.collation {
+                    s.push_str(" COLLATE ");
+                    s.push_str(collation.name());
+                }
                 if let Some(value) = &c.default {
                     s.push_str(" DEFAULT ");
                     s.push_str(&sql_literal(value));
