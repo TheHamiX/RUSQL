@@ -53,6 +53,7 @@ fn regular(path: &Path) -> Result<()> {
     if !m.is_file() {
         return Err(corrupt("migration source must be a regular file"));
     }
+    crate::storage::wal::cleanup_stale_creates(path);
     crate::storage::wal::reject_file_alias(&File::open(path).map_err(ioerr)?)?;
     Ok(())
 }

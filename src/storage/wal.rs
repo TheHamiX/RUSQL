@@ -876,6 +876,44 @@ where
     atomic_create_with(path, None, write)
 }
 
+/// Remove hidden hard-link siblings left by an interrupted create-only
+/// publication of `path`. Callers must hold the destination's ownership lock
+/// or otherwise know the destination already exists.
+pub(crate) fn cleanup_stale_creates(path: &Path) {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let Some(file_name) = path.file_name() else {
+        return;
+    };
+    let prefix = format!(".{}.", file_name.to_string_lossy());
+    let Ok(entries) = fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let text = name.to_string_lossy();
+        let Some(rest) = text.strip_prefix(&prefix) else {
+            continue;
+        };
+        let Some(stem) = rest.strip_suffix(".new") else {
+            continue;
+        };
+        let mut parts = stem.split('.');
+        let (Some(pid), Some(counter), None) = (parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
+        if !pid.is_empty()
+            && !counter.is_empty()
+            && pid.bytes().all(|b| b.is_ascii_digit())
+            && counter.bytes().all(|b| b.is_ascii_digit())
+        {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// Path sidecars coordinate owners, so Unix hard-link aliases are unsupported.
 pub(crate) fn reject_file_alias(file: &File) -> StorageResult<()> {
     #[cfg(unix)]
