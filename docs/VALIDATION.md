@@ -1,3 +1,65 @@
+# INSERT conflict clauses and UPSERT (2026-12-20)
+
+Commit `179ecbbe5189f0b35797269f4ffdb6335cb7c31c` on `main` passed the
+complete GitHub Actions matrix
+([run 50578894758](https://github.com/TheHamiX/RUSQL/actions/runs/50578894758)):
+
+| Job | Measured result |
+| --- | --- |
+| `msrv` (`cargo +1.89.0 check --all-targets`) | passed |
+| `check (ubuntu-latest)` | passed — fmt, denied-warning Clippy, debug/release all-target tests, doc tests, examples and CLI smoke |
+| `check (macos-latest)` | passed — same steps |
+| `check (windows-latest)` | passed — same steps |
+| `optional (accelerated\|bwtree\|replication\|uring)` | all passed — locked fmt, Clippy, tests, bench check, doc tests and Rust 1.89 checks |
+| `disk-memory` | skipped — manual `workflow_dispatch` 512 MiB/128 MiB acceptance |
+
+SQL behavior added in this change:
+
+- `INSERT OR REPLACE|IGNORE|FAIL|ABORT|ROLLBACK` and
+  `ON CONFLICT [(columns)] DO NOTHING|DO UPDATE SET ... [WHERE ...]` parse,
+  render and execute for `INSERT ... VALUES` and `INSERT ... SELECT` in the
+  memory, v2 and disk engines, including WITH/trigger bodies and attached
+  table routing. `Statement::Insert` and `Statement::InsertSelect` gained
+  optional `or_conflict` and `on_conflict` fields; disk files and metadata
+  retain their existing format.
+- Conflict targets must be plain column lists matching a PRIMARY KEY or UNIQUE
+  constraint (column indexes and table constraints are both covered).
+  Expression, `COLLATE`, ordered and partial-index targets, missing columns,
+  duplicate target/assignment columns, non-unique targets and targetless
+  `DO UPDATE` fail explicitly at parse or validation time, including empty
+  `INSERT ... SELECT` sources.
+- `DO UPDATE` exposes existing columns unqualified or with the table name and
+  the proposed row through `excluded.*`; parameters, view expansion and
+  scalar/EXISTS/IN subqueries use the existing statement-start snapshot,
+  validation and work accounting. The updated row is revalidated for local
+  NOT NULL/CHECK constraints and all unique keys before firing update triggers.
+- NULL keys remain distinct for UNIQUE conflicts; PRIMARY KEY NULL and NOT
+  NULL/CHECK violations remain local errors. `REPLACE` deletes every row
+  conflicting on any PRIMARY KEY/UNIQUE key and fills a NULL NOT NULL column
+  from its default when present. `IGNORE` skips conflicting or locally invalid
+  rows. `ABORT` rolls back the statement, `FAIL` preserves rows inserted before
+  the conflict in the statement and commits them in autocommit mode, and
+  `ROLLBACK` ends and rolls back the active transaction. `AUTOINCREMENT`
+  counters advance only for rows actually inserted or updated.
+- The disk engine probes its persisted index prefixes for unique conflicts
+  instead of scanning every row, and keeps row/index removal, UPDATE triggers,
+  cascade/reference validation and partial-FAIL commit behavior on the private
+  transaction root.
+
+New deterministic tests in `tests/upsert.rs` cover parser acceptance and
+explicit unsupported-target rejection, REPLACE multi-key conflicts and NOT NULL
+defaults, NULL-distinct unique keys, IGNORE local/CHECK/NOT NULL/unique and
+composite table-key conflicts, ABORT/FAIL/IGNORE/ROLLBACK in explicit
+transactions and autocommit, DO NOTHING/DO UPDATE targets, `excluded` and
+unqualified/table-qualified existing columns, WHERE filters, multi-row
+conflicts, INSERT ... SELECT upserts, constraint failures during upsert updates,
+AUTOINCREMENT counters, execution work-limit aborts without partial rows, and
+disk reopen persistence. Memory and v2 cases run on every host; disk cases are
+`cfg(unix)` and ran on Linux and macOS in this matrix. Existing constraint,
+trigger, migration, pager and crash suites passed unchanged.
+
+---
+
 # Atomic backup, restore and migration publication (2026-12-20)
 
 Commit `f05f475174ddd4c9ab1eeeb9f909d36718e9a5b1` on `main` passed the
