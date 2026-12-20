@@ -1052,6 +1052,7 @@ fn migrate_with_hook(
             next_connection: 1,
         })),
         tx: None,
+        temp: crate::catalog::TempCatalog::default(),
         options: options.clone(),
         spill: Config::default(),
         connection: 1,

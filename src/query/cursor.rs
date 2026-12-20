@@ -267,7 +267,7 @@ pub fn scan_source(
                 }
             }
             SelectItem::Expr { expr, alias } => {
-                projections.push(BoundExpr::bind(expr, table, label)?);
+                projections.push(BoundExpr::bind(expr, table, &label)?);
                 columns.push(alias.clone().unwrap_or_else(|| match expr {
                     Expr::Column { table: None, name } => name.clone(),
                     Expr::Column {

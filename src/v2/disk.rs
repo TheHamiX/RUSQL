@@ -90,7 +90,7 @@ fn inserted_rowid(tx: &Transaction, table: &str, internal: u64) -> i64 {
     let Some(identity) = tx.state.identities.get(&table) else {
         return internal as i64;
     };
-    let Some(definition) = tx.state.catalog.get_table(table).ok() else {
+    let Some(definition) = tx.state.catalog.get_table(&table).ok() else {
         return internal as i64;
     };
     let mut keys = definition
