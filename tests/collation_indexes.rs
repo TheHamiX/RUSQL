@@ -286,7 +286,10 @@ fn collated_unique_constraints_indexes_and_expressions() {
              INSERT INTO u VALUES ('Abc','one');",
         )
         .unwrap_or_else(|error| panic!("{engine}: {error}"));
-        assert!(db.exec("INSERT INTO u VALUES ('aBC','two')").is_err(), "{engine}");
+        assert!(
+            db.exec("INSERT INTO u VALUES ('aBC','two')").is_err(),
+            "{engine}"
+        );
         assert_eq!(
             db.rows("SELECT COUNT(*) FROM u"),
             vec![vec![i(1)]],
@@ -299,7 +302,10 @@ fn collated_unique_constraints_indexes_and_expressions() {
              INSERT INTO p2 VALUES (1,'x  ');",
         )
         .unwrap_or_else(|error| panic!("{engine}: {error}"));
-        assert!(db.exec("INSERT INTO p2 VALUES (2,'x')").is_err(), "{engine}");
+        assert!(
+            db.exec("INSERT INTO p2 VALUES (2,'x')").is_err(),
+            "{engine}"
+        );
         db.execute_sql("CREATE TABLE b(code TEXT COLLATE NOCASE); INSERT INTO b VALUES ('A')")
             .unwrap_or_else(|error| panic!("{engine}: {error}"));
         db.execute_sql("CREATE UNIQUE INDEX b_bin ON b(code COLLATE BINARY)")
@@ -307,7 +313,8 @@ fn collated_unique_constraints_indexes_and_expressions() {
         db.execute_sql("INSERT INTO b VALUES ('a')")
             .unwrap_or_else(|error| panic!("{engine}: {error}"));
         assert!(db.exec("INSERT INTO b VALUES ('A')").is_err(), "{engine}");
-        db.execute_sql("DROP INDEX b_bin").unwrap_or_else(|error| panic!("{engine}: {error}"));
+        db.execute_sql("DROP INDEX b_bin")
+            .unwrap_or_else(|error| panic!("{engine}: {error}"));
         db.execute_sql("INSERT INTO b VALUES ('A')")
             .unwrap_or_else(|error| panic!("{engine}: {error}"));
         assert_eq!(
@@ -378,10 +385,8 @@ fn expression_indexes_are_used_maintained_and_rolled_back() {
             vec![vec![i(3)], vec![i(4)]],
             "{engine}"
         );
-        db.execute_sql(
-            "BEGIN; CREATE INDEX ix_tag ON t(lower(name)) WHERE score > 0; ROLLBACK",
-        )
-        .unwrap_or_else(|error| panic!("{engine}: {error}"));
+        db.execute_sql("BEGIN; CREATE INDEX ix_tag ON t(lower(name)) WHERE score > 0; ROLLBACK")
+            .unwrap_or_else(|error| panic!("{engine}: {error}"));
         let indexes = db.rows("PRAGMA index_list(t)");
         assert!(
             !indexes.iter().any(|row| row[1] == t("ix_tag")),
@@ -413,27 +418,19 @@ fn expression_and_partial_index_validation_and_empty_tables() {
         for (sql, needle) in [
             ("CREATE INDEX bad ON t(id + ?)", "parameter"),
             ("CREATE INDEX bad ON t(sum(score))", "aggregate"),
-            (
-                "CREATE INDEX bad ON t((SELECT 1))",
-                "subqueries",
-            ),
+            ("CREATE INDEX bad ON t((SELECT 1))", "subqueries"),
             (
                 "CREATE INDEX bad ON t(score) WHERE count(*) > 0",
                 "aggregate",
             ),
-            (
-                "CREATE INDEX bad ON t(other.score)",
-                "not 't'",
-            ),
+            ("CREATE INDEX bad ON t(other.score)", "not 't'"),
             ("CREATE INDEX bad ON t(score) WHERE ? > 0", "parameter"),
         ] {
             let error = db.exec(sql).unwrap_err();
             assert!(error.contains(needle), "{engine} {sql}: {error}");
         }
-        db.execute_sql(
-            "INSERT INTO t VALUES (1,'a',0),(2,'b',0),(3,'hidden',5);",
-        )
-        .unwrap_or_else(|error| panic!("{engine}: {error}"));
+        db.execute_sql("INSERT INTO t VALUES (1,'a',0),(2,'b',0),(3,'hidden',5);")
+            .unwrap_or_else(|error| panic!("{engine}: {error}"));
         assert_eq!(
             db.rows("SELECT id FROM t WHERE score > 0 ORDER BY id"),
             vec![vec![i(3)]],
@@ -490,7 +487,10 @@ fn partial_indexes_filter_mutations_and_unique_scope() {
             db.exec("INSERT INTO p VALUES (7,5,'dup')").is_err(),
             "{engine}"
         );
-        assert!(db.exec("UPDATE p SET v = 20 WHERE id = 4").is_err(), "{engine}");
+        assert!(
+            db.exec("UPDATE p SET v = 20 WHERE id = 4").is_err(),
+            "{engine}"
+        );
         db.execute_sql("UPDATE p SET v = 7 WHERE id = 1")
             .unwrap_or_else(|error| panic!("{engine}: {error}"));
         assert_eq!(
@@ -565,11 +565,12 @@ fn null_empty_and_rollback_cases_for_collated_indexes() {
              INSERT INTO m VALUES ('Alpha',0),('alpha',0),('Alpha',1);",
         )
         .unwrap_or_else(|error| panic!("{engine}: {error}"));
-        assert!(db.exec("INSERT INTO m VALUES ('ALPHA',2)").is_err(), "{engine}");
-        db.execute_sql(
-            "BEGIN; CREATE UNIQUE INDEX bad ON m(name) WHERE n > 0; ROLLBACK",
-        )
-        .unwrap_or_else(|error| panic!("{engine}: {error}"));
+        assert!(
+            db.exec("INSERT INTO m VALUES ('ALPHA',2)").is_err(),
+            "{engine}"
+        );
+        db.execute_sql("BEGIN; CREATE UNIQUE INDEX bad ON m(name) WHERE n > 0; ROLLBACK")
+            .unwrap_or_else(|error| panic!("{engine}: {error}"));
         let indexes = db.rows("PRAGMA index_list(m)");
         assert!(
             !indexes.iter().any(|row| row[1] == t("bad")),
@@ -588,7 +589,11 @@ fn expression_index_pragma_and_schema_changes() {
         )
         .unwrap_or_else(|error| panic!("{engine}: {error}"));
         let info = db.rows("PRAGMA index_info(ix_expr)");
-        assert_eq!(info, vec![vec![i(0), i(-2), Value::Null]], "{engine}: {info:?}");
+        assert_eq!(
+            info,
+            vec![vec![i(0), i(-2), Value::Null]],
+            "{engine}: {info:?}"
+        );
         let error = db.exec("ALTER TABLE t DROP COLUMN name").unwrap_err();
         assert!(error.contains("indexed column"), "{engine}: {error}");
         db.execute_sql("ALTER TABLE t RENAME COLUMN name TO title")
@@ -615,8 +620,7 @@ fn disk_collated_expression_partial_indexes_persist_and_migrate_layout() {
     let path = root.join("db");
     let options = rusql::v2::Options::default();
     {
-        let mut db =
-            rusql::v2::disk::Database::open_with_options(&path, options.clone()).unwrap();
+        let mut db = rusql::v2::disk::Database::open_with_options(&path, options.clone()).unwrap();
         db.execute_sql(
             "CREATE TABLE t(name TEXT COLLATE NOCASE, v INT);
              INSERT INTO t VALUES ('Alpha',1),('beta',2),('Gamma',3),('ALPHA',-2);
@@ -635,9 +639,7 @@ fn disk_collated_expression_partial_indexes_persist_and_migrate_layout() {
                 rows: vec![vec![i(-2)], vec![i(1)]],
             }
         );
-        assert!(db
-            .execute_sql("INSERT INTO t VALUES ('aLPHA',4)")
-            .is_err());
+        assert!(db.execute_sql("INSERT INTO t VALUES ('aLPHA',4)").is_err());
         let mut schema = Vec::new();
         db.schema_sql(&mut schema).unwrap();
         let schema = String::from_utf8(schema).unwrap();
@@ -654,8 +656,7 @@ fn disk_collated_expression_partial_indexes_persist_and_migrate_layout() {
         store.commit(tx).unwrap();
     }
     {
-        let mut db =
-            rusql::v2::disk::Database::open_with_options(&path, options.clone()).unwrap();
+        let mut db = rusql::v2::disk::Database::open_with_options(&path, options.clone()).unwrap();
         assert_eq!(
             db.execute_sql("SELECT v FROM t WHERE name = 'alpha' ORDER BY v")
                 .unwrap()
@@ -668,14 +669,20 @@ fn disk_collated_expression_partial_indexes_persist_and_migrate_layout() {
         );
         let mut schema = Vec::new();
         db.schema_sql(&mut schema).unwrap();
-        assert!(String::from_utf8(schema).unwrap().contains("WHERE \"v\" > 0"));
+        assert!(String::from_utf8(schema)
+            .unwrap()
+            .contains("WHERE \"v\" > 0"));
         db.execute_sql("UPDATE t SET v = 5 WHERE name = 'beta'")
             .unwrap();
     }
     {
         let store = DiskStore::open(&path, options.pager_options).unwrap();
         assert_eq!(
-            store.snapshot().get(&vec![Value::Integer(3)]).unwrap().unwrap(),
+            store
+                .snapshot()
+                .get(&vec![Value::Integer(3)])
+                .unwrap()
+                .unwrap(),
             b"3"
         );
     }
@@ -704,8 +711,7 @@ fn disk_collated_expression_partial_indexes_persist_and_migrate_layout() {
         assert!(dump.contains("WHERE \"v\" > 0"), "{dump}");
         let restored_path = root.join("restored");
         let mut restored =
-            rusql::v2::disk::Database::open_with_options(&restored_path, options.clone())
-                .unwrap();
+            rusql::v2::disk::Database::open_with_options(&restored_path, options.clone()).unwrap();
         restored.restore_sql(dump.as_bytes()).unwrap();
         assert_eq!(
             restored
@@ -746,7 +752,10 @@ fn catalog_plain_format_extends_compatibly_for_collations_and_expression_indexes
     let loaded = Catalog::from_storage_string(&storage).unwrap();
     assert_eq!(loaded.to_storage_string(), storage);
     let table = loaded.get_table("t").unwrap();
-    assert_eq!(table.columns[0].collation, Some(rusql::ast::Collation::NoCase));
+    assert_eq!(
+        table.columns[0].collation,
+        Some(rusql::ast::Collation::NoCase)
+    );
     let index = &table.indexes["ix"];
     assert!(index.where_clause.is_some());
     assert!(matches!(

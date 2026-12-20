@@ -6,8 +6,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::rc::Rc;
 
 use crate::ast::{
-    BinaryOp, Collation, Expr, UnaryOp, WindowExpr, WindowFrame, WindowFrameBound,
-    WindowFrameUnits,
+    BinaryOp, Collation, Expr, UnaryOp, WindowExpr, WindowFrame, WindowFrameBound, WindowFrameUnits,
 };
 use crate::error::{Error, Result};
 use crate::value::Value;
@@ -95,11 +94,7 @@ impl Scope {
         };
         Err(Error::new(format!("no such column: {full}")))
     }
-    pub(crate) fn column_collation(
-        &self,
-        table: Option<&str>,
-        column: &str,
-    ) -> Option<Collation> {
+    pub(crate) fn column_collation(&self, table: Option<&str>, column: &str) -> Option<Collation> {
         for (label, name, _, collation) in &self.entries {
             if name.eq_ignore_ascii_case(column)
                 && table.is_none_or(|wanted| table_label_matches(label, wanted))
@@ -967,9 +962,7 @@ pub(crate) fn eval_expr_bound(
             let equal = match (l.is_null(), r.is_null()) {
                 (true, true) => true,
                 (true, false) | (false, true) => false,
-                _ => {
-                    comparison_collation(left, right, scope).compare(&l, &r) == Ordering::Equal
-                }
+                _ => comparison_collation(left, right, scope).compare(&l, &r) == Ordering::Equal,
             };
             Ok(Value::Boolean(equal != *negated))
         }

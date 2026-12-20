@@ -8,13 +8,7 @@ use crate::value::Value;
 fn ascii_fold(text: &str) -> String {
     let bytes: Vec<u8> = text
         .bytes()
-        .map(|b| {
-            if b.is_ascii_uppercase() {
-                b + 32
-            } else {
-                b
-            }
-        })
+        .map(|b| if b.is_ascii_uppercase() { b + 32 } else { b })
         .collect();
     String::from_utf8(bytes).expect("ASCII folding preserves UTF-8")
 }
@@ -28,9 +22,7 @@ impl Collation {
         match (self, value) {
             (Self::Binary, value) => value,
             (Self::NoCase, Value::Text(text)) => Value::Text(ascii_fold(&text)),
-            (Self::RTrim, Value::Text(text)) => {
-                Value::Text(text.trim_end_matches(' ').to_string())
-            }
+            (Self::RTrim, Value::Text(text)) => Value::Text(text.trim_end_matches(' ').to_string()),
             (_, value) => value,
         }
     }

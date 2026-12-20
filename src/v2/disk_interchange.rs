@@ -551,9 +551,7 @@ fn schema(cat: &Catalog, output: &mut impl Write) -> io::Result<()> {
                     output.write_all(b", ")?;
                 }
                 match &key.expr {
-                    crate::ast::Expr::Column { table: None, name } => {
-                        quoted(output, name, b'"')?
-                    }
+                    crate::ast::Expr::Column { table: None, name } => quoted(output, name, b'"')?,
                     expr => {
                         let sql = crate::render::expr_sql(expr)
                             .map_err(|e| std::io::Error::other(e.message))?;

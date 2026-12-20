@@ -162,10 +162,7 @@ fn drop_column(table: &mut Table, name: &str) -> Result<()> {
         )));
     }
     if table.indexes.values().any(|index| {
-        index
-            .columns
-            .iter()
-            .any(|c| c.eq_ignore_ascii_case(&name))
+        index.columns.iter().any(|c| c.eq_ignore_ascii_case(&name))
             || crate::index::index_uses_column(index, &name)
     }) {
         return Err(Error::new(format!(

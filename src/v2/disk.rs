@@ -1547,7 +1547,8 @@ fn put_row(
             &definition.keys,
             definition.where_clause.as_ref(),
             row,
-        )? else {
+        )?
+        else {
             continue;
         };
         let (key, digested) = index_key(t, index, rid, &row_key_values);
@@ -1893,8 +1894,16 @@ fn insert_disk_candidate(
                     _ => Err(crate::conflict::mark_error(algorithm, b, error)),
                 };
             }
-            let conflicts =
-                disk_conflicts(tx, definition, tid, keys, key_indexes, &updated, Some(rid), b)?;
+            let conflicts = disk_conflicts(
+                tx,
+                definition,
+                tid,
+                keys,
+                key_indexes,
+                &updated,
+                Some(rid),
+                b,
+            )?;
             if let Some((index, _, _)) = conflicts.first() {
                 let error = crate::conflict::unique_error(&keys[*index]);
                 return match algorithm {
@@ -2402,16 +2411,14 @@ fn mutate(
                             entries: layout
                                 .iter()
                                 .zip(source_row)
-                                .map(
-                                    |((source_table, source_column, collation), value)| {
-                                        (
-                                            Rc::from(source_table.as_str()),
-                                            Rc::from(source_column.as_str()),
-                                            value.clone(),
-                                            *collation,
-                                        )
-                                    },
-                                )
+                                .map(|((source_table, source_column, collation), value)| {
+                                    (
+                                        Rc::from(source_table.as_str()),
+                                        Rc::from(source_column.as_str()),
+                                        value.clone(),
+                                        *collation,
+                                    )
+                                })
                                 .collect(),
                         };
                         let mut combined = target_row.clone();
@@ -2435,8 +2442,7 @@ fn mutate(
                     for order in order_by {
                         let value = eval_expr_bound(&order.expr, &scope, None, b)?;
                         keys.push(
-                            crate::eval::expression_collation(&order.expr, &scope)
-                                .normalize(value),
+                            crate::eval::expression_collation(&order.expr, &scope).normalize(value),
                         );
                     }
                     matched.push((keys, rid, old, Some(scope)));
@@ -2458,8 +2464,7 @@ fn mutate(
                     for order in order_by {
                         let value = eval_expr_bound(&order.expr, &scope, None, b)?;
                         keys.push(
-                            crate::eval::expression_collation(&order.expr, &scope)
-                                .normalize(value),
+                            crate::eval::expression_collation(&order.expr, &scope).normalize(value),
                         );
                     }
                     matched.push((keys, rid, old, None));
@@ -3320,7 +3325,8 @@ fn validate(source: &Snapshot, b: &Bindings<'_>, spill: Config, foreign: bool) -
                     &index.keys,
                     index.where_clause.as_ref(),
                     &row,
-                )? else {
+                )?
+                else {
                     continue;
                 };
                 if !k.iter().any(Value::is_null) {
@@ -3796,7 +3802,8 @@ fn rebuild_indexes(
                     &definition.keys,
                     definition.where_clause.as_ref(),
                     &row,
-                )? else {
+                )?
+                else {
                     continue;
                 };
                 let (index_key, digested) = index_key(t, index, RowId(rid), &row_key_values);

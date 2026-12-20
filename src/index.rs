@@ -50,13 +50,19 @@ fn check_index_expression(expr: &Expr, table: &Table) -> Result<()> {
     while let Some(expr) = pending.pop() {
         match expr {
             Expr::Parameter(_) => {
-                return Err(Error::new("parameters are not allowed in index expressions"))
+                return Err(Error::new(
+                    "parameters are not allowed in index expressions",
+                ))
             }
             Expr::ScalarSubquery(_) | Expr::Exists(_) | Expr::InSubquery { .. } => {
-                return Err(Error::new("subqueries are not allowed in index expressions"))
+                return Err(Error::new(
+                    "subqueries are not allowed in index expressions",
+                ))
             }
             Expr::Window(_) => {
-                return Err(Error::new("window functions are not allowed in index expressions"))
+                return Err(Error::new(
+                    "window functions are not allowed in index expressions",
+                ))
             }
             Expr::Star => return Err(Error::new("'*' is not allowed in an index expression")),
             Expr::Function { name, args, .. } => {
@@ -66,7 +72,10 @@ fn check_index_expression(expr: &Expr, table: &Table) -> Result<()> {
                     )));
                 }
             }
-            Expr::Column { table: Some(label), name } => {
+            Expr::Column {
+                table: Some(label),
+                name,
+            } => {
                 let bare = crate::catalog::Catalog::bare_table_name(label);
                 if !bare.eq_ignore_ascii_case(&table.name) {
                     return Err(Error::new(format!(
@@ -88,7 +97,11 @@ fn check_index_expression(expr: &Expr, table: &Table) -> Result<()> {
 
 fn check_where_expression(expr: &Expr, table: &Table) -> Result<()> {
     check_index_expression(expr, table).map_err(|error| {
-        Error::new(error.message.replace("index expression", "partial index predicate"))
+        Error::new(
+            error
+                .message
+                .replace("index expression", "partial index predicate"),
+        )
     })
 }
 
@@ -369,8 +382,7 @@ pub(crate) fn expressions_match(left: &Expr, right: &Expr) -> bool {
 /// Key-expression equivalence after removing outer COLLATE wrappers; callers
 /// compare effective collations separately.
 pub(crate) fn key_expressions_match(left: &Expr, right: &Expr) -> bool {
-    normalize_expr(without_outer_collate(left))
-        == normalize_expr(without_outer_collate(right))
+    normalize_expr(without_outer_collate(left)) == normalize_expr(without_outer_collate(right))
 }
 
 fn conjuncts<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
@@ -389,10 +401,7 @@ fn conjuncts<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
 
 /// Whether a query predicate contains the partial-index predicate as a
 /// top-level AND conjunct.
-pub(crate) fn predicate_implies(
-    predicate: &Expr,
-    index_where: &Expr,
-) -> bool {
+pub(crate) fn predicate_implies(predicate: &Expr, index_where: &Expr) -> bool {
     let mut terms = Vec::new();
     conjuncts(predicate, &mut terms);
     terms

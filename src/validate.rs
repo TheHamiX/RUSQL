@@ -293,12 +293,14 @@ pub(crate) fn same_expression(a: &Expr, b: &Expr, scope: &Scope) -> bool {
 fn normalize_columns(expr: &mut Expr, scope: &Scope) {
     match expr {
         Expr::Column { table, name } => {
-            if let Some((label, column, _, _)) = scope.entries.iter().find(|(label, column, _, _)| {
-                name.eq_ignore_ascii_case(column)
-                    && table
-                        .as_ref()
-                        .is_none_or(|t| crate::eval::table_label_matches(label, t))
-            }) {
+            if let Some((label, column, _, _)) =
+                scope.entries.iter().find(|(label, column, _, _)| {
+                    name.eq_ignore_ascii_case(column)
+                        && table
+                            .as_ref()
+                            .is_none_or(|t| crate::eval::table_label_matches(label, t))
+                })
+            {
                 *table = Some(label.to_ascii_lowercase());
                 *name = column.to_ascii_lowercase();
             }

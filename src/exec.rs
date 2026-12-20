@@ -951,15 +951,8 @@ fn create_index(
         }
         return Err(Error::new(format!("index '{name}' already exists")));
     }
-    let index = crate::index::compile_index(
-        t,
-        &iname,
-        &columns,
-        &keys,
-        unique,
-        where_clause,
-        bindings,
-    )?;
+    let index =
+        crate::index::compile_index(t, &iname, &columns, &keys, unique, where_clause, bindings)?;
     t.indexes.insert(iname, index);
     Ok(QueryResult::command("CREATE INDEX"))
 }
@@ -1987,9 +1980,7 @@ fn delete_rows(
             let mut keys = Vec::with_capacity(order_by.len());
             for order in order_by {
                 let value = eval_expr_bound(&order.expr, &scope, None, bindings)?;
-                keys.push(
-                    crate::eval::expression_collation(&order.expr, &scope).normalize(value),
-                );
+                keys.push(crate::eval::expression_collation(&order.expr, &scope).normalize(value));
             }
             matched.push((ri, keys));
         }
@@ -2145,9 +2136,7 @@ pub(crate) fn values_rows(
         let mut keys = Vec::with_capacity(resolved.len());
         for order in &resolved {
             let value = eval_expr_bound(&order.expr, &row_scope, None, bindings)?;
-            keys.push(
-                crate::eval::expression_collation(&order.expr, &row_scope).normalize(value),
-            );
+            keys.push(crate::eval::expression_collation(&order.expr, &row_scope).normalize(value));
         }
         evaluated.push((keys, values));
     }
@@ -2642,12 +2631,9 @@ pub(crate) fn run_select(
             let values = crate::eval::window_column(window, &inputs)?;
             let column: Rc<str> = Rc::from(format!("w{slot}"));
             for (scope, value) in filtered.iter_mut().zip(values) {
-                scope.entries.push((
-                    label.clone(),
-                    column.clone(),
-                    value,
-                    Collation::Binary,
-                ));
+                scope
+                    .entries
+                    .push((label.clone(), column.clone(), value, Collation::Binary));
             }
         }
     }
@@ -3002,11 +2988,7 @@ fn equi_join_keys(
     Some((left_keys, right_keys))
 }
 
-fn resolve_left_join_col(
-    expr: &Expr,
-    label: &str,
-    columns: &[ColumnName],
-) -> Option<usize> {
+fn resolve_left_join_col(expr: &Expr, label: &str, columns: &[ColumnName]) -> Option<usize> {
     let Expr::Column { table, name } = expr else {
         return None;
     };

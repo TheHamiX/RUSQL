@@ -395,9 +395,7 @@ pub(crate) fn statement_roots<'a>(stmt: &'a Statement, roots: &mut Vec<&'a Expr>
             roots.extend(offset);
         }
         Statement::CreateIndex {
-            keys,
-            where_clause,
-            ..
+            keys, where_clause, ..
         } => {
             roots.extend(keys);
             roots.extend(where_clause);

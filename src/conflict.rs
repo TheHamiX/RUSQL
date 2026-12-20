@@ -70,9 +70,9 @@ fn unique_keys_for(
             .iter()
             .map(|key| match &key.expr {
                 Expr::Column { name, .. } => {
-                    let position = table.column_index(name).ok_or_else(|| {
-                        Error::new(format!("no such column: {name}"))
-                    })?;
+                    let position = table
+                        .column_index(name)
+                        .ok_or_else(|| Error::new(format!("no such column: {name}")))?;
                     Ok(position)
                 }
                 _ => unreachable!("checked simple index key"),
@@ -84,9 +84,7 @@ fn unique_keys_for(
             .map(|key| key.collation)
             .collect::<Vec<_>>();
         if !keys.iter().any(|key: &UniqueKey| {
-            key.index.is_none()
-                && key.positions == positions
-                && key.collations == collations
+            key.index.is_none() && key.positions == positions && key.collations == collations
         }) {
             keys.push(UniqueKey {
                 positions,
@@ -109,9 +107,7 @@ fn unique_keys_for(
             .map(|&position| table.columns[position].collation.unwrap_or_default())
             .collect::<Vec<_>>();
         if !keys.iter().any(|key| {
-            key.index.is_none()
-                && key.positions == positions
-                && key.collations == collations
+            key.index.is_none() && key.positions == positions && key.collations == collations
         }) {
             keys.push(UniqueKey {
                 positions,
@@ -124,11 +120,7 @@ fn unique_keys_for(
     Ok(keys)
 }
 
-pub(crate) fn key_values(
-    table: &Table,
-    row: &Row,
-    key: &UniqueKey,
-) -> Result<Option<Vec<Value>>> {
+pub(crate) fn key_values(table: &Table, row: &Row, key: &UniqueKey) -> Result<Option<Vec<Value>>> {
     let values = if let Some(name) = &key.index {
         let index = table
             .indexes
@@ -174,8 +166,7 @@ pub(crate) fn matches(
     let Some(candidate) = key_values(table, candidate, key)? else {
         return Ok(false);
     };
-    Ok(key_values(table, existing, key)?
-        .is_some_and(|existing| existing == candidate))
+    Ok(key_values(table, existing, key)?.is_some_and(|existing| existing == candidate))
 }
 
 pub(crate) fn unique_error(key: &UniqueKey) -> Error {

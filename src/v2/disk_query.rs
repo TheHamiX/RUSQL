@@ -4,8 +4,8 @@
 use super::plan::{self, AccessPlan};
 use super::spill::{Config, Relation, RelationBuilder};
 use crate::ast::{
-    BinaryOp, Collation, CommonTableExpr, CompoundOperator, CompoundSelect, Expr, JoinKind,
-    Select, Statement,
+    BinaryOp, Collation, CommonTableExpr, CompoundOperator, CompoundSelect, Expr, JoinKind, Select,
+    Statement,
 };
 use crate::catalog::{Catalog, Table};
 use crate::eval::{eval_const_int_bound, eval_expr_bound, sql_truthy, Scope};
@@ -347,9 +347,7 @@ pub(crate) fn from_rows(
         let (rows, names) = source(&context, &select, bound)?;
         let layout = names
             .iter()
-            .map(|(table, column, collation)| {
-                (table.to_string(), column.to_string(), *collation)
-            })
+            .map(|(table, column, collation)| (table.to_string(), column.to_string(), *collation))
             .collect();
         Ok((layout, rows))
     })
@@ -785,9 +783,7 @@ fn values_rows(
         let mut keys = Vec::with_capacity(resolved.len());
         for order in &resolved {
             let value = eval_expr_bound(&order.expr, &row_scope, None, bindings)?;
-            keys.push(
-                crate::eval::expression_collation(&order.expr, &row_scope).normalize(value),
-            );
+            keys.push(crate::eval::expression_collation(&order.expr, &row_scope).normalize(value));
         }
         rows.push((keys, out));
     }
@@ -860,9 +856,7 @@ fn source(
         let left_scope = Scope {
             entries: left_names
                 .iter()
-                .map(|(t, c, collation)| {
-                    (t.clone(), c.clone(), Value::Null, *collation)
-                })
+                .map(|(t, c, collation)| (t.clone(), c.clone(), Value::Null, *collation))
                 .collect(),
         };
         let on = crate::validate::join_condition(join, &left_scope, right, &right_label)?;

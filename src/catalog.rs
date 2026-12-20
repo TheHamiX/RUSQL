@@ -12,10 +12,7 @@ const MAGIC: &str = "RUSQL";
 /// `(index name, [(row offset, indexed key)])` for rows waiting to be appended.
 type PendingKeys = (String, Vec<(usize, Vec<Value>)>);
 /// `(index name, [(row position, old key, new key)])` for rows being updated.
-type UpdatePlan = (
-    String,
-    Vec<(usize, Option<Vec<Value>>, Option<Vec<Value>>)>,
-);
+type UpdatePlan = (String, Vec<(usize, Option<Vec<Value>>, Option<Vec<Value>>)>);
 /// Table constraints plus the table they constrain and whether it is temporary.
 type ConstraintEntry<'a> = (String, bool, &'a Table, &'a Vec<TableConstraint>);
 
@@ -798,10 +795,7 @@ impl Catalog {
             for idx in t.indexes.values() {
                 let legacy = idx.where_clause.is_none()
                     && idx.keys.iter().all(|key| {
-                        matches!(
-                            &key.expr,
-                            crate::ast::Expr::Column { table: None, .. }
-                        )
+                        matches!(&key.expr, crate::ast::Expr::Column { table: None, .. })
                     });
                 if legacy {
                     s.push_str(&format!(

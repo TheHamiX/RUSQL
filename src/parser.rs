@@ -665,9 +665,10 @@ impl Parser {
                     return Err(Error::new("COLLATE specified more than once"));
                 }
                 let name = self.parse_ident()?;
-                def.collation = Some(Collation::from_name(&name).ok_or_else(|| {
-                    Error::new(format!("unknown collation: {name}"))
-                })?);
+                def.collation = Some(
+                    Collation::from_name(&name)
+                        .ok_or_else(|| Error::new(format!("unknown collation: {name}")))?,
+                );
                 None
             } else if self.match_word("autoincrement") {
                 if !def.primary_key || def.data_type != DataType::Integer {

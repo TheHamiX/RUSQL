@@ -81,15 +81,14 @@ fn simple_constraint_columns(table: &Table, columns: &[String]) -> Vec<IndexKey>
 }
 
 fn same_simple_columns(table: &Table, keys: &[IndexKey], columns: &[String]) -> bool {
-    keys.len() == columns.len()
-        && keys.iter().zip(columns).all(|(key, column)| {
-            matches!(&key.expr, Expr::Column { table: None, name } if name.eq_ignore_ascii_case(column))
-                && key.collation
-                    == table
-                        .column_index(column)
-                        .map(|position| table.columns[position].collation.unwrap_or_default())
-                        .unwrap_or_default()
-        })
+    keys.len() == columns.len() && keys.iter().zip(columns).all(|(key, column)| {
+        matches!(&key.expr, Expr::Column { table: None, name } if name.eq_ignore_ascii_case(column))
+            && key.collation
+                == table
+                    .column_index(column)
+                    .map(|position| table.columns[position].collation.unwrap_or_default())
+                    .unwrap_or_default()
+    })
 }
 
 /// Every index the disk store maintains for a table: declared indexes plus
@@ -207,8 +206,7 @@ impl TermCollector<'_> {
 
     fn term(&mut self, expr: &Expr, collation: Collation) -> &mut Term {
         let position = self.terms.iter().position(|term| {
-            term.collation == collation
-                && crate::index::key_expressions_match(&term.expr, expr)
+            term.collation == collation && crate::index::key_expressions_match(&term.expr, expr)
         });
         let position = match position {
             Some(position) => position,
@@ -272,21 +270,18 @@ impl TermCollector<'_> {
             } = expr
             {
                 if self.refs_target(expr) {
-                    if let (Some(low_value), Some(high_value)) = (
-                        constant(low, self.bindings),
-                        constant(high, self.bindings),
-                    ) {
-                        let collation = crate::collation::comparison_collation(
-                            expr,
-                            low,
-                            &|candidate| self.column_collation(candidate),
-                        );
+                    if let (Some(low_value), Some(high_value)) =
+                        (constant(low, self.bindings), constant(high, self.bindings))
+                    {
+                        let collation =
+                            crate::collation::comparison_collation(expr, low, &|candidate| {
+                                self.column_collation(candidate)
+                            });
                         self.add_lower(expr, collation, low_value, true);
-                        let collation = crate::collation::comparison_collation(
-                            expr,
-                            high,
-                            &|candidate| self.column_collation(candidate),
-                        );
+                        let collation =
+                            crate::collation::comparison_collation(expr, high, &|candidate| {
+                                self.column_collation(candidate)
+                            });
                         self.add_upper(expr, collation, high_value, true);
                     }
                 }
@@ -339,8 +334,7 @@ impl TermCollector<'_> {
 
     fn find(&self, expr: &Expr, collation: Collation) -> Option<&Term> {
         self.terms.iter().find(|term| {
-            term.collation == collation
-                && crate::index::key_expressions_match(&term.expr, expr)
+            term.collation == collation && crate::index::key_expressions_match(&term.expr, expr)
         })
     }
 }
@@ -422,21 +416,15 @@ fn plan_terms(
         }
         let range_key = &index.keys[prefix];
         if let Some(term) = collector.find(&range_key.expr, range_key.collation) {
-            let lower = term
-                .lower
-                .as_ref()
-                .map(|(value, inclusive)| (range_key.collation.normalize(value.clone()), *inclusive));
-            let upper = term
-                .upper
-                .as_ref()
-                .map(|(value, inclusive)| (range_key.collation.normalize(value.clone()), *inclusive));
+            let lower = term.lower.as_ref().map(|(value, inclusive)| {
+                (range_key.collation.normalize(value.clone()), *inclusive)
+            });
+            let upper = term.upper.as_ref().map(|(value, inclusive)| {
+                (range_key.collation.normalize(value.clone()), *inclusive)
+            });
             let bounds_short = key.iter().all(inline_range_value)
-                && lower
-                    .iter()
-                    .all(|(value, _)| inline_range_value(value))
-                && upper
-                    .iter()
-                    .all(|(value, _)| inline_range_value(value));
+                && lower.iter().all(|(value, _)| inline_range_value(value))
+                && upper.iter().all(|(value, _)| inline_range_value(value));
             if bounds_short && (lower.is_some() || upper.is_some()) {
                 choose(
                     &mut best,
@@ -527,10 +515,9 @@ pub(crate) fn choose_equality_prefix(
     for index in index_definitions(catalog, table) {
         if index.keys.is_empty()
             || index.where_clause.is_some()
-            || index
-                .keys
-                .iter()
-                .any(|key| !key.collation.is_binary() || !matches!(&key.expr, Expr::Column { table: None, .. }))
+            || index.keys.iter().any(|key| {
+                !key.collation.is_binary() || !matches!(&key.expr, Expr::Column { table: None, .. })
+            })
         {
             continue;
         }
@@ -538,9 +525,7 @@ pub(crate) fn choose_equality_prefix(
             .keys
             .iter()
             .take_while(|key| match &key.expr {
-                Expr::Column { name, .. } => {
-                    available.contains(&name.to_ascii_lowercase())
-                }
+                Expr::Column { name, .. } => available.contains(&name.to_ascii_lowercase()),
                 _ => false,
             })
             .count();
