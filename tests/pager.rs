@@ -1,7 +1,7 @@
 // Durable storage currently requires directory sync support on Unix.
 #![cfg(unix)]
 
-use rusql::storage::pager::{PagedMap, PagerOptions};
+use rusql::storage::pager::{PagedMap, PagerBarrier, PagerOptions};
 use rusql::storage::wal::{sidecar, ReplaceBarrier, StorageErrorKind};
 use rusql::Value;
 use std::path::PathBuf;
