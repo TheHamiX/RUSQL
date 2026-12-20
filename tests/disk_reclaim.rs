@@ -153,7 +153,7 @@ fn reader_pinned_reuse_preserves_snapshots_and_reuses_after_release() {
     drop(clone);
     let mut db = Database::open(&path).unwrap();
     assert_eq!(
-        query_params(&db, "SELECT v FROM r WHERE id = 1", &[Value::Integer(1)]),
+        query_params(&db, "SELECT v FROM r WHERE id = ?", &[Value::Integer(1)]),
         vec![vec![text(format!("v-79-{}", "y".repeat(200)))]]
     );
     let after_open = page_len(&path);
@@ -179,7 +179,7 @@ fn reader_pinned_reuse_preserves_snapshots_and_reuses_after_release() {
     drop(db);
     let db = Database::open(&path).unwrap();
     assert_eq!(
-        query_params(&db, "SELECT v FROM r WHERE id = 1", &[Value::Integer(1)]),
+        query_params(&db, "SELECT v FROM r WHERE id = ?", &[Value::Integer(1)]),
         vec![vec![text(format!("v-199-{}", "y".repeat(200)))]]
     );
 }
