@@ -205,6 +205,54 @@ mod persistence {
         assert_eq!(lines, 20_002);
         assert!(bytes > 9 * 1024 * 1024);
     }
+
+    #[test]
+    fn file_exports_publish_atomically_and_preserve_existing_destinations() {
+        let temp = Temp::new();
+        let database = temp.file();
+        {
+            let mut db = Database::open(&database).unwrap();
+            db.execute_sql("CREATE TABLE t(n INT); INSERT INTO t VALUES(7)")
+                .unwrap();
+        }
+        let dump = temp.0.join("dump.sql");
+        let csv = temp.0.join("out.csv");
+        let cases = [
+            (
+                vec!["--dump".to_string(), dump.to_str().unwrap().to_string()],
+                dump,
+            ),
+            (
+                vec![
+                    "--export-csv".to_string(),
+                    "t".to_string(),
+                    csv.to_str().unwrap().to_string(),
+                ],
+                csv,
+            ),
+        ];
+        for (args, destination) in cases {
+            let result = command().arg(&database).args(&args).output().unwrap();
+            assert!(result.status.success(), "{result:?}");
+            no_temporary_exports(&temp.0);
+            let before = std::fs::read(&destination).unwrap();
+            assert!(!before.is_empty());
+            let result = command().arg(&database).args(&args).output().unwrap();
+            assert!(!result.status.success(), "{result:?}");
+            assert_eq!(std::fs::read(&destination).unwrap(), before);
+            no_temporary_exports(&temp.0);
+        }
+    }
+
+    fn no_temporary_exports(dir: &std::path::Path) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let name = entry.unwrap().file_name();
+            assert!(
+                !name.to_string_lossy().ends_with(".new"),
+                "left temporary export {name:?}"
+            );
+        }
+    }
 }
 
 #[cfg(unix)]

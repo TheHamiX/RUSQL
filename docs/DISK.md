@@ -133,10 +133,14 @@ short writes, disk-full errors, outcome-unknown retries and process kills
 before, during and repeatedly within recovery. They also cover page-layout,
 identity, generation and frontier corruption, reader-pinned reuse and snapshot
 retention, indexed delete/reinsert tombstone churn, reopen and vacuum
-compaction with temporary-file cleanup. See `tests/wal_crash.rs`,
-`tests/wal_recovery.rs`, `tests/disk_store.rs`, `tests/disk_reclaim.rs` and
-`tests/pager.rs`. Failures are injected through per-instance callbacks;
-production code reads no environment-controlled fault switches.
+compaction with temporary-file cleanup. Migration and export unit tests add
+cross-platform child-process interruptions at every atomic export barrier
+(write, sync, link and directory sync) and every migration marker/publication
+step, plus observer-error cleanup, cancellation cleanup, symlink and sidecar
+overlap rejection. See `tests/wal_crash.rs`, `tests/wal_recovery.rs`,
+`tests/disk_store.rs`, `tests/disk_reclaim.rs`, `tests/pager.rs` and
+`tests/disk_migration.rs`. Failures are injected through per-instance
+callbacks; production code reads no environment-controlled fault switches.
 
 ## Migration and export
 
@@ -155,11 +159,37 @@ SQLite 3 database files. It verifies framing/checksums, streams rows into one
 private root, rebuilds indexes and validates final constraints. Old v2
 identities, exact REAL bits, metadata and acknowledged sequence are preserved.
 Legacy files have no stable identity/transaction sequence, so new identities
-are allocated. A synced `.migration-incomplete` marker prevents opening partial
-destinations; a failed migration preserves the source and requires a new
-destination for retry. `migration::export_legacy` offers streamed legacy text
-when metadata is absent; use the exact portable export when identities or
-metadata must be retained.
+are allocated. Migration normalizes source and destination leaf paths under
+their canonical parents and rejects destinations whose main or sidecar paths
+overlap the source or any source sidecar (`.lock`, `.checkpoint`, `.journal`,
+`.wal`, `.pages*`, `.migration-incomplete`, SQLite `-wal`/`-journal`). Source
+and destination symlinks or nonregular sidecars are rejected by the format and
+freshness checks. A synced `.migration-incomplete` marker is created and
+directory-synced before any destination files; its handle is closed before
+destination creation (required on Windows). After streaming, index rebuild,
+constraint validation and durable commit, marker removal and parent-directory
+sync are the publication decision. Crash before removal leaves the synced
+marker and normal open refuses the partial destination; crash after removal
+leaves a complete destination. A failed destination is retained with its marker
+for diagnosis and retry uses a fresh destination; source files are never
+rewritten and remain readable after failure or interruption.
+`migration::export_legacy` offers streamed legacy text when metadata is absent;
+use the exact portable export when identities or metadata must be retained.
+
+`Database::export`, `migration::export` and `migration::export_legacy` publish
+fresh destinations atomically: a uniquely created sibling temporary file is
+streamed, synced and hard-linked into place, then the parent directory is
+synced; the temporary file is removed on success or ordinary failure. An
+interrupted export leaves either a complete destination or no destination,
+with only an ignored hidden temporary file possibly left by process death.
+Existing destinations, symlinks, reserved source sidecar aliases, cancellation,
+stream errors and disk-full failures preserve the destination and clean the
+temporary file. CLI `--export-csv` and `--dump` file outputs use the same
+create-only publication; `-` still streams to stdout. On Unix each publication
+and marker boundary syncs the parent directory. On Windows the standard library
+cannot sync a directory, so file flushes and NTFS metadata journaling provide
+the ordering fallback; the same paths are exercised on Linux, macOS and Windows
+by the test matrix.
 
 SQLite import is read-only and independently implemented from the published
 SQLite file format. It reads rowid table B-trees, overflow chains and record
@@ -226,6 +256,8 @@ Each CSV record and each SQL statement still obeys `limits.max_sql_bytes`.
 
 CLI equivalents are `--import-csv TABLE PATH`, `--export-csv TABLE PATH`,
 `--dump PATH` and `--restore PATH`; `-` selects stdin/stdout. File exports use
-fresh private files and remove an incomplete output on ordinary failure.
-SQL/CSV interchange retains documented typed values; exact portable `export`
-also retains identity frontiers, metadata, sequence and individual REAL bits.
+fresh destinations and atomic create-only publication with a synced sibling
+temporary file; ordinary failures remove that temporary file and preserve the
+existing destination. SQL/CSV interchange retains documented typed values;
+exact portable `export` also retains identity frontiers, metadata, sequence and
+individual REAL bits.

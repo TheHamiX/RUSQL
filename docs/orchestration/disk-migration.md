@@ -129,6 +129,36 @@ was 7132 kB. Its executable SHA256 is
 binary is retained under `.freebuff/orchestration/disk-migration/` for audit.
 
 
+## Atomic publication hardening — 2026-12-20
+
+Migration and backup publication were audited for fresh-destination atomicity,
+crash safety and cleanup. Source and destination leaf paths are normalized
+under canonical parents; destinations whose main or sidecar paths overlap the
+source or any possible source sidecar are rejected before creating files.
+The `.migration-incomplete` marker's handle is closed before destination
+creation so marker removal works on Windows; marker creation/write failures
+clean up the marker, while after destination creation the documented synced
+marker remains for diagnosis and fresh-destination retry. Marker removal and
+parent-directory sync are the publication decision; a post-removal directory
+sync error reports `OutcomeUnknown`.
+
+`migration::export` and `migration::export_legacy` now publish via a uniquely
+created sibling temporary file that is streamed, synced and hard-linked
+without replacing an existing destination, then directory-synced; ordinary
+errors and cancellation remove the temporary file and preserve the destination.
+CLI `--export-csv`/`--dump` file outputs use the same helper. `save_as` was
+audited against the existing whole-file journal protocol and now has a
+dedicated failure regression preserving both the current database and an
+existing destination with a corrupt journal.
+
+Deterministic private hooks exercise child-process process exits at every export
+create barrier (write, sync, link, directory sync) and every migration marker
+step (creation, write, sync, directory sync, destination creation, import,
+commit, marker removal), plus observer-error cleanup, cancellation cleanup and
+symlink/sidecar overlap rejection. These unit tests run on Linux, macOS and
+Windows; existing legacy/old-v2/RUSQLX1/SQLite migration fixtures continue to
+verify source readability and exact identity/metadata preservation.
+
 ## Independent large-run monitor — 2026-12-12
 
 The initially assigned corrected child PID 33233 and its parent session 85744

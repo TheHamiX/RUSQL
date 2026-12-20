@@ -104,6 +104,55 @@ fn fresh(path: &Path) -> Result<()> {
     }
     Ok(())
 }
+fn normalize_leaf(path: &Path) -> Result<PathBuf> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let parent = parent.canonicalize().map_err(ioerr)?;
+    let name = path.file_name().ok_or_else(|| {
+        Error::new(
+            ErrorKind::NotCommitted,
+            "migration path requires a file name",
+        )
+    })?;
+    Ok(parent.join(name))
+}
+fn reject_overlap(source: &Path, destination: &Path) -> Result<()> {
+    const SOURCE: [&str; 11] = [
+        "",
+        ".lock",
+        ".checkpoint",
+        ".journal",
+        ".wal",
+        ".pages",
+        ".pages.root",
+        ".pages.lock",
+        ".migration-incomplete",
+        "-wal",
+        "-journal",
+    ];
+    const DESTINATION: [&str; 7] = [
+        "",
+        ".lock",
+        ".checkpoint",
+        ".pages",
+        ".pages.root",
+        ".pages.lock",
+        ".migration-incomplete",
+    ];
+    for destination_suffix in DESTINATION {
+        for source_suffix in SOURCE {
+            if side(destination, destination_suffix) == side(source, source_suffix) {
+                return Err(Error::new(
+                    ErrorKind::NotCommitted,
+                    "migration destination overlaps the source or its sidecars",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
 
 struct Input<R> {
     reader: R,
@@ -937,22 +986,56 @@ pub fn ensure_complete(path: &Path) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MigrationStep {
+    MarkerCreated,
+    MarkerWritten,
+    MarkerSynced,
+    MarkerDirSynced,
+    DestinationCreated,
+    Imported,
+    Committed,
+    BeforeMarkerRemove,
+    AfterMarkerRemove,
+    MarkerRemovedSynced,
+}
+
 pub fn migrate(
     source: impl AsRef<Path>,
     destination: impl AsRef<Path>,
     options: Options,
 ) -> Result<Database> {
-    let source = source.as_ref();
-    let destination = destination.as_ref();
-    let _lock = lock_source(source)?;
-    fresh(destination)?;
-    let marker = side(destination, ".migration-incomplete");
+    migrate_with_hook(source, destination, options, &mut |_| Ok(()))
+}
+
+fn migrate_with_hook(
+    source: impl AsRef<Path>,
+    destination: impl AsRef<Path>,
+    options: Options,
+    hook: &mut dyn FnMut(MigrationStep) -> Result<()>,
+) -> Result<Database> {
+    let source = normalize_leaf(source.as_ref())?;
+    let destination = normalize_leaf(destination.as_ref())?;
+    let _lock = lock_source(&source)?;
+    fresh(&destination)?;
+    reject_overlap(&source, &destination)?;
+    let marker = side(&destination, ".migration-incomplete");
     let mut mark = create_private(&marker)?;
-    mark.write_all(b"RUSQL disk migration incomplete\n")
-        .map_err(ioerr)?;
-    mark.sync_all().map_err(ioerr)?;
-    directory_sync(&marker)?;
-    let store = DiskStore::create_new(destination, options.pager_options)?;
+    let marker_result = (|| -> Result<()> {
+        hook(MigrationStep::MarkerCreated)?;
+        mark.write_all(b"RUSQL disk migration incomplete\n")
+            .map_err(ioerr)?;
+        hook(MigrationStep::MarkerWritten)?;
+        mark.sync_all().map_err(ioerr)?;
+        hook(MigrationStep::MarkerSynced)?;
+        directory_sync(&marker)?;
+        hook(MigrationStep::MarkerDirSynced)?;
+        Ok(())
+    })();
+    drop(mark);
+    marker_result?;
+    let store = DiskStore::create_new(&destination, options.pager_options)?;
+    hook(MigrationStep::DestinationCreated)?;
     let mut db = Database {
         shared: Arc::new(Mutex::new(Shared {
             store,
@@ -968,20 +1051,21 @@ pub fn migrate(
     };
     db.begin()?;
     let mut magic = [0; 16];
-    let mut source_file = File::open(source).map_err(ioerr)?;
+    let mut source_file = File::open(&source).map_err(ioerr)?;
     let magic_length = source_file.read(&mut magic).map_err(ioerr)?;
     if magic_length < 6 {
         return Err(corrupt("truncated source header"));
     }
     let sequence = if &magic[..8] == PORTABLE {
-        import_portable(source, db.tx.as_mut().unwrap(), &options)?
+        import_portable(&source, db.tx.as_mut().unwrap(), &options)?
     } else if &magic[..8] == b"RUSQLW2\0" {
-        import_v2(source, db.tx.as_mut().unwrap(), &options)?
+        import_v2(&source, db.tx.as_mut().unwrap(), &options)?
     } else if super::sqlite::is_sqlite(&magic[..magic_length]) {
-        super::sqlite::import(source, &mut db, &options)?
+        super::sqlite::import(&source, &mut db, &options)?
     } else {
-        import_legacy(legacy_source(source)?, db.tx.as_mut().unwrap(), &options)?
+        import_legacy(legacy_source(&source)?, db.tx.as_mut().unwrap(), &options)?
     };
+    hook(MigrationStep::Imported)?;
     if sequence == 0 {
         let tx = db.tx.as_ref().unwrap();
         if !tx.state.catalog.tables.is_empty()
@@ -995,171 +1079,209 @@ pub fn migrate(
             return Err(corrupt("nonempty source has zero commit sequence"));
         }
         db.rollback()?;
-        std::fs::remove_file(&marker).map_err(ioerr)?;
-        directory_sync(&marker)?;
-        return Ok(db);
+    } else {
+        let snapshot = db.snapshot()?;
+        let control = ExecutionControl::new(options.execution_limits, options.cancellation.clone());
+        let empty = Bindings::empty();
+        let bindings = Bindings::Controlled {
+            bindings: &empty,
+            control: &control,
+        };
+        validate(&snapshot, &bindings, db.spill, true)?;
+        let tx = db.tx.as_mut().unwrap();
+        tx.state.commit_seq = sequence;
+        tx.rows.put(
+            vec![Value::Integer(META)],
+            codec::checkpoint(&tx.state, 0, options.max_wal_payload_bytes)?,
+        )?;
+        let tx = db.tx.take().unwrap();
+        let mut shared = db
+            .shared
+            .lock()
+            .map_err(|_| corrupt("migration lock poisoned"))?;
+        shared.store.commit_migration(tx.rows, sequence)?;
+        shared.writer = None;
     }
-    let snapshot = db.snapshot()?;
-    let control = ExecutionControl::new(options.execution_limits, options.cancellation.clone());
-    let empty = Bindings::empty();
-    let bindings = Bindings::Controlled {
-        bindings: &empty,
-        control: &control,
-    };
-    validate(&snapshot, &bindings, db.spill, true)?;
-    let tx = db.tx.as_mut().unwrap();
-    tx.state.commit_seq = sequence;
-    tx.rows.put(
-        vec![Value::Integer(META)],
-        codec::checkpoint(&tx.state, 0, options.max_wal_payload_bytes)?,
-    )?;
-    let tx = db.tx.take().unwrap();
-    let mut shared = db
-        .shared
-        .lock()
-        .map_err(|_| corrupt("migration lock poisoned"))?;
-    shared.store.commit_migration(tx.rows, sequence)?;
-    shared.writer = None;
-    drop(shared);
+    hook(MigrationStep::Committed)?;
+    hook(MigrationStep::BeforeMarkerRemove)?;
     std::fs::remove_file(&marker).map_err(ioerr)?;
-    directory_sync(&marker)?;
+    hook(MigrationStep::AfterMarkerRemove)?;
+    directory_sync(&marker)
+        .map_err(|e| Error::new(ErrorKind::OutcomeUnknown, e.to_string()))?;
+    hook(MigrationStep::MarkerRemovedSynced)?;
     Ok(db)
 }
 
 pub fn export(snapshot: &Snapshot, destination: impl AsRef<Path>) -> Result<()> {
-    let path = destination.as_ref();
-    snapshot.validate_export_path(path)?;
-    let mut file = create_private(path)?;
-    let result = (|| {
-        let control = ExecutionControl::new(
-            snapshot.options.execution_limits,
-            snapshot.options.cancellation.clone(),
-        );
-        control.step(0)?;
-        let mut header = [0; 32];
-        header[..8].copy_from_slice(PORTABLE);
-        header[8..16].copy_from_slice(&snapshot.commit_seq().to_le_bytes());
-        file.write_all(&header).map_err(ioerr)?;
-        let batch = WriteBatch {
-            schema: Some(snapshot.state.schemas()),
-            schema_version: snapshot.state.schema_version,
-            next_table: snapshot.state.next_table,
-            next_column: snapshot.state.next_column,
-            next_row: snapshot.state.next_row,
-            ..Default::default()
-        };
-        let encoded = codec::encode(&batch, snapshot.options.max_wal_payload_bytes)?;
-        // The schema-only encoder ends with three empty counts. Write its prefix,
-        // then stream the exact row and metadata sequences without collecting them.
-        let mut out = Export {
-            file: &mut file,
-            crc: Crc::new(),
-            bytes: 0,
-        };
-        out.raw(&encoded[..encoded.len() - 16])?;
-        let mut count = 0u64;
-        for name in snapshot.state.catalog.tables.keys() {
-            for item in snapshot.scan(name)? {
-                control.step(1)?;
-                item?;
-                count = count
-                    .checked_add(1)
-                    .ok_or_else(|| corrupt("row count overflow"))?;
+    export_with_observer(snapshot, destination, None)
+}
+
+pub(crate) fn export_with_observer(
+    snapshot: &Snapshot,
+    destination: impl AsRef<Path>,
+    observer: Option<&dyn Fn(crate::storage::wal::CreateBarrier) -> io::Result<()>>,
+) -> Result<()> {
+    let path = normalize_leaf(destination.as_ref())?;
+    snapshot.validate_export_path(&path)?;
+    let mut stream_error = None;
+    let result = crate::storage::wal::atomic_create_with(&path, observer, |file| {
+        match write_portable(snapshot, file) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                stream_error = Some(error);
+                Err(io::Error::other("portable export write failed"))
             }
         }
-        out.number(count)?;
-        for (name, identity) in &snapshot.state.identities {
-            for item in snapshot.scan(name)? {
-                control.step(1)?;
-                let (rid, row) = item?;
-                out.number(identity.id.0)?;
-                out.number(rid)?;
-                out.number(row.len() as u64)?;
-                for value in row {
-                    out.value(&value)?;
-                }
-            }
-        }
-        out.number(snapshot.state.metadata.len() as u64)?;
-        for (key, value) in &snapshot.state.metadata {
-            out.blob(key.as_bytes())?;
-            out.raw(&[1])?;
-            out.blob(value)?;
-        }
-        let bytes = out.bytes;
-        let sum = out.crc.finish();
-        file.write_all(b"COMPLETE").map_err(ioerr)?;
-        file.write_all(&sum.to_le_bytes()).map_err(ioerr)?;
-        header[16..24].copy_from_slice(&bytes.to_le_bytes());
-        let sum = crate::storage::wal::checksum(&header[..24]);
-        header[24..28].copy_from_slice(&sum.to_le_bytes());
-        file.seek(SeekFrom::Start(0)).map_err(ioerr)?;
-        file.write_all(&header).map_err(ioerr)?;
-        file.sync_all().map_err(ioerr)?;
-        directory_sync(path)?;
-        Ok(())
-    })();
-    if result.is_err() {
-        drop(file);
-        let _ = std::fs::remove_file(path);
+    });
+    match result {
+        Ok(()) => Ok(()),
+        Err(error) => match stream_error {
+            Some(original) => Err(original),
+            None => Err(Error::from(error)),
+        },
     }
-    result
+}
+
+fn write_portable(snapshot: &Snapshot, file: &mut File) -> Result<()> {
+    let control = ExecutionControl::new(
+        snapshot.options.execution_limits,
+        snapshot.options.cancellation.clone(),
+    );
+    control.step(0)?;
+    let mut header = [0; 32];
+    header[..8].copy_from_slice(PORTABLE);
+    header[8..16].copy_from_slice(&snapshot.commit_seq().to_le_bytes());
+    file.write_all(&header).map_err(ioerr)?;
+    let batch = WriteBatch {
+        schema: Some(snapshot.state.schemas()),
+        schema_version: snapshot.state.schema_version,
+        next_table: snapshot.state.next_table,
+        next_column: snapshot.state.next_column,
+        next_row: snapshot.state.next_row,
+        ..Default::default()
+    };
+    let encoded = codec::encode(&batch, snapshot.options.max_wal_payload_bytes)?;
+    // The schema-only encoder ends with three empty counts. Write its prefix,
+    // then stream the exact row and metadata sequences without collecting them.
+    let mut out = Export {
+        file,
+        crc: Crc::new(),
+        bytes: 0,
+    };
+    out.raw(&encoded[..encoded.len() - 16])?;
+    let mut count = 0u64;
+    for name in snapshot.state.catalog.tables.keys() {
+        for item in snapshot.scan(name)? {
+            control.step(1)?;
+            item?;
+            count = count
+                .checked_add(1)
+                .ok_or_else(|| corrupt("row count overflow"))?;
+        }
+    }
+    out.number(count)?;
+    for (name, identity) in &snapshot.state.identities {
+        for item in snapshot.scan(name)? {
+            control.step(1)?;
+            let (rid, row) = item?;
+            out.number(identity.id.0)?;
+            out.number(rid)?;
+            out.number(row.len() as u64)?;
+            for value in row {
+                out.value(&value)?;
+            }
+        }
+    }
+    out.number(snapshot.state.metadata.len() as u64)?;
+    for (key, value) in &snapshot.state.metadata {
+        out.blob(key.as_bytes())?;
+        out.raw(&[1])?;
+        out.blob(value)?;
+    }
+    let bytes = out.bytes;
+    let sum = out.crc.finish();
+    out.file.write_all(b"COMPLETE").map_err(ioerr)?;
+    out.file.write_all(&sum.to_le_bytes()).map_err(ioerr)?;
+    header[16..24].copy_from_slice(&bytes.to_le_bytes());
+    let sum = crate::storage::wal::checksum(&header[..24]);
+    header[24..28].copy_from_slice(&sum.to_le_bytes());
+    out.file.seek(SeekFrom::Start(0)).map_err(ioerr)?;
+    out.file.write_all(&header).map_err(ioerr)?;
+    Ok(())
 }
 
 /// Compatibility text export. Legacy text has no stable identities or metadata;
 /// metadata is rejected, while a subsequent import assigns fresh identities.
 /// Use `export` for an exact identity-preserving portable snapshot.
 pub fn export_legacy(snapshot: &Snapshot, destination: impl AsRef<Path>) -> Result<()> {
+    export_legacy_with_observer(snapshot, destination, None)
+}
+
+pub(crate) fn export_legacy_with_observer(
+    snapshot: &Snapshot,
+    destination: impl AsRef<Path>,
+    observer: Option<&dyn Fn(crate::storage::wal::CreateBarrier) -> io::Result<()>>,
+) -> Result<()> {
     if !snapshot.state.metadata.is_empty() {
         return Err(Error::new(
             ErrorKind::NotCommitted,
             "legacy export cannot represent metadata",
         ));
     }
-    let path = destination.as_ref();
-    snapshot.validate_export_path(path)?;
-    let mut file = create_private(path)?;
-    let result = (|| {
-        let control = ExecutionControl::new(
-            snapshot.options.execution_limits,
-            snapshot.options.cancellation.clone(),
-        );
-        control.step(0)?;
-        let schema = snapshot.state.catalog.to_storage_string();
-        let mut table = None;
-        for line in schema.lines() {
-            if let Some(encoded) = line.strip_prefix("TABLE\t") {
-                table = Some(match Value::decode(encoded)? {
-                    Value::Text(name) => name,
-                    _ => return Err(corrupt("invalid schema name")),
-                });
+    let path = normalize_leaf(destination.as_ref())?;
+    snapshot.validate_export_path(&path)?;
+    let mut stream_error = None;
+    let result = crate::storage::wal::atomic_create_with(&path, observer, |file| {
+        match write_legacy(snapshot, file) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                stream_error = Some(error);
+                Err(io::Error::other("legacy export write failed"))
             }
-            if line == "ENDTABLE" {
-                let name = table
-                    .take()
-                    .ok_or_else(|| corrupt("invalid schema table"))?;
-                for item in snapshot.scan(&name)? {
-                    control.step(1)?;
-                    let (_, row) = item?;
-                    file.write_all(b"ROW").map_err(ioerr)?;
-                    for value in row {
-                        file.write_all(b"\t").map_err(ioerr)?;
-                        file.write_all(value.encode().as_bytes()).map_err(ioerr)?;
-                    }
-                    file.write_all(b"\n").map_err(ioerr)?;
-                }
-            }
-            writeln!(file, "{line}").map_err(ioerr)?;
         }
-        file.sync_all().map_err(ioerr)?;
-        directory_sync(path)?;
-        Ok(())
-    })();
-    if result.is_err() {
-        drop(file);
-        let _ = std::fs::remove_file(path);
+    });
+    match result {
+        Ok(()) => Ok(()),
+        Err(error) => match stream_error {
+            Some(original) => Err(original),
+            None => Err(Error::from(error)),
+        },
     }
-    result
+}
+
+fn write_legacy(snapshot: &Snapshot, file: &mut File) -> Result<()> {
+    let control = ExecutionControl::new(
+        snapshot.options.execution_limits,
+        snapshot.options.cancellation.clone(),
+    );
+    control.step(0)?;
+    let schema = snapshot.state.catalog.to_storage_string();
+    let mut table = None;
+    for line in schema.lines() {
+        if let Some(encoded) = line.strip_prefix("TABLE\t") {
+            table = Some(match Value::decode(encoded)? {
+                Value::Text(name) => name,
+                _ => return Err(corrupt("invalid schema name")),
+            });
+        }
+        if line == "ENDTABLE" {
+            let name = table
+                .take()
+                .ok_or_else(|| corrupt("invalid schema table"))?;
+            for item in snapshot.scan(&name)? {
+                control.step(1)?;
+                let (_, row) = item?;
+                file.write_all(b"ROW").map_err(ioerr)?;
+                for value in row {
+                    file.write_all(b"\t").map_err(ioerr)?;
+                    file.write_all(value.encode().as_bytes()).map_err(ioerr)?;
+                }
+                file.write_all(b"\n").map_err(ioerr)?;
+            }
+        }
+        writeln!(file, "{line}").map_err(ioerr)?;
+    }
+    Ok(())
 }
 
 struct Export<'a> {
@@ -1205,5 +1327,443 @@ impl Export<'_> {
             }
             Value::Boolean(b) => self.raw(&[5, u8::from(*b)]),
         }
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::wal::CreateBarrier;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    struct Dir(PathBuf);
+
+    impl Dir {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "rusql-migration-unit-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+        fn path(&self, name: &str) -> PathBuf {
+            self.0.join(name)
+        }
+    }
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn disk_source(path: &Path) {
+        let mut db = Database::open(path).unwrap();
+        db.execute_sql("CREATE TABLE t(n INT); INSERT INTO t VALUES(7)")
+            .unwrap();
+    }
+
+    fn legacy_source(path: &Path) {
+        let mut db = crate::db::Database::open(path).unwrap();
+        db.execute_sql("CREATE TABLE t(n INT); INSERT INTO t VALUES(7)")
+            .unwrap();
+    }
+
+    fn row_count(path: &Path) -> Vec<Value> {
+        let db = Database::open(path).unwrap();
+        db.query("SELECT COUNT(*) FROM t")
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+    }
+
+    fn run_child(dir: &Dir, kind: &str, step: &str) {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["migration_crash_child", "--nocapture"])
+            .env("RUSQL_MIGRATION_UNIT_ROOT", &dir.0)
+            .env("RUSQL_MIGRATION_UNIT_KIND", kind)
+            .env("RUSQL_MIGRATION_UNIT_STEP", step)
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(86),
+            "{kind} {step}: {output:?}"
+        );
+    }
+
+    #[test]
+    fn migration_crash_child() {
+        let Ok(root) = std::env::var_os("RUSQL_MIGRATION_UNIT_ROOT") else {
+            return;
+        };
+        let root = PathBuf::from(root);
+        let kind = std::env::var("RUSQL_MIGRATION_UNIT_KIND").unwrap();
+        let step = std::env::var("RUSQL_MIGRATION_UNIT_STEP").unwrap();
+        let source = root.join("source");
+        let destination = root.join("destination");
+        match kind.as_str() {
+            "migrate" => {
+                let mut hook = |observed: MigrationStep| -> Result<()> {
+                    if format!("{observed:?}") == step {
+                        std::process::exit(86);
+                    }
+                    Ok(())
+                };
+                migrate_with_hook(
+                    &source,
+                    &destination,
+                    Database::default_options(),
+                    &mut hook,
+                )
+                .unwrap();
+            }
+            "export" | "export_legacy" => {
+                let db = Database::open(&root.join("db")).unwrap();
+                let snapshot = db.snapshot().unwrap();
+                let observer = |observed: CreateBarrier| -> std::io::Result<()> {
+                    if format!("{observed:?}") == step {
+                        std::process::exit(86);
+                    }
+                    Ok(())
+                };
+                if kind == "export" {
+                    export_with_observer(&snapshot, &destination, Some(&observer)).unwrap();
+                } else {
+                    export_legacy_with_observer(&snapshot, &destination, Some(&observer)).unwrap();
+                }
+            }
+            other => panic!("unknown child kind {other}"),
+        }
+        panic!("barrier was not reached: {kind} {step}");
+    }
+
+    const CREATE_STEPS: [CreateBarrier; 8] = [
+        CreateBarrier::BeforeWrite,
+        CreateBarrier::AfterWrite,
+        CreateBarrier::BeforeSync,
+        CreateBarrier::AfterSync,
+        CreateBarrier::BeforeLink,
+        CreateBarrier::AfterLink,
+        CreateBarrier::BeforeDirectorySync,
+        CreateBarrier::AfterDirectorySync,
+    ];
+    const MIGRATE_STEPS: [MigrationStep; 10] = [
+        MigrationStep::MarkerCreated,
+        MigrationStep::MarkerWritten,
+        MigrationStep::MarkerSynced,
+        MigrationStep::MarkerDirSynced,
+        MigrationStep::DestinationCreated,
+        MigrationStep::Imported,
+        MigrationStep::Committed,
+        MigrationStep::BeforeMarkerRemove,
+        MigrationStep::AfterMarkerRemove,
+        MigrationStep::MarkerRemovedSynced,
+    ];
+
+    fn export_linked(barrier: CreateBarrier) -> bool {
+        matches!(
+            barrier,
+            CreateBarrier::AfterLink
+                | CreateBarrier::BeforeDirectorySync
+                | CreateBarrier::AfterDirectorySync
+        )
+    }
+
+    fn migration_published(step: MigrationStep) -> bool {
+        matches!(
+            step,
+            MigrationStep::AfterMarkerRemove | MigrationStep::MarkerRemovedSynced
+        )
+    }
+
+    fn no_hidden_temp(dir: &Dir) {
+        for entry in std::fs::read_dir(&dir.0).unwrap() {
+            let name = entry.unwrap().file_name();
+            assert!(
+                !name.to_string_lossy().ends_with(".new"),
+                "left temporary file {name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn export_publication_crash_steps_publish_complete_or_nothing() {
+        for kind in ["export", "export_legacy"] {
+            for barrier in CREATE_STEPS {
+                let dir = Dir::new();
+                let db_path = dir.path("db");
+                disk_source(&db_path);
+                let before = std::fs::read(&db_path).unwrap();
+                run_child(&dir, kind, &format!("{barrier:?}"));
+                assert_eq!(std::fs::read(&db_path).unwrap(), before);
+                assert_eq!(row_count(&db_path), vec![Value::Integer(1)]);
+                let destination = dir.path("destination");
+                if export_linked(barrier) {
+                    let restored = dir.path("restored");
+                    migrate(&destination, &restored, Database::default_options()).unwrap();
+                    assert_eq!(row_count(&restored), vec![Value::Integer(1)]);
+                } else {
+                    assert!(!destination.exists(), "{kind} {barrier:?}");
+                    let db = Database::open(&db_path).unwrap();
+                    let snapshot = db.snapshot().unwrap();
+                    if kind == "export" {
+                        export(&snapshot, &destination).unwrap();
+                    } else {
+                        export_legacy(&snapshot, &destination).unwrap();
+                    }
+                    drop(snapshot);
+                    drop(db);
+                    let restored = dir.path("restored");
+                    migrate(&destination, &restored, Database::default_options()).unwrap();
+                    assert_eq!(row_count(&restored), vec![Value::Integer(1)]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn export_errors_cleanup_temporary_files_and_keep_outcome_kind() {
+        for kind in ["export", "export_legacy"] {
+            for barrier in CREATE_STEPS {
+                let dir = Dir::new();
+                let db_path = dir.path("db");
+                disk_source(&db_path);
+                let db = Database::open(&db_path).unwrap();
+                let snapshot = db.snapshot().unwrap();
+                let destination = dir.path("destination");
+                let observer = |observed: CreateBarrier| -> std::io::Result<()> {
+                    if observed == barrier {
+                        Err(std::io::Error::other("injected export failure"))
+                    } else {
+                        Ok(())
+                    }
+                };
+                let result = if kind == "export" {
+                    export_with_observer(&snapshot, &destination, Some(&observer))
+                } else {
+                    export_legacy_with_observer(&snapshot, &destination, Some(&observer))
+                };
+                let error = result.unwrap_err();
+                assert_eq!(
+                    error.kind,
+                    if export_linked(barrier) {
+                        ErrorKind::OutcomeUnknown
+                    } else {
+                        ErrorKind::NotCommitted
+                    },
+                    "{kind} {barrier:?}"
+                );
+                drop(snapshot);
+                drop(db);
+                no_hidden_temp(&dir);
+                if export_linked(barrier) {
+                    let restored = dir.path("restored");
+                    migrate(&destination, &restored, Database::default_options()).unwrap();
+                    assert_eq!(row_count(&restored), vec![Value::Integer(1)]);
+                } else {
+                    assert!(!destination.exists());
+                    let db = Database::open(&db_path).unwrap();
+                    let snapshot = db.snapshot().unwrap();
+                    if kind == "export" {
+                        export(&snapshot, &destination).unwrap();
+                    } else {
+                        export_legacy(&snapshot, &destination).unwrap();
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cancelled_export_cleans_temporary_file() {
+        let dir = Dir::new();
+        let db_path = dir.path("db");
+        disk_source(&db_path);
+        let mut options = Database::default_options();
+        options.cancellation.cancel();
+        let db = Database::open_with_options(&db_path, options).unwrap();
+        let snapshot = db.snapshot().unwrap();
+        let destination = dir.path("destination");
+        assert!(export(&snapshot, &destination).is_err());
+        drop(snapshot);
+        drop(db);
+        assert!(!destination.exists());
+        no_hidden_temp(&dir);
+    }
+
+    #[test]
+    fn migration_crash_at_each_step_preserves_source_and_marker_gate() {
+        for step in MIGRATE_STEPS {
+            let dir = Dir::new();
+            let source = dir.path("source");
+            legacy_source(&source);
+            let before = std::fs::read(&source).unwrap();
+            run_child(&dir, "migrate", &format!("{step:?}"));
+            assert_eq!(std::fs::read(&source).unwrap(), before);
+            drop(crate::db::Database::open(&source).unwrap());
+            let destination = dir.path("destination");
+            let marker = side(&destination, ".migration-incomplete");
+            if migration_published(step) {
+                assert!(!marker.exists(), "{step:?}");
+                assert_eq!(row_count(&destination), vec![Value::Integer(1)]);
+            } else {
+                assert!(marker.exists(), "{step:?}");
+                assert!(Database::open(&destination).is_err(), "{step:?}");
+            }
+            let retry = dir.path("retry");
+            migrate(&source, &retry, Database::default_options()).unwrap();
+            assert_eq!(row_count(&retry), vec![Value::Integer(1)]);
+        }
+    }
+
+    #[test]
+    fn migration_hook_errors_leave_documented_destination_state() {
+        for step in MIGRATE_STEPS {
+            let dir = Dir::new();
+            let source = dir.path("source");
+            legacy_source(&source);
+            let before = std::fs::read(&source).unwrap();
+            let destination = dir.path("destination");
+            let result = migrate_with_hook(
+                &source,
+                &destination,
+                Database::default_options(),
+                &mut |observed| {
+                    if observed == step {
+                        Err(Error::new(
+                            ErrorKind::NotCommitted,
+                            "injected migration failure",
+                        ))
+                    } else {
+                        Ok(())
+                    }
+                },
+            );
+            assert!(result.is_err(), "{step:?}");
+            assert_eq!(std::fs::read(&source).unwrap(), before);
+            let marker = side(&destination, ".migration-incomplete");
+            if migration_published(step) {
+                assert!(!marker.exists(), "{step:?}");
+                assert_eq!(row_count(&destination), vec![Value::Integer(1)]);
+            } else {
+                assert!(marker.exists(), "{step:?}");
+                assert!(Database::open(&destination).is_err(), "{step:?}");
+            }
+            let retry = dir.path("retry");
+            migrate(&source, &retry, Database::default_options()).unwrap();
+            assert_eq!(row_count(&retry), vec![Value::Integer(1)]);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn migration_and_export_reject_symlinks_and_overlapping_sidecars() {
+        use std::os::unix::fs::symlink;
+        let dir = Dir::new();
+        let source = dir.path("source");
+        legacy_source(&source);
+        let before = std::fs::read(&source).unwrap();
+        let overlap = side(&source, ".journal");
+        assert!(migrate(
+            &source,
+            &overlap,
+            Database::default_options()
+        )
+        .is_err());
+        assert!(!overlap.exists());
+        assert_eq!(std::fs::read(&source).unwrap(), before);
+
+        let v2_source = dir.path("v2");
+        {
+            let mut db = crate::v2::MemoryDatabase::open(&v2_source).unwrap();
+            db.execute_sql("CREATE TABLE t(n INT); INSERT INTO t VALUES(7)")
+                .unwrap();
+        }
+        let v2_before = std::fs::read(&v2_source).unwrap();
+        let v2_overlap = side(&v2_source, ".checkpoint");
+        assert!(migrate(
+            &v2_source,
+            &v2_overlap,
+            Database::default_options()
+        )
+        .is_err());
+        assert!(!v2_overlap.exists());
+        assert_eq!(std::fs::read(&v2_source).unwrap(), v2_before);
+        let v2_copy = dir.path("v2-copy");
+        migrate(&v2_source, &v2_copy, Database::default_options()).unwrap();
+        assert_eq!(row_count(&v2_copy), vec![Value::Integer(1)]);
+
+        let keep = dir.path("keep");
+        std::fs::write(&keep, b"keep").unwrap();
+        let destination = dir.path("symlink-destination");
+        symlink(&keep, &destination).unwrap();
+        assert!(migrate(
+            &source,
+            &destination,
+            Database::default_options()
+        )
+        .is_err());
+        assert_eq!(std::fs::read(&keep).unwrap(), b"keep");
+
+        let sidecar_destination = dir.path("symlink-sidecar");
+        let lock = side(&sidecar_destination, ".lock");
+        symlink(&keep, &lock).unwrap();
+        assert!(migrate(
+            &source,
+            &sidecar_destination,
+            Database::default_options()
+        )
+        .is_err());
+        assert_eq!(std::fs::read(&keep).unwrap(), b"keep");
+        assert!(!sidecar_destination.exists());
+
+        let symlink_source = dir.path("symlink-source");
+        legacy_source(&symlink_source);
+        let lock = side(&symlink_source, ".lock");
+        std::fs::remove_file(&lock).unwrap();
+        symlink(&keep, &lock).unwrap();
+        let symlink_source_before = std::fs::read(&symlink_source).unwrap();
+        assert!(migrate(
+            &symlink_source,
+            dir.path("symlink-source-copy"),
+            Database::default_options()
+        )
+        .is_err());
+        assert_eq!(
+            std::fs::read(&symlink_source).unwrap(),
+            symlink_source_before
+        );
+        assert_eq!(std::fs::read(&keep).unwrap(), b"keep");
+
+        let v2_checkpoint = side(&v2_source, ".checkpoint");
+        symlink(&keep, &v2_checkpoint).unwrap();
+        assert!(migrate(
+            &v2_source,
+            dir.path("v2-sidecar-copy"),
+            Database::default_options()
+        )
+        .is_err());
+        assert_eq!(std::fs::read(&keep).unwrap(), b"keep");
+        assert_eq!(std::fs::read(&v2_source).unwrap(), v2_before);
+
+        let db_path = dir.path("disk");
+        disk_source(&db_path);
+        let db = Database::open(&db_path).unwrap();
+        let snapshot = db.snapshot().unwrap();
+        let export_destination = dir.path("export-symlink");
+        symlink(&keep, &export_destination).unwrap();
+        assert!(export(&snapshot, &export_destination).is_err());
+        assert_eq!(std::fs::read(&keep).unwrap(), b"keep");
+        no_hidden_temp(&dir);
     }
 }

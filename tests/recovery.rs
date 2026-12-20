@@ -125,3 +125,30 @@ fn symlinked_journal_is_rejected_without_touching_its_target() {
         .is_err());
     assert_eq!(std::fs::read_to_string(&target).unwrap(), LEGACY);
 }
+
+#[test]
+fn save_as_failure_preserves_current_database_and_existing_destination() {
+    let dir = TempDir::new();
+    let mut db = Database::open(dir.path()).unwrap();
+    db.execute_sql("CREATE TABLE t(n INTEGER); INSERT INTO t VALUES(1)")
+        .unwrap();
+    let original = std::fs::read(dir.path()).unwrap();
+    let target = dir.0.join("copy.db");
+    std::fs::write(&target, b"old destination").unwrap();
+    let journal = dir.0.join("copy.db.journal");
+    std::fs::write(&journal, b"RUSQL\nSTORAGE\t1\t").unwrap();
+    assert!(db.save_as(&target).is_err());
+    assert_eq!(std::fs::read(&target).unwrap(), b"old destination");
+    assert_eq!(std::fs::read(&journal).unwrap(), b"RUSQL\nSTORAGE\t1\t");
+    assert_eq!(std::fs::read(dir.path()).unwrap(), original);
+    db.execute_sql("INSERT INTO t VALUES(2)").unwrap();
+    drop(db);
+    let reopened = Database::open(dir.path()).unwrap();
+    assert_eq!(
+        reopened.execute_sql("SELECT n FROM t ORDER BY n").unwrap(),
+        vec![QueryResult::Select {
+            columns: vec!["n".into()],
+            rows: vec![vec![Value::Integer(1)], vec![Value::Integer(2)]],
+        }]
+    );
+}

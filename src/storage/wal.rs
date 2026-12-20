@@ -772,18 +772,47 @@ pub(crate) fn atomic_replace_with(
     result
 }
 
-/// Publish a new export without replacing a destination created concurrently.
-/// A sibling temporary file is synced before its inode is linked into place.
-pub fn atomic_create(path: &Path, data: &[u8]) -> StorageResult<()> {
+/// Physical boundaries of atomic create-only file publication, for deterministic
+/// interruption tests. Production callers pass no observer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CreateBarrier {
+    BeforeWrite,
+    AfterWrite,
+    BeforeSync,
+    AfterSync,
+    BeforeLink,
+    AfterLink,
+    BeforeDirectorySync,
+    AfterDirectorySync,
+}
+type CreateObserver<'a> = &'a dyn Fn(CreateBarrier) -> io::Result<()>;
+fn observe_create(
+    observer: Option<CreateObserver<'_>>,
+    barrier: CreateBarrier,
+) -> io::Result<()> {
+    if let Some(observe) = observer {
+        observe(barrier)?;
+    }
+    Ok(())
+}
+pub(crate) fn atomic_create_with<F>(
+    path: &Path,
+    observer: Option<CreateObserver<'_>>,
+    write: F,
+) -> StorageResult<()>
+where
+    F: FnOnce(&mut File) -> io::Result<()>,
+{
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let (temp, mut file) = loop {
+    let file_name = path.file_name().ok_or_else(|| {
+        StorageError::new(StorageErrorKind::NotCommitted, "missing filename")
+    })?;
+    let (temp, file) = loop {
         let mut name = std::ffi::OsString::from(".");
-        name.push(path.file_name().ok_or_else(|| {
-            StorageError::new(StorageErrorKind::NotCommitted, "missing filename")
-        })?);
+        name.push(file_name);
         name.push(format!(
             ".{}.{}.new",
             std::process::id(),
@@ -801,16 +830,28 @@ pub fn atomic_create(path: &Path, data: &[u8]) -> StorageResult<()> {
             }
         }
     };
+    let mut file = Some(file);
     let mut published = false;
     let result = (|| -> io::Result<()> {
-        file.write_all(data)?;
-        file.sync_all()?;
-        drop(file);
+        observe_create(observer, CreateBarrier::BeforeWrite)?;
+        let writer = file.as_mut().expect("temporary file is open");
+        write(writer)?;
+        observe_create(observer, CreateBarrier::AfterWrite)?;
+        observe_create(observer, CreateBarrier::BeforeSync)?;
+        writer.sync_all()?;
+        observe_create(observer, CreateBarrier::AfterSync)?;
+        drop(file.take());
+        observe_create(observer, CreateBarrier::BeforeLink)?;
         fs::hard_link(&temp, path)?;
         published = true;
-        sync_directory(parent)
+        observe_create(observer, CreateBarrier::AfterLink)?;
+        observe_create(observer, CreateBarrier::BeforeDirectorySync)?;
+        sync_directory(parent)?;
+        observe_create(observer, CreateBarrier::AfterDirectorySync)?;
+        Ok(())
     })();
-    let _ = fs::remove_file(temp);
+    drop(file);
+    let _ = fs::remove_file(&temp);
     result.map_err(|e| {
         StorageError::new(
             if published {
@@ -821,6 +862,12 @@ pub fn atomic_create(path: &Path, data: &[u8]) -> StorageResult<()> {
             e.to_string(),
         )
     })
+}
+
+/// Publish a new export without replacing a destination created concurrently.
+/// A sibling temporary file is synced before its inode is linked into place.
+pub fn atomic_create(path: &Path, data: &[u8]) -> StorageResult<()> {
+    atomic_create_with(path, None, |file| file.write_all(data))
 }
 
 /// Path sidecars coordinate owners, so Unix hard-link aliases are unsupported.

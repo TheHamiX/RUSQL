@@ -1080,21 +1080,32 @@ fn write_file(
         write(&mut output)?;
         return output.flush().map_err(|e| e.to_string());
     }
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+    let mut write = Some(write);
+    let mut failure = None;
+    let result = crate::storage::wal::atomic_create_with(
+        std::path::Path::new(path),
+        None,
+        |file| {
+            let write = write.take().expect("write callback is called once");
+            let mut output = BufWriter::new(file);
+            let result = write(&mut output)
+                .and_then(|()| output.flush().map_err(|error| error.to_string()));
+            match result {
+                Ok(()) => Ok(()),
+                Err(error) => {
+                    failure = Some(error);
+                    Err(io::Error::other("export write failed"))
+                }
+            }
+        },
+    );
+    match result {
+        Ok(()) => Ok(()),
+        Err(error) => match failure {
+            Some(original) => Err(original),
+            None => Err(error.to_string()),
+        },
     }
-    let file = options.open(path).map_err(|e| e.to_string())?;
-    let mut output = BufWriter::new(file);
-    let result = write(&mut output).and_then(|()| output.flush().map_err(|e| e.to_string()));
-    drop(output);
-    if result.is_err() {
-        let _ = std::fs::remove_file(path);
-    }
-    result
 }
 
 struct Output {
