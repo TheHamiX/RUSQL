@@ -215,6 +215,8 @@ pub(crate) fn compile_index(
     };
     let mut map: BTreeMap<Vec<Value>, Vec<usize>> = BTreeMap::new();
     for (position, row) in table.rows.iter().enumerate() {
+        // Charge index-build work per scanned row before publishing the index.
+        bindings.step(1)?;
         let Some(key) = key_for_row(table, &index, row)? else {
             continue;
         };
