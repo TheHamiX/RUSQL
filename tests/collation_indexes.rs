@@ -723,6 +723,39 @@ fn disk_collated_expression_partial_indexes_persist_and_migrate_layout() {
 }
 
 #[test]
+fn catalog_plain_format_extends_compatibly_for_collations_and_expression_indexes() {
+    use rusql::catalog::Catalog;
+    let legacy = "RUSQL\nTABLE\tt\nCOL\tn\tINTEGER\t0\t0\t0\t-\nIDX\tix\t0\tn\nROW\ti1\nENDTABLE\n";
+    let old = Catalog::from_storage_string(legacy).unwrap();
+    assert_eq!(old.to_storage_string(), legacy);
+
+    let mut catalog = Catalog::default();
+    for statement in parse_statements(
+        "CREATE TABLE t(name TEXT COLLATE NOCASE, v INT);
+         CREATE INDEX ix ON t(lower(name)) WHERE v > 0;
+         INSERT INTO t VALUES ('Alpha',1);",
+    )
+    .unwrap()
+    {
+        rusql::exec::execute_stmt(&mut catalog, statement).unwrap();
+    }
+    let storage = catalog.to_storage_string();
+    assert!(storage.contains("FORMAT\t2"), "{storage}");
+    assert!(storage.contains("IDX2\t"), "{storage}");
+    assert!(storage.contains("\t0\tNOCASE\n"), "{storage}");
+    let loaded = Catalog::from_storage_string(&storage).unwrap();
+    assert_eq!(loaded.to_storage_string(), storage);
+    let table = loaded.get_table("t").unwrap();
+    assert_eq!(table.columns[0].collation, Some(rusql::ast::Collation::NoCase));
+    let index = &table.indexes["ix"];
+    assert!(index.where_clause.is_some());
+    assert!(matches!(
+        &index.keys[0].expr,
+        rusql::ast::Expr::Function { .. }
+    ));
+}
+
+#[test]
 fn collated_and_partial_schema_dump_restore_roundtrip() {
     let mut db = rusql::MemoryDatabase::new();
     db.execute_sql(
