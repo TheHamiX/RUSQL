@@ -388,7 +388,11 @@ fn composite_index_prefix_probes_and_non_final_ranges() {
     .unwrap();
     assert_eq!(
         rows(&mut db, "SELECT c FROM t WHERE a=1 ORDER BY c"),
-        vec![vec![Value::Integer(1)], vec![Value::Integer(3)], vec![Value::Integer(4)]]
+        vec![
+            vec![Value::Integer(1)],
+            vec![Value::Integer(3)],
+            vec![Value::Integer(4)]
+        ]
     );
     assert_eq!(
         rows(&mut db, "SELECT c FROM t WHERE a=1 AND b=2 ORDER BY c"),
