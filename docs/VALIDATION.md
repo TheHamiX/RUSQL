@@ -1,3 +1,41 @@
+# WAL, checkpoint and recovery hardening (2026-12-20)
+
+Commit `ab8d59d` on `main` passed the complete GitHub Actions matrix
+([run 50562112744](https://github.com/TheHamiX/RUSQL/actions/runs/50562112744)):
+
+| Job | Measured result |
+| --- | --- |
+| `msrv` (`cargo +1.89.0 check --all-targets`) | passed |
+| `check (ubuntu-latest)` | passed — fmt, denied-warning Clippy, debug/release all-target tests, doc tests, examples and CLI smoke |
+| `check (macos-latest)` | passed — same steps |
+| `check (windows-latest)` | passed — same steps |
+| `optional (accelerated\|bwtree\|replication\|uring)` | all passed — locked fmt, Clippy, tests, bench check, doc tests and Rust 1.89 checks |
+| `disk-memory` | skipped — manual `workflow_dispatch` 512 MiB/128 MiB acceptance |
+
+The storage layer now has per-instance recovery observers on the WAL, pager
+and disk-store open paths. Deterministic tests in `tests/wal_recovery.rs`,
+`tests/wal_crash.rs` and `tests/disk_store.rs` add:
+
+- WAL decoding rejection of duplicate commit sequences, sequence gaps, every
+  single-byte frame mutation, oversized frames, complete garbage frames, torn
+  tails at every final-frame cut and repeated tail truncation.
+- Checkpoint decoding rejection of every byte flip, truncation prefix, trailing
+  byte, oversized checkpoint and missing checkpoint frontier.
+- Prewrite retryable failures and outcome-unknown commit/checkpoint retries
+  after reopen, choosing the complete old or new root and continuing with a
+  monotonic sequence.
+- Injected `StorageFull` write/sync faults and short writes across WAL append,
+  checkpoint/WAL rotation and pager publication, plus manifest-swap faults that
+  preserve the WAL receipt and re-pin on reopen.
+- Process kills at every WAL recovery truncation boundary, every disk-store
+  recovery boundary (WAL tail, page tail, manifest re-pin and every replace
+  barrier) and repeated crashes during recovery before a final clean recovery.
+
+No file-format bytes or SQL behavior changed; DISK.md and STORAGE.md record the
+protocol and tests.
+
+---
+
 # Current CI matrix verification (2026-12-20)
 
 Commit `681a1583f99fafea9e0da827c2bf751880a376f8` on `main` passed the
