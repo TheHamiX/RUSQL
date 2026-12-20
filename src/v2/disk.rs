@@ -1617,7 +1617,7 @@ fn disk_conflicts(
         let prefix_len = prefix.len();
         for item in tx.rows.scan(Some(prefix.clone()), None) {
             b.step(1)?;
-            let (stored, value) = item.map_err(sql_error)?;
+            let (stored, _) = item.map_err(sql_error)?;
             if stored.len() != prefix_len + 1 || stored[..prefix_len] != prefix[..] {
                 break;
             }
@@ -1625,7 +1625,12 @@ fn disk_conflicts(
             if skip == Some(rid) {
                 continue;
             }
-            let row = decode_row(&value)?;
+            let bytes = tx
+                .rows
+                .get(&row_key(tid, RowId(rid)))
+                .map_err(sql_error)?
+                .ok_or_else(|| sql_error("dangling disk index"))?;
+            let row = decode_row(&bytes)?;
             if crate::conflict::matches(key, candidate, &row) {
                 out.push((index, rid, row));
             }

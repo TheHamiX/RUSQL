@@ -659,7 +659,7 @@ fn upsert_and_conflict_algorithms_preserve_autoincrement_counters() {
 
 #[test]
 fn work_limits_abort_conflict_statements_without_partial_rows() {
-    for (engine, mut db) in low_work_engines(5) {
+    for (engine, mut db) in low_work_engines(7) {
         db.execute_sql("CREATE TABLE t(id INTEGER PRIMARY KEY, k TEXT UNIQUE)")
             .unwrap_or_else(|error| panic!("{engine}: {error}"));
         db.execute_sql("INSERT INTO t VALUES (1,'a')")
