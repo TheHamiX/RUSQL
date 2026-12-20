@@ -330,7 +330,7 @@ fn wal_retries_physical_short_writes_and_fences_write_or_sync_failures() {
         drop(log);
         let (mut log, recovery) = DurableLog::open(&t.file(), 32768).unwrap();
         assert_eq!(recovery.commits[0].payload, b"old");
-        if matches!(fault, Fault::Short | Fault::FullSync(1)) {
+        if matches!(fault, Fault::Short | Fault::Sync(1) | Fault::FullSync(1)) {
             assert_eq!(recovery.commits[1].payload, b"new");
         } else {
             assert_eq!(recovery.commits.len(), 1);
