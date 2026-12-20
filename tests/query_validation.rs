@@ -169,6 +169,8 @@ fn ordinal_ordering_is_resolved_and_empty_ast_index_names_are_rejected() {
             name: String::new(),
             table: "t".into(),
             columns: vec!["n".into()],
+            keys: Vec::new(),
+            where_clause: None,
             unique: false,
             if_not_exists: false,
         })

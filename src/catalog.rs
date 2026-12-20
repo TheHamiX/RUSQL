@@ -3,26 +3,40 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
-use crate::ast::{ColumnDef, Statement, TableConstraint};
+use crate::ast::{Collation, ColumnDef, Statement, TableConstraint};
 use crate::error::{Error, Result};
 use crate::value::{DataType, Row, Value};
 
 const MAGIC: &str = "RUSQL";
 
-/// `(index name, [(row offset, key)])` for rows waiting to be appended.
+/// `(index name, [(row offset, indexed key)])` for rows waiting to be appended.
 type PendingKeys = (String, Vec<(usize, Vec<Value>)>);
 /// `(index name, [(row position, old key, new key)])` for rows being updated.
-type UpdatePlan = (String, Vec<(usize, Vec<Value>, Vec<Value>)>);
+type UpdatePlan = (
+    String,
+    Vec<(usize, Option<Vec<Value>>, Option<Vec<Value>>)>,
+);
 /// Table constraints plus the table they constrain and whether it is temporary.
 type ConstraintEntry<'a> = (String, bool, &'a Table, &'a Vec<TableConstraint>);
 
 #[derive(Debug, Clone)]
+pub struct IndexKey {
+    pub expr: crate::ast::Expr,
+    pub collation: Collation,
+}
+
+#[derive(Debug, Clone)]
 pub struct IndexDef {
     pub name: String,
+    /// Display/plain column names for simple indexes.
     pub columns: Vec<String>,
     pub unique: bool,
-    /// Derived structure: indexed key -> row positions. Rebuilt on mutation.
+    /// Derived structure: normalized indexed key -> row positions.
     pub map: BTreeMap<Vec<Value>, Vec<usize>>,
+    /// Indexed column/expression keys and their effective collations.
+    pub keys: Vec<IndexKey>,
+    /// Partial-index predicate; rows evaluating false/NULL are not indexed.
+    pub where_clause: Option<crate::ast::Expr>,
 }
 
 #[derive(Debug, Clone)]
@@ -215,12 +229,16 @@ impl Table {
             if name.is_empty() || name != &idx.name || !names.insert(name.to_ascii_lowercase()) {
                 return Err(Error::new("empty, inconsistent or duplicate index name"));
             }
-            if idx.columns.is_empty() {
+            if idx.keys.is_empty() && idx.columns.is_empty() {
                 return Err(Error::new("an index needs at least one column"));
             }
-            let positions = resolve_columns(&self.columns, &idx.columns)?;
-            if positions.iter().collect::<HashSet<_>>().len() != positions.len() {
-                return Err(Error::new("duplicate index column"));
+            if !idx.keys.is_empty() {
+                crate::index::validate_index(self, idx)?;
+            } else {
+                let positions = resolve_columns(&self.columns, &idx.columns)?;
+                if positions.iter().collect::<HashSet<_>>().len() != positions.len() {
+                    return Err(Error::new("duplicate index column"));
+                }
             }
         }
         Ok(())
@@ -253,14 +271,14 @@ impl Table {
         for row in &self.rows {
             self.validate_row(row)?;
         }
-        let columns = &self.columns;
         let rows = &self.rows;
         let mut rebuilt = Vec::new();
         for (name, idx) in &self.indexes {
-            let col_idxs = resolve_columns(columns, &idx.columns)?;
             let mut map: BTreeMap<Vec<Value>, Vec<usize>> = BTreeMap::new();
             for (ri, row) in rows.iter().enumerate() {
-                let key: Vec<Value> = col_idxs.iter().map(|&c| row[c].clone()).collect();
+                let Some(key) = crate::index::key_for_row(self, idx, row)? else {
+                    continue;
+                };
                 if idx.unique && !key.iter().any(Value::is_null) && map.contains_key(&key) {
                     return Err(Error::new(format!(
                         "duplicate value violates unique constraint '{name}'"
@@ -286,11 +304,12 @@ impl Table {
         let base = self.rows.len();
         let mut pending: Vec<PendingKeys> = Vec::new();
         for (name, idx) in &self.indexes {
-            let cols = resolve_columns(&self.columns, &idx.columns)?;
             let mut seen: BTreeMap<Vec<Value>, ()> = BTreeMap::new();
             let mut keys = Vec::with_capacity(new_rows.len());
             for (offset, row) in new_rows.iter().enumerate() {
-                let key: Vec<Value> = cols.iter().map(|&c| row[c].clone()).collect();
+                let Some(key) = crate::index::key_for_row(self, idx, row)? else {
+                    continue;
+                };
                 // SQL allows multiple NULLs in a unique index.
                 if idx.unique && !key.iter().any(Value::is_null) {
                     let duplicate =
@@ -379,25 +398,27 @@ impl Table {
         let touched: HashSet<usize> = updates.iter().map(|(pos, _)| *pos).collect();
         let mut plans: Vec<UpdatePlan> = Vec::new();
         for (name, idx) in &self.indexes {
-            let cols = resolve_columns(&self.columns, &idx.columns)?;
             let mut seen: BTreeMap<Vec<Value>, ()> = BTreeMap::new();
             let mut plan = Vec::with_capacity(updates.len());
             for (pos, row) in &updates {
-                let old_key: Vec<Value> =
-                    cols.iter().map(|&c| self.rows[*pos][c].clone()).collect();
-                let new_key: Vec<Value> = cols.iter().map(|&c| row[c].clone()).collect();
-                if idx.unique && !new_key.iter().any(Value::is_null) {
-                    // Rows being updated leave the table, so only untouched
-                    // rows can clash with them.
-                    let clash = idx
-                        .map
-                        .get(&new_key)
-                        .is_some_and(|ps| ps.iter().any(|p| !touched.contains(p)))
-                        || seen.insert(new_key.clone(), ()).is_some();
-                    if clash {
-                        return Err(Error::new(format!(
-                            "duplicate value violates unique constraint '{name}'"
-                        )));
+                let old_key = crate::index::key_for_row(self, idx, &self.rows[*pos])?;
+                let new_key = crate::index::key_for_row(self, idx, row)?;
+                if idx.unique {
+                    if let Some(new_key) = &new_key {
+                        if !new_key.iter().any(Value::is_null) {
+                            // Rows being updated leave the table, so only
+                            // untouched rows can clash with them.
+                            let clash = idx
+                                .map
+                                .get(new_key)
+                                .is_some_and(|ps| ps.iter().any(|p| !touched.contains(p)))
+                                || seen.insert(new_key.clone(), ()).is_some();
+                            if clash {
+                                return Err(Error::new(format!(
+                                    "duplicate value violates unique constraint '{name}'"
+                                )));
+                            }
+                        }
                     }
                 }
                 plan.push((*pos, old_key, new_key));
@@ -411,17 +432,21 @@ impl Table {
                 if old_key == new_key {
                     continue;
                 }
-                let now_empty = match idx.map.get_mut(old_key) {
-                    Some(ps) => {
-                        ps.retain(|p| p != pos);
-                        ps.is_empty()
+                if let Some(old_key) = old_key {
+                    let now_empty = match idx.map.get_mut(old_key) {
+                        Some(ps) => {
+                            ps.retain(|p| p != pos);
+                            ps.is_empty()
+                        }
+                        None => false,
+                    };
+                    if now_empty {
+                        idx.map.remove(old_key);
                     }
-                    None => false,
-                };
-                if now_empty {
-                    idx.map.remove(old_key);
                 }
-                idx.map.entry(new_key.clone()).or_default().push(*pos);
+                if let Some(new_key) = new_key {
+                    idx.map.entry(new_key.clone()).or_default().push(*pos);
+                }
             }
         }
         for (pos, row) in updates {
@@ -730,7 +755,19 @@ impl Catalog {
     /// Tagged text fields encode identifiers, so quoted SQL names
     /// containing tabs, newlines, backslashes or commas roundtrip without loss.
     pub fn to_storage_string(&self) -> String {
+        let format2 = self.tables.values().any(|t| {
+            t.columns.iter().any(|c| c.collation.is_some())
+                || t.indexes.values().any(|idx| {
+                    idx.where_clause.is_some()
+                        || !idx.keys.iter().all(|key| {
+                            matches!(&key.expr, crate::ast::Expr::Column { table: None, .. })
+                        })
+                })
+        });
         let mut s = format!("{MAGIC}\n");
+        if format2 {
+            s.push_str("FORMAT\t2\n");
+        }
         for t in self.tables.values() {
             s.push_str(&format!("TABLE\t{}\n", encode_name(&t.name)));
             for c in &t.columns {
@@ -746,8 +783,12 @@ impl Catalog {
                         .map(Value::encode)
                         .unwrap_or_else(|| "-".to_string())
                 ));
-                if c.autoincrement {
-                    s.push_str("\t1");
+                if c.autoincrement || c.collation.is_some() {
+                    s.push_str(&format!("\t{}", u8::from(c.autoincrement)));
+                }
+                if let Some(collation) = c.collation {
+                    s.push('\t');
+                    s.push_str(collation.name());
                 }
                 s.push('\n');
             }
@@ -755,16 +796,46 @@ impl Catalog {
                 s.push_str(&format!("CONS\t{}\n", Value::Text(clause).encode()));
             }
             for idx in t.indexes.values() {
-                s.push_str(&format!(
-                    "IDX\t{}\t{}",
-                    encode_name(&idx.name),
-                    u8::from(idx.unique)
-                ));
-                for col in &idx.columns {
-                    s.push('\t');
-                    s.push_str(&encode_name(col));
+                let legacy = idx.where_clause.is_none()
+                    && idx.keys.iter().all(|key| {
+                        matches!(
+                            &key.expr,
+                            crate::ast::Expr::Column { table: None, .. }
+                        )
+                    });
+                if legacy {
+                    s.push_str(&format!(
+                        "IDX\t{}\t{}",
+                        encode_name(&idx.name),
+                        u8::from(idx.unique)
+                    ));
+                    for key in &idx.keys {
+                        if let crate::ast::Expr::Column { name, .. } = &key.expr {
+                            s.push('\t');
+                            s.push_str(&encode_name(name));
+                        }
+                    }
+                    s.push('\n');
+                } else {
+                    let where_sql = idx
+                        .where_clause
+                        .as_ref()
+                        .and_then(|expr| crate::render::expr_sql(expr).ok())
+                        .unwrap_or_else(|| "-".to_string());
+                    s.push_str(&format!(
+                        "IDX2\t{}\t{}\t{}",
+                        encode_name(&idx.name),
+                        u8::from(idx.unique),
+                        Value::Text(where_sql).encode()
+                    ));
+                    for key in &idx.keys {
+                        let key_sql = crate::render::expr_sql(&key.expr)
+                            .unwrap_or_else(|_| "NULL".to_string());
+                        s.push('\t');
+                        s.push_str(&Value::Text(key_sql).encode());
+                    }
+                    s.push('\n');
                 }
-                s.push('\n');
             }
             if let Some(value) = self.autoincrement.get(&t.name.to_ascii_lowercase()) {
                 s.push_str(&format!("AUTO\t{value}\n"));
@@ -822,6 +893,17 @@ impl Catalog {
             parts.extend(line.split('\t'));
             let invalid = || Error::new(format!("bad {} record at line {}", parts[0], line_no + 2));
             match parts[0] {
+                "FORMAT" => {
+                    if current.is_some() || parts.len() != 2 {
+                        return Err(invalid());
+                    }
+                    let version: u32 = parts[1]
+                        .parse()
+                        .map_err(|_| Error::new("invalid catalog format version"))?;
+                    if version == 0 || version > 2 {
+                        return Err(Error::new("unsupported catalog format version"));
+                    }
+                }
                 "TABLE" => {
                     if current.is_some() || parts.len() != 2 {
                         return Err(invalid());
@@ -841,9 +923,9 @@ impl Catalog {
                     });
                 }
                 "COL" => {
-                    // Column records carry six base fields plus default, and an
-                    // optional trailing AUTOINCREMENT flag.
-                    if parts.len() != 7 && parts.len() != 8 {
+                    // Seven base fields; optional trailing AUTOINCREMENT flag
+                    // and COLLATE name (9 fields when both are present).
+                    if parts.len() < 7 || parts.len() > 9 {
                         return Err(invalid());
                     }
                     let t = current
@@ -867,10 +949,17 @@ impl Catalog {
                     let not_null = decode_flag(parts[3])?;
                     let primary_key = decode_flag(parts[4])?;
                     let unique = decode_flag(parts[5])?;
-                    let autoincrement = if parts.len() == 8 {
+                    let autoincrement = if parts.len() >= 8 {
                         decode_flag(parts[7])?
                     } else {
                         false
+                    };
+                    let collation = if parts.len() == 9 {
+                        Some(Collation::from_name(parts[8]).ok_or_else(|| {
+                            Error::new(format!("unknown collation: {}", parts[8]))
+                        })?)
+                    } else {
+                        None
                     };
                     if primary_key && !not_null {
                         return Err(Error::new("PRIMARY KEY must be NOT NULL"));
@@ -890,6 +979,7 @@ impl Catalog {
                         unique,
                         default,
                         autoincrement,
+                        collation,
                     });
                 }
                 "CONS" => {
@@ -930,6 +1020,19 @@ impl Catalog {
                         .iter()
                         .map(|s| decode_name(s))
                         .collect::<Result<Vec<_>>>()?;
+                    let keys = columns
+                        .iter()
+                        .map(|column| IndexKey {
+                            expr: crate::ast::Expr::Column {
+                                table: None,
+                                name: column.clone(),
+                            },
+                            collation: t
+                                .column_index(column)
+                                .and_then(|position| t.columns[position].collation)
+                                .unwrap_or_default(),
+                        })
+                        .collect();
                     if t.indexes.keys().any(|n| n.eq_ignore_ascii_case(&name)) {
                         return Err(Error::new(format!("duplicate index: {name}")));
                     }
@@ -940,6 +1043,61 @@ impl Catalog {
                             columns,
                             unique,
                             map: BTreeMap::new(),
+                            keys,
+                            where_clause: None,
+                        },
+                    );
+                }
+                "IDX2" => {
+                    if parts.len() < 5 {
+                        return Err(invalid());
+                    }
+                    let t = current
+                        .as_mut()
+                        .ok_or_else(|| Error::new("IDX2 outside a table"))?;
+                    if t.columns.is_empty() || !t.rows.is_empty() {
+                        return Err(Error::new("index must follow columns and precede rows"));
+                    }
+                    let name = decode_name(parts[1])?;
+                    let unique = decode_flag(parts[2])?;
+                    let where_clause = match Value::decode(parts[3])? {
+                        Value::Text(text) if text == "-" => None,
+                        Value::Text(text) => Some(crate::parser::parse_expression(&text)?),
+                        _ => return Err(Error::new("index predicate must use text encoding")),
+                    };
+                    let mut keys = Vec::with_capacity(parts.len() - 4);
+                    for part in &parts[4..] {
+                        let text = match Value::decode(part)? {
+                            Value::Text(text) => text,
+                            _ => return Err(Error::new("index key must use text encoding")),
+                        };
+                        let expr = crate::parser::parse_expression(&text)?;
+                        let collation = crate::index::collation_for_expression(&expr, t);
+                        keys.push(IndexKey { expr, collation });
+                    }
+                    let columns = keys
+                        .iter()
+                        .map(|key| {
+                            if let crate::ast::Expr::Column { table: None, name } = &key.expr {
+                                name.clone()
+                            } else {
+                                crate::render::expr_sql(&key.expr)
+                                    .unwrap_or_else(|_| "expr".to_string())
+                            }
+                        })
+                        .collect();
+                    if t.indexes.keys().any(|n| n.eq_ignore_ascii_case(&name)) {
+                        return Err(Error::new(format!("duplicate index: {name}")));
+                    }
+                    t.indexes.insert(
+                        name.clone(),
+                        IndexDef {
+                            name,
+                            columns,
+                            unique,
+                            map: BTreeMap::new(),
+                            keys,
+                            where_clause,
                         },
                     );
                 }

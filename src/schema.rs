@@ -100,6 +100,14 @@ fn add_column(table: &mut Table, mut column: ColumnDef) -> Result<()> {
                 columns: vec![column.name.clone()],
                 unique: true,
                 map: BTreeMap::new(),
+                keys: vec![crate::catalog::IndexKey {
+                    expr: crate::ast::Expr::Column {
+                        table: None,
+                        name: column.name.clone(),
+                    },
+                    collation: column.collation.unwrap_or_default(),
+                }],
+                where_clause: None,
             },
         );
     }
@@ -134,6 +142,7 @@ fn rename_column(table: &mut Table, old_name: &str, new_name: &str) -> Result<()
                 *column = new_name.clone();
             }
         }
+        crate::index::rename_column(index, &old_name, &new_name);
     }
     Ok(())
 }
@@ -152,11 +161,13 @@ fn drop_column(table: &mut Table, name: &str) -> Result<()> {
             "cannot drop constrained column '{name}'"
         )));
     }
-    if table
-        .indexes
-        .values()
-        .any(|index| index.columns.iter().any(|c| c.eq_ignore_ascii_case(&name)))
-    {
+    if table.indexes.values().any(|index| {
+        index
+            .columns
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case(&name))
+            || crate::index::index_uses_column(index, &name)
+    }) {
         return Err(Error::new(format!(
             "cannot drop indexed column '{name}'; drop its indexes first"
         )));

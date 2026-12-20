@@ -226,6 +226,8 @@ fn execute_raw(
             name,
             table,
             columns,
+            keys,
+            where_clause,
             unique,
             if_not_exists,
         } => create_index(
@@ -233,6 +235,8 @@ fn execute_raw(
             name.clone(),
             table.clone(),
             columns.clone(),
+            keys.clone(),
+            where_clause.clone(),
             *unique,
             *if_not_exists,
             bindings,
@@ -445,6 +449,14 @@ pub(crate) fn create_table_into(
                 columns: vec![c.name.clone()],
                 unique: true,
                 map: BTreeMap::new(),
+                keys: vec![crate::catalog::IndexKey {
+                    expr: Expr::Column {
+                        table: None,
+                        name: c.name.clone(),
+                    },
+                    collation: c.collation.unwrap_or_default(),
+                }],
+                where_clause: None,
             },
         );
     }
@@ -537,6 +549,7 @@ pub(crate) fn create_table_as(
             unique: false,
             default: None,
             autoincrement: false,
+            collation: None,
         });
     }
     let mut table = Table {
@@ -661,6 +674,7 @@ pub(crate) fn ctas_static_types(
                     found
                 }
                 Expr::Cast { to, .. } => Some(*to),
+                Expr::Collate { expr, .. } => column_type(expr, sources, bindings),
                 Expr::Unary { op, expr } => match op {
                     UnaryOp::Not => Some(crate::value::DataType::Boolean),
                     UnaryOp::Neg | UnaryOp::BitNot => column_type(expr, sources, bindings),
@@ -800,6 +814,14 @@ pub(crate) fn ctas_static_types(
                         value_data_type(bindings.get(parameter.slot).ok()?)
                     }
                     Expr::Cast { to, .. } => Some(*to),
+                    Expr::Collate { expr, .. } => match expr.as_ref() {
+                        Expr::Literal(value) => value_data_type(value),
+                        Expr::Parameter(parameter) => {
+                            value_data_type(bindings.get(parameter.slot).ok()?)
+                        }
+                        Expr::Cast { to, .. } => Some(*to),
+                        _ => None,
+                    },
                     _ => None,
                 })
                 .collect()
@@ -903,11 +925,14 @@ fn drop_table(cat: &mut Catalog, name: String, if_exists: bool) -> Result<QueryR
     Ok(QueryResult::command("DROP TABLE"))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn create_index(
     cat: &mut Catalog,
     name: String,
     table: String,
     columns: Vec<String>,
+    keys: Vec<Expr>,
+    where_clause: Option<Expr>,
     unique: bool,
     if_not_exists: bool,
     bindings: &Bindings<'_>,
@@ -926,37 +951,16 @@ fn create_index(
         }
         return Err(Error::new(format!("index '{name}' already exists")));
     }
-    if columns.is_empty() {
-        return Err(Error::new("an index needs at least one column"));
-    }
-    let col_idxs = resolve_columns(&t.columns, &columns)?;
-    if col_idxs.iter().copied().collect::<HashSet<_>>().len() != col_idxs.len() {
-        return Err(Error::new("duplicate column in index"));
-    }
-    let mut map: BTreeMap<Vec<Value>, Vec<usize>> = BTreeMap::new();
-    for (ri, row) in t.rows.iter().enumerate() {
-        bindings.step(1)?;
-        let key: Vec<Value> = col_idxs.iter().map(|&c| row[c].clone()).collect();
-        map.entry(key).or_default().push(ri);
-    }
-    if unique {
-        for (key, positions) in &map {
-            if positions.len() > 1 && !key.iter().any(|v| v.is_null()) {
-                return Err(Error::new(format!(
-                    "cannot create unique index '{name}': duplicate values exist"
-                )));
-            }
-        }
-    }
-    t.indexes.insert(
-        iname.clone(),
-        IndexDef {
-            name: iname,
-            columns,
-            unique,
-            map,
-        },
-    );
+    let index = crate::index::compile_index(
+        t,
+        &iname,
+        &columns,
+        &keys,
+        unique,
+        where_clause,
+        bindings,
+    )?;
+    t.indexes.insert(iname, index);
     Ok(QueryResult::command("CREATE INDEX"))
 }
 
@@ -1073,19 +1077,34 @@ pub(crate) fn trigger_scope(columns: &[ColumnDef], old: Option<&Row>, new: Optio
         };
         let table: Rc<str> = Rc::from(label);
         for (column, value) in columns.iter().zip(row.iter()) {
-            entries.push((table.clone(), Rc::from(column.name.as_str()), value.clone()));
+            entries.push((
+                table.clone(),
+                Rc::from(column.name.as_str()),
+                value.clone(),
+                column.collation.unwrap_or_default(),
+            ));
         }
     }
     if old.is_none() {
         let table: Rc<str> = Rc::from("old");
         for column in columns {
-            entries.push((table.clone(), Rc::from(column.name.as_str()), Value::Null));
+            entries.push((
+                table.clone(),
+                Rc::from(column.name.as_str()),
+                Value::Null,
+                column.collation.unwrap_or_default(),
+            ));
         }
     }
     if new.is_none() {
         let table: Rc<str> = Rc::from("new");
         for column in columns {
-            entries.push((table.clone(), Rc::from(column.name.as_str()), Value::Null));
+            entries.push((
+                table.clone(),
+                Rc::from(column.name.as_str()),
+                Value::Null,
+                column.collation.unwrap_or_default(),
+            ));
         }
     }
     Scope { entries }
@@ -1305,11 +1324,12 @@ fn insert_rows(
             }
             let mut matches: Vec<(usize, usize)> = Vec::new();
             if !keys.is_empty() {
-                let rows = &cat.get_table(table)?.rows;
+                let table_ref = cat.get_table(table)?;
+                let rows = &table_ref.rows;
                 for (position, existing) in rows.iter().enumerate() {
                     bindings.step(1)?;
                     for (index, key) in keys.iter().enumerate() {
-                        if crate::conflict::matches(key, &row, existing) {
+                        if crate::conflict::matches(table_ref, key, &row, existing)? {
                             matches.push((index, position));
                         }
                     }
@@ -1417,14 +1437,15 @@ fn insert_rows(
                     }
                     let mut duplicate = None;
                     {
-                        let rows = &cat.get_table(table)?.rows;
+                        let table_ref = cat.get_table(table)?;
+                        let rows = &table_ref.rows;
                         for (other_position, other) in rows.iter().enumerate() {
                             if other_position == position {
                                 continue;
                             }
                             bindings.step(1)?;
                             for key in &keys {
-                                if crate::conflict::matches(key, &updated, other) {
+                                if crate::conflict::matches(table_ref, key, &updated, other)? {
                                     duplicate = Some(crate::conflict::unique_error(key));
                                     break;
                                 }
@@ -2069,14 +2090,14 @@ pub(crate) fn values_rows(
     bindings: &Bindings<'_>,
 ) -> Result<QueryResult> {
     let columns = values_schema(rows, bindings)?;
-    let names: Vec<(Rc<str>, Rc<str>)> = columns
+    let names: Vec<ColumnName> = columns
         .iter()
-        .map(|name| (Rc::from(""), Rc::from(name.as_str())))
+        .map(|name| (Rc::from(""), Rc::from(name.as_str()), Collation::Binary))
         .collect();
     let scope = Scope {
         entries: names
             .iter()
-            .map(|(t, c)| (t.clone(), c.clone(), Value::Null))
+            .map(|(t, c, collation)| (t.clone(), c.clone(), Value::Null, *collation))
             .collect(),
     };
     let mut resolved = Vec::with_capacity(order_by.len());
@@ -2114,7 +2135,10 @@ pub(crate) fn values_rows(
         let row_scope = scope_from_row(&names, &values);
         let mut keys = Vec::with_capacity(resolved.len());
         for order in &resolved {
-            keys.push(eval_expr_bound(&order.expr, &row_scope, None, bindings)?);
+            let value = eval_expr_bound(&order.expr, &row_scope, None, bindings)?;
+            keys.push(
+                crate::eval::expression_collation(&order.expr, &row_scope).normalize(value),
+            );
         }
         evaluated.push((keys, values));
     }
@@ -2140,8 +2164,9 @@ pub(crate) fn values_rows(
 
 // ----- SELECT -----
 
-/// One joined row per entry plus the (table, column) layout of the FROM clause.
-type Source = (Vec<Scope>, Vec<(String, String)>);
+/// One joined row per entry plus the (table, column, collation) layout of FROM.
+pub(crate) type ColumnName = (Rc<str>, Rc<str>, Collation);
+type Source = (Vec<Scope>, Vec<(String, String, Collation)>);
 
 pub(crate) struct Proj<'a> {
     pub(crate) expr: Cow<'a, Expr>,
@@ -2171,7 +2196,7 @@ pub(crate) struct SelectPlan<'a> {
     pub(crate) group_by: Vec<Expr>,
     pub(crate) having: Option<Expr>,
     pub(crate) order_by: Vec<OrderBy>,
-    layout: Vec<(String, String)>,
+    layout: Vec<(String, String, Collation)>,
 }
 
 impl SelectPlan<'_> {
@@ -2211,7 +2236,7 @@ pub(crate) fn plan_select<'a>(
     let layout: Vec<_> = binding
         .entries
         .iter()
-        .map(|(t, c, _)| (t.to_string(), c.to_string()))
+        .map(|(t, c, _, collation)| (t.to_string(), c.to_string(), *collation))
         .collect();
     let projections = plan_projections(&sel.projections, &layout)?;
     let names: Vec<String> = projections.iter().map(|p| p.name.clone()).collect();
@@ -2304,7 +2329,7 @@ fn plan_having(
                 let is_source = binding
                     .entries
                     .iter()
-                    .any(|(_, column, _)| column.eq_ignore_ascii_case(name));
+                    .any(|(_, column, _, _)| column.eq_ignore_ascii_case(name));
                 if is_source {
                     return Ok(expr.clone());
                 }
@@ -2342,6 +2367,13 @@ fn plan_having(
             Expr::Cast { expr: inner, to } => Expr::Cast {
                 expr: Box::new(recurse(inner)?),
                 to: *to,
+            },
+            Expr::Collate {
+                expr: inner,
+                collation,
+            } => Expr::Collate {
+                expr: Box::new(recurse(inner)?),
+                collation: *collation,
             },
             Expr::Between {
                 expr: inner,
@@ -2601,7 +2633,12 @@ pub(crate) fn run_select(
             let values = crate::eval::window_column(window, &inputs)?;
             let column: Rc<str> = Rc::from(format!("w{slot}"));
             for (scope, value) in filtered.iter_mut().zip(values) {
-                scope.entries.push((label.clone(), column.clone(), value));
+                scope.entries.push((
+                    label.clone(),
+                    column.clone(),
+                    value,
+                    Collation::Binary,
+                ));
             }
         }
     }
@@ -2618,7 +2655,8 @@ pub(crate) fn run_select(
             for s in filtered {
                 let mut key = Vec::with_capacity(group_by.len());
                 for g in &group_by {
-                    key.push(eval_expr_bound(g, &s, None, bindings)?);
+                    let value = eval_expr_bound(g, &s, None, bindings)?;
+                    key.push(crate::eval::expression_collation(g, &s).normalize(value));
                 }
                 if !groups.contains_key(&key) {
                     execution.check_rows(groups.len().saturating_add(1), "group")?;
@@ -2741,21 +2779,23 @@ fn order_value(
 ) -> Result<Value> {
     if let Expr::Column { table: None, name } = expr {
         if let Some(pos) = names.iter().position(|n| n.eq_ignore_ascii_case(name)) {
-            return Ok(row.values[pos].clone());
+            let collation = crate::eval::expression_collation(expr, &row.scope);
+            return Ok(collation.normalize(row.values[pos].clone()));
         }
     }
-    eval_expr_bound(expr, &row.scope, row.group.as_deref(), bindings)
+    let value = eval_expr_bound(expr, &row.scope, row.group.as_deref(), bindings)?;
+    Ok(crate::eval::expression_collation(expr, &row.scope).normalize(value))
 }
 
 fn plan_projections<'a>(
     items: &'a [SelectItem],
-    layout: &[(String, String)],
+    layout: &[(String, String, Collation)],
 ) -> Result<Vec<Proj<'a>>> {
     let mut out = Vec::new();
     for item in items {
         match item {
             SelectItem::Star => {
-                for (t, c) in layout {
+                for (t, c, _) in layout {
                     out.push(Proj {
                         expr: Cow::Owned(Expr::Column {
                             table: Some(t.clone()),
@@ -2767,7 +2807,7 @@ fn plan_projections<'a>(
             }
             SelectItem::QualifiedStar(t) => {
                 let mut found = false;
-                for (lt, c) in layout {
+                for (lt, c, _) in layout {
                     if crate::eval::table_label_matches(lt, t) {
                         found = true;
                         out.push(Proj {
@@ -2817,11 +2857,17 @@ pub(crate) fn expr_name(expr: &Expr) -> String {
 }
 
 /// Table and column names for one source, shared by every row scope.
-pub(crate) fn column_names(label: &str, columns: &[ColumnDef]) -> Vec<(Rc<str>, Rc<str>)> {
+pub(crate) fn column_names(label: &str, columns: &[ColumnDef]) -> Vec<ColumnName> {
     let label: Rc<str> = Rc::from(label);
     columns
         .iter()
-        .map(|c| (label.clone(), Rc::from(c.name.as_str())))
+        .map(|c| {
+            (
+                label.clone(),
+                Rc::from(c.name.as_str()),
+                c.collation.unwrap_or_default(),
+            )
+        })
         .collect()
 }
 
@@ -2839,10 +2885,17 @@ fn equi_join_keys(
     on: Option<&Expr>,
     left_label: &str,
     right_label: &str,
-    base_names: &[(Rc<str>, Rc<str>)],
+    base_names: &[ColumnName],
     right_columns: &[ColumnDef],
 ) -> Option<(Vec<usize>, Vec<usize>)> {
     let on = on?;
+    if base_names.iter().any(|(_, _, c)| !c.is_binary())
+        || right_columns
+            .iter()
+            .any(|c| !c.collation.unwrap_or_default().is_binary())
+    {
+        return None;
+    }
     let mut left_keys = Vec::new();
     let mut right_keys = Vec::new();
     let mut ok = true;
@@ -2851,7 +2904,7 @@ fn equi_join_keys(
         expr: &Expr,
         left_label: &str,
         right_label: &str,
-        base_names: &[(Rc<str>, Rc<str>)],
+        base_names: &[ColumnName],
         right_columns: &[ColumnDef],
         left_keys: &mut Vec<usize>,
         right_keys: &mut Vec<usize>,
@@ -2943,7 +2996,7 @@ fn equi_join_keys(
 fn resolve_left_join_col(
     expr: &Expr,
     label: &str,
-    columns: &[(Rc<str>, Rc<str>)],
+    columns: &[ColumnName],
 ) -> Option<usize> {
     let Expr::Column { table, name } = expr else {
         return None;
@@ -2955,7 +3008,7 @@ fn resolve_left_join_col(
     }
     let mut idx = None;
     let mut count = 0usize;
-    for (i, (_, c)) in columns.iter().enumerate() {
+    for (i, (_, c, _)) in columns.iter().enumerate() {
         if c.eq_ignore_ascii_case(name) {
             idx = Some(i);
             count += 1;
@@ -2992,21 +3045,28 @@ fn resolve_right_join_col(expr: &Expr, label: &str, columns: &[ColumnDef]) -> Op
     }
 }
 
-pub(crate) fn scope_from_row(names: &[(Rc<str>, Rc<str>)], row: &Row) -> Scope {
+pub(crate) fn scope_from_row(names: &[ColumnName], row: &Row) -> Scope {
     Scope {
         entries: names
             .iter()
             .zip(row)
-            .map(|((t, c), v)| (t.clone(), c.clone(), v.clone()))
+            .map(|((t, c, collation), v)| (t.clone(), c.clone(), v.clone(), *collation))
             .collect(),
     }
 }
 
-fn null_scope(layout: &[(String, String)]) -> Scope {
+fn null_scope(layout: &[(String, String, Collation)]) -> Scope {
     Scope {
         entries: layout
             .iter()
-            .map(|(t, c)| (Rc::from(t.as_str()), Rc::from(c.as_str()), Value::Null))
+            .map(|(t, c, collation)| {
+                (
+                    Rc::from(t.as_str()),
+                    Rc::from(c.as_str()),
+                    Value::Null,
+                    *collation,
+                )
+            })
             .collect(),
     }
 }
@@ -3032,188 +3092,97 @@ fn build_initial_source(
 }
 
 /// Candidate lookup only: callers always evaluate the complete predicate.
-/// Conjunctions can use composite equality indexes or any usable sub-index;
-/// disjunctions use an index only when both branches provide candidates.
 pub(crate) fn lookup_index(
     table: &Table,
     label: &str,
     where_clause: &Option<Expr>,
     bindings: &Bindings<'_>,
 ) -> Option<Vec<usize>> {
-    lookup_candidates(table, label, where_clause.as_ref()?, bindings)
-}
-
-fn equality_terms(
-    expr: &Expr,
-    label: &str,
-    terms: &mut Vec<(String, Value)>,
-    bindings: &Bindings<'_>,
-) {
-    if let Expr::Binary { left, op, right } = expr {
-        if *op == BinaryOp::And {
-            equality_terms(left, label, terms, bindings);
-            equality_terms(right, label, terms, bindings);
-        } else if *op == BinaryOp::Eq {
-            for (column, value) in [
-                (left.as_ref(), right.as_ref()),
-                (right.as_ref(), left.as_ref()),
-            ] {
-                if let Expr::Column { table, name } = column {
-                    if table.as_ref().is_none_or(|t| t.eq_ignore_ascii_case(label)) {
-                        if let Some(v) = constant_value(value, bindings) {
-                            terms.push((name.clone(), v));
-                        }
-                    }
+    let predicate = where_clause.as_ref()?;
+    let plan = crate::v2::plan::plan_table_indexes(
+        table,
+        &[label.to_string()],
+        true,
+        Some(predicate),
+        bindings,
+    );
+    let safe = |index: &crate::catalog::IndexDef| {
+        index
+            .where_clause
+            .as_ref()
+            .is_none_or(|where_clause| crate::index::predicate_implies(predicate, where_clause))
+    };
+    match plan {
+        crate::v2::plan::AccessPlan::Scan => None,
+        crate::v2::plan::AccessPlan::Probe { columns, key } => {
+            for index in table.indexes.values() {
+                if index.columns.len() >= columns.len()
+                    && index.columns[..columns.len()]
+                        .iter()
+                        .zip(&columns)
+                        .all(|(left, right)| left.eq_ignore_ascii_case(right))
+                    && safe(index)
+                {
+                    let mut positions = index.map.get(&key).cloned().unwrap_or_default();
+                    positions.sort_unstable();
+                    positions.dedup();
+                    return Some(positions);
                 }
             }
+            None
         }
-    }
-}
-
-/// Constant operand of a comparison: a literal or a bound parameter.
-fn constant_value(expr: &Expr, bindings: &Bindings<'_>) -> Option<Value> {
-    match expr {
-        Expr::Literal(v) => Some(v.clone()),
-        Expr::Parameter(p) => bindings.get(p.slot).ok().cloned(),
-        _ => None,
-    }
-}
-
-/// Mirror a comparison so the indexed column is always the left operand.
-/// Other operators pass through and are rejected by `range_term`.
-fn flipped(op: BinaryOp) -> BinaryOp {
-    match op {
-        BinaryOp::Lt => BinaryOp::Gt,
-        BinaryOp::LtEq => BinaryOp::GtEq,
-        BinaryOp::Gt => BinaryOp::Lt,
-        BinaryOp::GtEq => BinaryOp::LtEq,
-        other => other,
-    }
-}
-
-/// `column <op> constant` (in either operand order) for the range operators.
-fn range_term(
-    expr: &Expr,
-    label: &str,
-    bindings: &Bindings<'_>,
-) -> Option<(String, BinaryOp, Value)> {
-    let Expr::Binary { left, op, right } = expr else {
-        return None;
-    };
-    let column_of = |e: &Expr| match e {
-        Expr::Column { table, name }
-            if table.as_ref().is_none_or(|t| t.eq_ignore_ascii_case(label)) =>
-        {
-            Some(name.clone())
-        }
-        _ => None,
-    };
-    let (column, op, bound) = match (column_of(left), column_of(right)) {
-        (Some(column), None) => (column, *op, right.as_ref()),
-        (None, Some(column)) => (column, flipped(*op), left.as_ref()),
-        _ => return None,
-    };
-    if !matches!(
-        op,
-        BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq
-    ) {
-        return None;
-    }
-    Some((column, op, constant_value(bound, bindings)?))
-}
-
-/// Key range of one comparison in the index's `Value` order, which is also the
-/// order SQL comparisons use, so the range holds a superset of matching keys.
-fn range_bounds(value: &Value, op: BinaryOp) -> (Bound<Vec<Value>>, Bound<Vec<Value>>) {
-    let key = vec![value.clone()];
-    match op {
-        BinaryOp::Lt => (Bound::Unbounded, Bound::Excluded(key)),
-        BinaryOp::LtEq => (Bound::Unbounded, Bound::Included(key)),
-        BinaryOp::Gt => (Bound::Excluded(key), Bound::Unbounded),
-        _ => (Bound::Included(key), Bound::Unbounded),
-    }
-}
-
-fn lookup_candidates(
-    table: &Table,
-    label: &str,
-    expr: &Expr,
-    bindings: &Bindings<'_>,
-) -> Option<Vec<usize>> {
-    let mut terms = Vec::new();
-    equality_terms(expr, label, &mut terms, bindings);
-    if terms.iter().any(|(_, value)| value.is_null()) {
-        return Some(Vec::new());
-    }
-    let mut best: Option<Vec<usize>> = None;
-    for idx in table.indexes.values() {
-        if idx.columns.is_empty() {
-            continue;
-        }
-        let key: Option<Vec<Value>> = idx
-            .columns
-            .iter()
-            .map(|column| {
-                terms
-                    .iter()
-                    .find(|(name, _)| name.eq_ignore_ascii_case(column))
-                    .map(|(_, v)| v.clone())
-            })
-            .collect();
-        if let Some(key) = key {
-            let mut positions = idx.map.get(&key).cloned().unwrap_or_default();
-            positions.sort_unstable();
-            positions.dedup();
-            if best.as_ref().is_none_or(|old| positions.len() < old.len()) {
-                best = Some(positions);
+        crate::v2::plan::AccessPlan::Range {
+            columns,
+            key,
+            range_column,
+            lower,
+            upper,
+        } => {
+            let start = match lower {
+                Some((value, inclusive)) => {
+                    let mut bound = key.clone();
+                    bound.push(value);
+                    if inclusive {
+                        Bound::Included(bound)
+                    } else {
+                        Bound::Excluded(bound)
+                    }
+                }
+                None => Bound::Unbounded,
+            };
+            let end = match upper {
+                Some((value, inclusive)) => {
+                    let mut bound = key.clone();
+                    bound.push(value);
+                    if inclusive {
+                        Bound::Included(bound)
+                    } else {
+                        Bound::Excluded(bound)
+                    }
+                }
+                None => Bound::Unbounded,
+            };
+            for index in table.indexes.values() {
+                if index.columns.len() > columns.len()
+                    && index.columns[..columns.len()]
+                        .iter()
+                        .zip(&columns)
+                        .all(|(left, right)| left.eq_ignore_ascii_case(right))
+                    && index.columns[columns.len()].eq_ignore_ascii_case(&range_column)
+                    && safe(index)
+                {
+                    let mut positions: Vec<usize> = index
+                        .map
+                        .range((start.clone(), end.clone()))
+                        .flat_map(|(_, positions)| positions.iter().copied())
+                        .collect();
+                    positions.sort_unstable();
+                    positions.dedup();
+                    return Some(positions);
+                }
             }
+            None
         }
-    }
-    if best.is_some() {
-        return best;
-    }
-    // A single-column index can also restrict a range predicate to its keys.
-    if let Some((column, op, value)) = range_term(expr, label, bindings) {
-        // Every comparison with NULL is unknown, so no row can match.
-        if value.is_null() {
-            return Some(Vec::new());
-        }
-        for idx in table.indexes.values() {
-            if idx.columns.len() != 1 || !idx.columns[0].eq_ignore_ascii_case(&column) {
-                continue;
-            }
-            let mut positions: Vec<usize> = idx
-                .map
-                .range(range_bounds(&value, op))
-                .flat_map(|(_, positions)| positions.iter().copied())
-                .collect();
-            positions.sort_unstable();
-            positions.dedup();
-            // Every index on this column holds the same keys, so one is enough.
-            return Some(positions);
-        }
-    }
-    if let Expr::Binary { left, op, right } = expr {
-        match op {
-            BinaryOp::And => match (
-                lookup_candidates(table, label, left, bindings),
-                lookup_candidates(table, label, right, bindings),
-            ) {
-                (Some(a), Some(b)) => Some(if a.len() <= b.len() { a } else { b }),
-                (Some(a), None) | (None, Some(a)) => Some(a),
-                _ => None,
-            },
-            BinaryOp::Or => {
-                let mut positions = lookup_candidates(table, label, left, bindings)?;
-                positions.extend(lookup_candidates(table, label, right, bindings)?);
-                positions.sort_unstable();
-                positions.dedup();
-                Some(positions)
-            }
-            _ => None,
-        }
-    } else {
-        None
     }
 }
 
@@ -3237,10 +3206,16 @@ fn build_source(
     });
     budget.check_rows(candidate_count)?;
     let base_label = crate::query::table_label(&tr.name, &tr.alias);
-    let mut layout: Vec<(String, String)> = base
+    let mut layout: Vec<(String, String, Collation)> = base
         .columns
         .iter()
-        .map(|c| (base_label.clone(), c.name.clone()))
+        .map(|c| {
+            (
+                base_label.clone(),
+                c.name.clone(),
+                c.collation.unwrap_or_default(),
+            )
+        })
         .collect();
     let base_names = column_names(&base_label, &base.columns);
     let mut scopes: Vec<Scope> = Vec::with_capacity(candidate_count);
@@ -3279,22 +3254,29 @@ fn build_source(
         let left_scope = Scope {
             entries: layout
                 .iter()
-                .map(|(t, c)| (Rc::from(t.as_str()), Rc::from(c.as_str()), Value::Null))
+                .map(|(t, c, collation)| {
+                    (
+                        Rc::from(t.as_str()),
+                        Rc::from(c.as_str()),
+                        Value::Null,
+                        *collation,
+                    )
+                })
                 .collect(),
         };
         let on = validate::join_condition(join, &left_scope, right, &rlabel)?;
         for c in &right.columns {
-            layout.push((rlabel.clone(), c.name.clone()));
+            layout.push((
+                rlabel.clone(),
+                c.name.clone(),
+                c.collation.unwrap_or_default(),
+            ));
         }
         if scopes.is_empty() {
             continue;
         }
         let rlabel: Rc<str> = Rc::from(rlabel.as_str());
-        let right_names: Vec<Rc<str>> = right
-            .columns
-            .iter()
-            .map(|c| Rc::from(c.name.as_str()))
-            .collect();
+        let right_names = column_names(&rlabel, &right.columns);
         let right_bytes: Vec<usize> = right.rows.iter().map(row_bytes).collect();
         let left_label = crate::query::table_label(&tr.name, &tr.alias);
         let equi = equi_join_keys(
@@ -3355,10 +3337,13 @@ fn build_source(
                             let rbytes = right_bytes[ri];
                             budget.check_row_push(next.len())?;
                             let mut combined = left.clone();
-                            for (name, v) in right_names.iter().zip(rrow.iter()) {
-                                combined
-                                    .entries
-                                    .push((rlabel.clone(), name.clone(), v.clone()));
+                            for ((_, name, collation), v) in right_names.iter().zip(rrow.iter()) {
+                                combined.entries.push((
+                                    rlabel.clone(),
+                                    name.clone(),
+                                    v.clone(),
+                                    *collation,
+                                ));
                             }
                             let bytes = left_bytes.saturating_add(rbytes);
                             budget.charge_bytes(&mut used, bytes)?;
@@ -3372,10 +3357,13 @@ fn build_source(
                     budget.check_row_push(next.len())?;
                     budget.charge_bytes(&mut used, left_bytes)?;
                     let mut combined = left.clone();
-                    for name in &right_names {
-                        combined
-                            .entries
-                            .push((rlabel.clone(), name.clone(), Value::Null));
+                    for (_, name, collation) in &right_names {
+                        combined.entries.push((
+                            rlabel.clone(),
+                            name.clone(),
+                            Value::Null,
+                            *collation,
+                        ));
                     }
                     next_bytes.push(left_bytes);
                     next.push(combined);
@@ -3389,10 +3377,13 @@ fn build_source(
                     bindings.step(1)?;
                     budget.take_join_pair()?;
                     let mut combined = left.clone();
-                    for (name, v) in right_names.iter().zip(rrow.iter()) {
-                        combined
-                            .entries
-                            .push((rlabel.clone(), name.clone(), v.clone()));
+                    for ((_, name, collation), v) in right_names.iter().zip(rrow.iter()) {
+                        combined.entries.push((
+                            rlabel.clone(),
+                            name.clone(),
+                            v.clone(),
+                            *collation,
+                        ));
                     }
                     let keep = match &on {
                         Some(e) => sql_truthy(&eval_expr_bound(e, &combined, None, bindings)?)?,
@@ -3411,10 +3402,13 @@ fn build_source(
                     budget.check_row_push(next.len())?;
                     budget.charge_bytes(&mut used, left_bytes)?;
                     let mut combined = left.clone();
-                    for name in &right_names {
-                        combined
-                            .entries
-                            .push((rlabel.clone(), name.clone(), Value::Null));
+                    for (_, name, collation) in &right_names {
+                        combined.entries.push((
+                            rlabel.clone(),
+                            name.clone(),
+                            Value::Null,
+                            *collation,
+                        ));
                     }
                     next_bytes.push(left_bytes);
                     next.push(combined);

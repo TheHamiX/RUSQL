@@ -66,7 +66,12 @@ pub enum Statement {
     CreateIndex {
         name: String,
         table: String,
+        /// Plain column names when the indexed keys are simple columns.
         columns: Vec<String>,
+        /// Indexed expressions, in key order (empty for legacy AST callers).
+        keys: Vec<Expr>,
+        /// Optional partial-index predicate.
+        where_clause: Option<Expr>,
         unique: bool,
         if_not_exists: bool,
     },
@@ -164,6 +169,31 @@ pub enum AlterTableAction {
     DropConstraint(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Collation {
+    #[default]
+    Binary,
+    NoCase,
+    RTrim,
+}
+impl Collation {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.to_ascii_lowercase().as_str() {
+            "binary" => Some(Self::Binary),
+            "nocase" => Some(Self::NoCase),
+            "rtrim" => Some(Self::RTrim),
+            _ => None,
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Binary => "BINARY",
+            Self::NoCase => "NOCASE",
+            Self::RTrim => "RTRIM",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ColumnDef {
     pub name: String,
@@ -175,6 +205,8 @@ pub struct ColumnDef {
     /// `INTEGER PRIMARY KEY AUTOINCREMENT`: omitted/NULL keys take a fresh
     /// counter value that is never reused.
     pub autoincrement: bool,
+    /// Optional declared column collation (`None` means default BINARY).
+    pub collation: Option<Collation>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -417,6 +449,11 @@ pub enum Expr {
     Cast {
         expr: Box<Expr>,
         to: DataType,
+    },
+    /// Postfix `COLLATE name`: changes comparison/order collation only.
+    Collate {
+        expr: Box<Expr>,
+        collation: Collation,
     },
 }
 

@@ -1,6 +1,6 @@
 //! Read-only PRAGMA introspection over a catalog.
 
-use crate::ast::{ForeignKeyAction, TableConstraint};
+use crate::ast::{Expr, ForeignKeyAction, TableConstraint};
 use crate::catalog::Catalog;
 use crate::error::{Error, Result};
 use crate::value::Value;
@@ -247,16 +247,22 @@ pub(crate) fn rows(
             'outer: for table in cat.tables.values().chain(cat.temp.tables.values()) {
                 for index in table.indexes.values() {
                     if index.name.eq_ignore_ascii_case(wanted) {
-                        for (seqno, column) in index.columns.iter().enumerate() {
-                            let cid = table
-                                .columns
-                                .iter()
-                                .position(|c| c.name.eq_ignore_ascii_case(column))
-                                .map_or(-1, |position| position as i64);
+                        for (seqno, key) in index.keys.iter().enumerate() {
+                            let (cid, name) = match &key.expr {
+                                Expr::Column { table: None, name } => (
+                                    table
+                                        .columns
+                                        .iter()
+                                        .position(|c| c.name.eq_ignore_ascii_case(name))
+                                        .map_or(-1, |position| position as i64),
+                                    Value::Text(name.clone()),
+                                ),
+                                _ => (-2, Value::Null),
+                            };
                             rows.push(vec![
                                 Value::Integer(seqno as i64),
                                 Value::Integer(cid),
-                                Value::Text(column.clone()),
+                                name,
                             ]);
                         }
                         break 'outer;

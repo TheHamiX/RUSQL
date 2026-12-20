@@ -31,8 +31,10 @@ pub mod sqlite;
 const META: i64 = 0;
 const DATA: i64 = 1;
 const INDEX: i64 = 2;
-/// Page-store marker for the ordered multi-column index key layout.
-const INDEX_LAYOUT: &[u8] = b"2";
+/// Page-store marker for the collated expression/partial index key layout.
+/// Layout "2" files remain readable (probed by scan) and are rebuilt as "3" on
+/// their first write; older unmarked hash-layout files keep their scan path.
+const INDEX_LAYOUT: &[u8] = b"3";
 fn layout_marker() -> Vec<Value> {
     // Separate keyspace above META/DATA/INDEX keys.
     vec![Value::Integer(3)]
@@ -399,17 +401,20 @@ impl DiskRead for Snapshot {
         }
         let lookup = Self::main_name(name);
         let table = self.state.catalog.get_table(name)?;
-        let definitions = index_definitions(&self.state.catalog, table);
-        let legacy = self
-            .pages
-            .get(&layout_marker())
-            .map_err(sql_error)?
-            .as_deref()
-            != Some(INDEX_LAYOUT);
+        let definitions = super::plan::index_definitions(&self.state.catalog, table);
+        let marker = self.pages.get(&layout_marker()).map_err(sql_error)?;
+        let old_hash = marker.is_none();
+        if marker.as_deref() != Some(INDEX_LAYOUT) && !old_hash {
+            // Older ordered layouts remain readable through full scans and
+            // upgrade on first write.
+            return Ok(None);
+        }
         let Some((index, candidate)) = definitions.iter().enumerate().find(|(_, candidate)| {
-            candidate.len() >= columns.len()
-                && (!legacy || candidate.len() == columns.len())
+            candidate.columns.len() >= columns.len()
+                && (!old_hash || candidate.columns.len() == columns.len())
+                && candidate.columns.len() == candidate.keys.len()
                 && candidate
+                    .columns
                     .iter()
                     .zip(columns)
                     .all(|(a, b)| a.eq_ignore_ascii_case(b))
@@ -417,7 +422,7 @@ impl DiskRead for Snapshot {
             return Ok(None);
         };
         let tid = table_id(&self.state, &lookup)?;
-        if legacy {
+        if old_hash {
             let positions = resolve_columns(&table.columns, columns)?;
             let mut prefix = legacy_index_key(tid, index, RowId(0), wanted);
             prefix.pop();
@@ -451,7 +456,7 @@ impl DiskRead for Snapshot {
         // Ordered layout: keys are [INDEX, table, index, key..., rowid], so a
         // leading column prefix is a contiguous range in Value order.
         let prefix_len = 3 + wanted.len();
-        let expected_len = 3 + candidate.len() + 1;
+        let expected_len = 3 + candidate.keys.len() + 1;
         let prefix = index_prefix(tid, index, wanted);
         let cursor = self.pages.scan(Some(prefix.clone()), None);
         let pages = self.pages.clone();
@@ -509,14 +514,15 @@ impl DiskRead for Snapshot {
         }
         let lookup = Self::main_name(name);
         let table = self.state.catalog.get_table(name)?;
-        let definitions = index_definitions(&self.state.catalog, table);
+        let definitions = super::plan::index_definitions(&self.state.catalog, table);
         let Some((index, _candidate)) = definitions.iter().enumerate().find(|(_, candidate)| {
-            candidate.len() > columns.len()
-                && candidate[..columns.len()]
+            candidate.columns.len() > columns.len()
+                && candidate.columns.len() == candidate.keys.len()
+                && candidate.columns[..columns.len()]
                     .iter()
                     .zip(columns)
                     .all(|(a, b)| a.eq_ignore_ascii_case(b))
-                && candidate[columns.len()].eq_ignore_ascii_case(range_column)
+                && candidate.columns[columns.len()].eq_ignore_ascii_case(range_column)
         }) else {
             return Ok(None);
         };
@@ -1516,21 +1522,35 @@ fn put_row(
         .map(|(n, _)| n.clone())
         .ok_or_else(|| sql_error("missing table identity"))?;
     let table = tx.state.catalog.get_table(&name)?;
-    let definitions = index_definitions(&tx.state.catalog, table);
+    let definitions = super::plan::index_definitions(&tx.state.catalog, table);
     let old = tx
         .rows
         .get(&row_key(t, rid))
         .map_err(sql_error)?
         .map(|b| decode_row(&b))
         .transpose()?;
-    for (index, columns) in definitions.iter().enumerate() {
-        let positions = resolve_columns(&table.columns, columns)?;
+    for (index, definition) in definitions.iter().enumerate() {
         if let Some(old) = &old {
-            tx.rows
-                .remove(index_key(t, index, rid, &key(old, &positions)).0)
-                .map_err(sql_error)?;
+            if let Some(old_key) = crate::index::key_for_parts(
+                table,
+                &definition.keys,
+                definition.where_clause.as_ref(),
+                old,
+            )? {
+                tx.rows
+                    .remove(index_key(t, index, rid, &old_key).0)
+                    .map_err(sql_error)?;
+            }
         }
-        let (key, digested) = index_key(t, index, rid, &key(row, &positions));
+        let Some(row_key_values) = crate::index::key_for_parts(
+            table,
+            &definition.keys,
+            definition.where_clause.as_ref(),
+            row,
+        )? else {
+            continue;
+        };
+        let (key, digested) = index_key(t, index, rid, &row_key_values);
         tx.rows.put(key, Vec::new()).map_err(sql_error)?;
         if digested {
             let flag = index_flag_key(t, index);
@@ -1555,14 +1575,20 @@ fn remove_row(tx: &mut Transaction, t: TableId, rid: RowId) -> crate::Result<()>
         .map(|(n, _)| n.clone())
         .ok_or_else(|| sql_error("missing table identity"))?;
     let table = tx.state.catalog.get_table(&name)?;
-    let definitions = index_definitions(&tx.state.catalog, table);
+    let definitions = super::plan::index_definitions(&tx.state.catalog, table);
     if let Some(bytes) = tx.rows.get(&row_key(t, rid)).map_err(sql_error)? {
         let row = decode_row(&bytes)?;
-        for (index, columns) in definitions.iter().enumerate() {
-            let positions = resolve_columns(&table.columns, columns)?;
-            tx.rows
-                .remove(index_key(t, index, rid, &key(&row, &positions)).0)
-                .map_err(sql_error)?;
+        for (index, definition) in definitions.iter().enumerate() {
+            if let Some(row_key_values) = crate::index::key_for_parts(
+                table,
+                &definition.keys,
+                definition.where_clause.as_ref(),
+                &row,
+            )? {
+                tx.rows
+                    .remove(index_key(t, index, rid, &row_key_values).0)
+                    .map_err(sql_error)?;
+            }
         }
     }
     tx.rows.remove(row_key(t, rid)).map_err(sql_error)
@@ -1651,15 +1677,46 @@ fn conflict_index_numbers(
     table: &Table,
     keys: &[crate::conflict::UniqueKey],
 ) -> crate::Result<Vec<usize>> {
-    let mut definitions = Vec::new();
-    for columns in index_definitions(cat, table) {
-        definitions.push(resolve_columns(&table.columns, &columns)?);
-    }
+    let definitions = super::plan::index_definitions(cat, table);
     let mut out = Vec::with_capacity(keys.len());
     for key in keys {
         let index = definitions
             .iter()
-            .position(|positions| positions == &key.positions)
+            .position(|definition| {
+                if definition.columns.len() != definition.keys.len() {
+                    return false;
+                }
+                if let Some(name) = &key.index {
+                    return definition
+                        .name
+                        .as_ref()
+                        .is_some_and(|candidate| candidate.eq_ignore_ascii_case(name));
+                }
+                if definition.where_clause.is_some() {
+                    return false;
+                }
+                let positions = match definition
+                    .keys
+                    .iter()
+                    .map(|key| match &key.expr {
+                        Expr::Column { table: None, name } => {
+                            resolve_columns(&table.columns, std::slice::from_ref(name))
+                                .map(|p| p[0])
+                        }
+                        _ => Err(sql_error("expression key")),
+                    })
+                    .collect::<crate::Result<Vec<_>>>()
+                {
+                    Ok(positions) => positions,
+                    Err(_) => return false,
+                };
+                positions == key.positions
+                    && definition
+                        .keys
+                        .iter()
+                        .zip(&key.collations)
+                        .all(|(definition, collation)| definition.collation == *collation)
+            })
             .ok_or_else(|| sql_error("missing disk index for uniqueness constraint"))?;
         out.push(index);
     }
@@ -1668,6 +1725,7 @@ fn conflict_index_numbers(
 
 fn disk_conflicts(
     tx: &Transaction,
+    table: &Table,
     tid: TableId,
     keys: &[crate::conflict::UniqueKey],
     key_indexes: &[usize],
@@ -1677,7 +1735,7 @@ fn disk_conflicts(
 ) -> crate::Result<Vec<(usize, u64, Row)>> {
     let mut out = Vec::new();
     for (index, key) in keys.iter().enumerate() {
-        let Some(values) = crate::conflict::key_values(candidate, key) else {
+        let Some(values) = crate::conflict::key_values(table, candidate, key)? else {
             continue;
         };
         let index_no = key_indexes[index];
@@ -1699,7 +1757,7 @@ fn disk_conflicts(
                 .map_err(sql_error)?
                 .ok_or_else(|| sql_error("dangling disk index"))?;
             let row = decode_row(&bytes)?;
-            if crate::conflict::matches(key, candidate, &row) {
+            if crate::conflict::matches(table, key, candidate, &row)? {
                 out.push((index, rid, row));
             }
         }
@@ -1754,7 +1812,7 @@ fn insert_disk_candidate(
     let matches = if keys.is_empty() {
         Vec::new()
     } else {
-        disk_conflicts(tx, tid, keys, key_indexes, &row, None, b)?
+        disk_conflicts(tx, definition, tid, keys, key_indexes, &row, None, b)?
     };
     if matches.is_empty() {
         let before = crate::exec::matching_triggers(
@@ -1835,7 +1893,8 @@ fn insert_disk_candidate(
                     _ => Err(crate::conflict::mark_error(algorithm, b, error)),
                 };
             }
-            let conflicts = disk_conflicts(tx, tid, keys, key_indexes, &updated, Some(rid), b)?;
+            let conflicts =
+                disk_conflicts(tx, definition, tid, keys, key_indexes, &updated, Some(rid), b)?;
             if let Some((index, _, _)) = conflicts.first() {
                 let error = crate::conflict::unique_error(&keys[*index]);
                 return match algorithm {
@@ -2343,13 +2402,16 @@ fn mutate(
                             entries: layout
                                 .iter()
                                 .zip(source_row)
-                                .map(|((source_table, source_column), value)| {
-                                    (
-                                        Rc::from(source_table.as_str()),
-                                        Rc::from(source_column.as_str()),
-                                        value.clone(),
-                                    )
-                                })
+                                .map(
+                                    |((source_table, source_column, collation), value)| {
+                                        (
+                                            Rc::from(source_table.as_str()),
+                                            Rc::from(source_column.as_str()),
+                                            value.clone(),
+                                            *collation,
+                                        )
+                                    },
+                                )
                                 .collect(),
                         };
                         let mut combined = target_row.clone();
@@ -2696,6 +2758,7 @@ fn create_table_as_disk(
             unique: false,
             default: None,
             autoincrement: false,
+            collation: None,
         })
         .collect();
     let tid = TableId(next(&mut tx.state.next_table)?);
@@ -3202,12 +3265,10 @@ fn validate(source: &Snapshot, b: &Bindings<'_>, spill: Config, foreign: bool) -
     b.step(0)?;
     crate::constraints::validate_catalog_bound(&source.state.catalog, b)?;
     for (name, table) in &source.state.catalog.tables {
-        let mut unique = table
-            .indexes
-            .values()
-            .filter(|i| i.unique)
-            .map(|i| resolve_columns(&table.columns, &i.columns).map(|p| (p, false)))
-            .collect::<crate::Result<Vec<_>>>()?;
+        let unique = super::plan::index_definitions(&source.state.catalog, table)
+            .into_iter()
+            .filter(|index| index.unique)
+            .collect::<Vec<_>>();
         let constraints = source
             .state
             .catalog
@@ -3215,17 +3276,16 @@ fn validate(source: &Snapshot, b: &Bindings<'_>, spill: Config, foreign: bool) -
             .get(name)
             .cloned()
             .unwrap_or_default();
-        for c in &constraints {
-            match inner(c) {
-                TableConstraint::PrimaryKey { columns } => {
-                    unique.push((resolve_columns(&table.columns, columns)?, true))
+        let primary_positions = constraints
+            .iter()
+            .filter_map(|constraint| {
+                if let TableConstraint::PrimaryKey { columns } = inner(constraint) {
+                    resolve_columns(&table.columns, columns).ok()
+                } else {
+                    None
                 }
-                TableConstraint::Unique { columns } => {
-                    unique.push((resolve_columns(&table.columns, columns)?, false))
-                }
-                _ => {}
-            }
-        }
+            })
+            .collect::<Vec<_>>();
         // One row buffer at a time. Unique keys spill and sort independently of table size.
         let mut builders = unique
             .iter()
@@ -3237,11 +3297,21 @@ fn validate(source: &Snapshot, b: &Bindings<'_>, spill: Config, foreign: bool) -
             let mut local = table.clone();
             local.rows = vec![row.clone()];
             local.rebuild_indexes()?;
-            for ((positions, primary), builder) in unique.iter().zip(builders.iter_mut()) {
+            for positions in &primary_positions {
                 let k = key(&row, positions);
-                if *primary && k.iter().any(Value::is_null) {
+                if k.iter().any(Value::is_null) {
                     return Err(sql_error("PRIMARY KEY columns cannot be NULL").into());
                 }
+            }
+            for (index, builder) in unique.iter().zip(builders.iter_mut()) {
+                let Some(k) = crate::index::key_for_parts(
+                    table,
+                    &index.keys,
+                    index.where_clause.as_ref(),
+                    &row,
+                )? else {
+                    continue;
+                };
                 if !k.iter().any(Value::is_null) {
                     builder.push(&k)?;
                 }
@@ -3548,28 +3618,6 @@ impl Drop for TemporaryStore {
     }
 }
 
-fn index_definitions(cat: &Catalog, t: &Table) -> Vec<Vec<String>> {
-    let mut indexes = t
-        .indexes
-        .values()
-        .map(|i| i.columns.clone())
-        .collect::<Vec<_>>();
-    for c in cat
-        .constraints
-        .get(&t.name.to_ascii_lowercase())
-        .into_iter()
-        .flatten()
-    {
-        if let TableConstraint::PrimaryKey { columns } | TableConstraint::Unique { columns } =
-            inner(c)
-        {
-            if !indexes.contains(columns) {
-                indexes.push(columns.clone());
-            }
-        }
-    }
-    indexes
-}
 fn hash_bytes(bytes: &[u8]) -> u64 {
     let mut h = 0xcbf29ce484222325u64;
     for &b in bytes {
@@ -3727,13 +3775,20 @@ fn rebuild_indexes(
     let snapshot = view(tx, options, spill);
     for (name, table) in &snapshot.state.catalog.tables {
         let t = table_id(&snapshot.state, name)?;
-        let defs = index_definitions(&snapshot.state.catalog, table);
+        let defs = super::plan::index_definitions(&snapshot.state.catalog, table);
         for item in snapshot.scan_main(name)? {
             b.step(1)?;
             let (rid, row) = item?;
-            for (index, columns) in defs.iter().enumerate() {
-                let positions = resolve_columns(&table.columns, columns)?;
-                let (index_key, digested) = index_key(t, index, RowId(rid), &key(&row, &positions));
+            for (index, definition) in defs.iter().enumerate() {
+                let Some(row_key_values) = crate::index::key_for_parts(
+                    table,
+                    &definition.keys,
+                    definition.where_clause.as_ref(),
+                    &row,
+                )? else {
+                    continue;
+                };
+                let (index_key, digested) = index_key(t, index, RowId(rid), &row_key_values);
                 tx.rows.put(index_key, Vec::new()).map_err(sql_error)?;
                 if digested {
                     let flag = index_flag_key(t, index);

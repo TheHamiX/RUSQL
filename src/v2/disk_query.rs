@@ -315,7 +315,7 @@ pub(crate) fn from_rows(
     bindings: &Bindings<'_>,
     limits: QueryLimits,
     config: Config,
-) -> Result<(Vec<(String, String)>, Relation)> {
+) -> Result<(Vec<(String, String, Collation)>, Relation)> {
     let context = Context {
         source: read,
         parent: bindings.disk_context(),
@@ -346,7 +346,9 @@ pub(crate) fn from_rows(
         let (rows, names) = source(&context, &select, bound)?;
         let layout = names
             .iter()
-            .map(|(table, column)| (table.to_string(), column.to_string()))
+            .map(|(table, column, collation)| {
+                (table.to_string(), column.to_string(), *collation)
+            })
             .collect();
         Ok((layout, rows))
     })
@@ -713,7 +715,7 @@ fn run(context: &Context<'_>, statement: &Statement, bindings: &Bindings<'_>) ->
     }
 }
 
-type Names = Vec<(Rc<str>, Rc<str>)>;
+type Names = Vec<(Rc<str>, Rc<str>, Collation)>;
 fn ordinal(n: u64) -> Value {
     Value::Blob(n.to_be_bytes().to_vec())
 }
@@ -729,12 +731,12 @@ fn values_rows(
     let columns = crate::exec::values_schema(values, bindings)?;
     let names: Names = columns
         .iter()
-        .map(|name| (Rc::from(""), Rc::from(name.as_str())))
+        .map(|name| (Rc::from(""), Rc::from(name.as_str()), Collation::Binary))
         .collect();
     let scope = Scope {
         entries: names
             .iter()
-            .map(|(t, c)| (t.clone(), c.clone(), Value::Null))
+            .map(|(t, c, collation)| (t.clone(), c.clone(), Value::Null, *collation))
             .collect(),
     };
     let mut resolved = Vec::with_capacity(order_by.len());
@@ -781,7 +783,10 @@ fn values_rows(
         let row_scope = crate::exec::scope_from_row(&names, &out);
         let mut keys = Vec::with_capacity(resolved.len());
         for order in &resolved {
-            keys.push(eval_expr_bound(&order.expr, &row_scope, None, bindings)?);
+            let value = eval_expr_bound(&order.expr, &row_scope, None, bindings)?;
+            keys.push(
+                crate::eval::expression_collation(&order.expr, &row_scope).normalize(value),
+            );
         }
         rows.push((keys, out));
     }
@@ -854,7 +859,9 @@ fn source(
         let left_scope = Scope {
             entries: left_names
                 .iter()
-                .map(|(t, c)| (t.clone(), c.clone(), Value::Null))
+                .map(|(t, c, collation)| {
+                    (t.clone(), c.clone(), Value::Null, *collation)
+                })
                 .collect(),
         };
         let on = crate::validate::join_condition(join, &left_scope, right, &right_label)?;
@@ -1016,7 +1023,7 @@ fn join_equality_pairs(
             Some(_) => return None,
             None if left_names
                 .iter()
-                .any(|(_, column)| column.eq_ignore_ascii_case(name)) =>
+                .any(|(_, column, _)| column.eq_ignore_ascii_case(name)) =>
             {
                 return None
             }
@@ -1275,7 +1282,8 @@ fn select_rows(
                         return Ok(values[index].clone());
                     }
                 }
-                eval_expr_bound(expr, scope, None, bound)
+                let value = eval_expr_bound(expr, scope, None, bound)?;
+                Ok(crate::eval::expression_collation(expr, scope).normalize(value))
             })
             .collect::<Result<Row>>();
         let mut record = vec![ordinal(sequence)];
@@ -1321,7 +1329,10 @@ fn select_rows(
                 let mut item = plan
                     .group_by
                     .iter()
-                    .map(|e| eval_expr_bound(e, &scope, None, bindings))
+                    .map(|e| {
+                        let value = eval_expr_bound(e, &scope, None, bindings)?;
+                        Ok(crate::eval::expression_collation(e, &scope).normalize(value))
+                    })
                     .collect::<Result<Row>>()?;
                 item.extend(row);
                 keyed.push(&item)?;

@@ -14,6 +14,7 @@ fn constrained_ast(expr: Expr) -> Statement {
             unique: false,
             default: None,
             autoincrement: false,
+            collation: None,
         }],
         constraints: vec![TableConstraint::Check { expr }],
         temporary: false,

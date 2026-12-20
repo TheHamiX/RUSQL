@@ -30,6 +30,7 @@ fn column(name: &str, ty: DataType, default: Option<Value>) -> ColumnDef {
         primary_key: false,
         unique: false,
         autoincrement: false,
+        collation: None,
     }
 }
 

@@ -1,12 +1,13 @@
 //! Cost-based access-path choice for disk table reads.
 //!
 //! The planner reads top-level AND predicates, matches equality and range
-//! terms against declared and constraint-backed indexes, estimates candidate
-//! cost from fixed selectivity factors (no persisted ANALYZE statistics exist
-//! yet), and returns one access path. The executor always rechecks the full
-//! predicate, so candidate scans may return extra rows but never miss a match.
-use crate::ast::{BinaryOp, ColumnDef, Expr, TableConstraint, UnaryOp};
-use crate::catalog::{Catalog, Table};
+//! terms against declared and constraint-backed indexes (including collated,
+//! expression and partial indexes), estimates candidate cost from fixed
+//! selectivity factors (no persisted ANALYZE statistics exist yet), and returns
+//! one access path. The executor always rechecks the full predicate, so
+//! candidate scans may return extra rows but never miss a match.
+use crate::ast::{BinaryOp, ColumnDef, Collation, Expr, TableConstraint, UnaryOp};
+use crate::catalog::{Catalog, IndexKey, Table};
 use crate::params::Bindings;
 use crate::Value;
 use std::collections::BTreeSet;
@@ -46,8 +47,11 @@ pub(crate) enum AccessPlan {
 
 #[derive(Clone, Debug)]
 pub(crate) struct IndexInfo {
+    pub name: Option<String>,
     pub columns: Vec<String>,
     pub unique: bool,
+    pub keys: Vec<IndexKey>,
+    pub where_clause: Option<Expr>,
 }
 
 fn unwrap_constraint(mut constraint: &TableConstraint) -> &TableConstraint {
@@ -60,6 +64,29 @@ fn unwrap_constraint(mut constraint: &TableConstraint) -> &TableConstraint {
     constraint
 }
 
+fn simple_constraint_columns(table: &Table, columns: &[String]) -> Vec<IndexKey> {
+    columns
+        .iter()
+        .map(|name| IndexKey {
+            expr: Expr::Column {
+                table: None,
+                name: name.clone(),
+            },
+            collation: table
+                .column_index(name)
+                .and_then(|position| table.columns[position].collation)
+                .unwrap_or_default(),
+        })
+        .collect()
+}
+
+fn same_simple_columns(keys: &[IndexKey], columns: &[String]) -> bool {
+    keys.len() == columns.len()
+        && keys.iter().zip(columns).all(|(key, column)| {
+            matches!(&key.expr, Expr::Column { table: None, name } if name.eq_ignore_ascii_case(column))
+        })
+}
+
 /// Every index the disk store maintains for a table: declared indexes plus
 /// PRIMARY KEY / UNIQUE constraints, in the same order disk writes use.
 pub(crate) fn index_definitions(catalog: &Catalog, table: &Table) -> Vec<IndexInfo> {
@@ -67,21 +94,26 @@ pub(crate) fn index_definitions(catalog: &Catalog, table: &Table) -> Vec<IndexIn
         .indexes
         .values()
         .map(|index| IndexInfo {
+            name: Some(index.name.clone()),
             columns: index.columns.clone(),
             unique: index.unique,
+            keys: index.keys.clone(),
+            where_clause: index.where_clause.clone(),
         })
         .collect();
     for constraint in catalog.constraints_for_table(table).into_iter().flatten() {
         if let TableConstraint::PrimaryKey { columns } | TableConstraint::Unique { columns } =
             unwrap_constraint(constraint)
         {
-            if !out
-                .iter()
-                .any(|existing| columns_eq(&existing.columns, columns))
-            {
+            if !out.iter().any(|existing| {
+                existing.where_clause.is_none() && same_simple_columns(&existing.keys, columns)
+            }) {
                 out.push(IndexInfo {
+                    name: None,
                     columns: columns.clone(),
                     unique: true,
+                    keys: simple_constraint_columns(table, columns),
+                    where_clause: None,
                 });
             }
         }
@@ -89,12 +121,10 @@ pub(crate) fn index_definitions(catalog: &Catalog, table: &Table) -> Vec<IndexIn
     out
 }
 
-fn columns_eq(a: &[String], b: &[String]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.eq_ignore_ascii_case(y))
-}
-
 #[derive(Default)]
-struct ColumnTerms {
+struct Term {
+    expr: Expr,
+    collation: Collation,
     equality: Option<Value>,
     lower: Option<(Value, bool)>,
     upper: Option<(Value, bool)>,
@@ -104,6 +134,7 @@ fn constant(expr: &Expr, bindings: &Bindings<'_>) -> Option<Value> {
     match expr {
         Expr::Literal(value) => Some(value.clone()),
         Expr::Parameter(parameter) => bindings.get(parameter.slot).ok().cloned(),
+        Expr::Collate { expr, .. } => constant(expr, bindings),
         Expr::Unary {
             op: UnaryOp::Neg,
             expr,
@@ -116,55 +147,86 @@ fn constant(expr: &Expr, bindings: &Bindings<'_>) -> Option<Value> {
     }
 }
 
+fn flipped(op: BinaryOp) -> BinaryOp {
+    match op {
+        BinaryOp::Lt => BinaryOp::Gt,
+        BinaryOp::LtEq => BinaryOp::GtEq,
+        BinaryOp::Gt => BinaryOp::Lt,
+        BinaryOp::GtEq => BinaryOp::LtEq,
+        other => other,
+    }
+}
+
 struct TermCollector<'a> {
-    columns: &'a [ColumnDef],
+    table: &'a Table,
     labels: &'a [String],
     allow_unqualified: bool,
     bindings: &'a Bindings<'a>,
-    terms: std::collections::BTreeMap<String, ColumnTerms>,
+    terms: Vec<Term>,
 }
 
 impl TermCollector<'_> {
-    fn column(&self, expr: &Expr) -> Option<String> {
-        let Expr::Column { table, name } = expr else {
-            return None;
-        };
-        let known = self
-            .columns
-            .iter()
-            .any(|column| column.name.eq_ignore_ascii_case(name));
-        if !known {
-            return None;
+    fn column_collation(&self, expr: &Expr) -> Option<Collation> {
+        match expr {
+            Expr::Column { name, .. } => self
+                .table
+                .column_index(name)
+                .map(|position| self.table.columns[position].collation.unwrap_or_default()),
+            Expr::Cast { expr, .. } => self.column_collation(expr),
+            _ => None,
         }
-        match table {
-            Some(label) => {
-                if self
-                    .labels
-                    .iter()
-                    .any(|candidate| candidate.eq_ignore_ascii_case(label))
-                {
-                    Some(name.to_ascii_lowercase())
-                } else {
-                    None
+    }
+
+    fn refs_target(&self, expr: &Expr) -> bool {
+        let mut pending = vec![expr];
+        while let Some(expr) = pending.pop() {
+            if let Expr::Column { table, .. } = expr {
+                match table {
+                    Some(label) => {
+                        if !self.labels.iter().any(|candidate| {
+                            candidate.eq_ignore_ascii_case(label)
+                                || crate::eval::table_label_matches(candidate, label)
+                                || crate::eval::table_label_matches(label, candidate)
+                        }) {
+                            return false;
+                        }
+                    }
+                    None if !self.allow_unqualified => return false,
+                    None => {}
                 }
             }
-            None if self.allow_unqualified => Some(name.to_ascii_lowercase()),
-            None => None,
+            pending.extend(crate::validate::children(expr));
         }
+        true
     }
 
-    fn term(&mut self, column: String) -> &mut ColumnTerms {
-        self.terms.entry(column).or_default()
+    fn term(&mut self, expr: &Expr, collation: Collation) -> &mut Term {
+        let position = self.terms.iter().position(|term| {
+            term.collation == collation
+                && crate::index::key_expressions_match(&term.expr, expr)
+        });
+        let position = match position {
+            Some(position) => position,
+            None => {
+                self.terms.push(Term {
+                    expr: expr.clone(),
+                    collation,
+                    ..Term::default()
+                });
+                self.terms.len() - 1
+            }
+        };
+        &mut self.terms[position]
     }
 
-    fn add_lower(&mut self, column: String, value: Value, inclusive: bool) {
+    fn add_lower(&mut self, expr: &Expr, collation: Collation, value: Value, inclusive: bool) {
         if value.is_null() {
             return;
         }
-        let term = self.term(column);
+        let term = self.term(expr, collation);
         let replace = match &term.lower {
             None => true,
-            Some((old, old_inclusive)) => match value.cmp(old) {
+            Some((old, old_inclusive)) => match collation.compare(&value, old) {
                 std::cmp::Ordering::Greater => true,
                 std::cmp::Ordering::Equal => *old_inclusive && !inclusive,
                 std::cmp::Ordering::Less => false,
@@ -175,14 +237,14 @@ impl TermCollector<'_> {
         }
     }
 
-    fn add_upper(&mut self, column: String, value: Value, inclusive: bool) {
+    fn add_upper(&mut self, expr: &Expr, collation: Collation, value: Value, inclusive: bool) {
         if value.is_null() {
             return;
         }
-        let term = self.term(column);
+        let term = self.term(expr, collation);
         let replace = match &term.upper {
             None => true,
-            Some((old, old_inclusive)) => match value.cmp(old) {
+            Some((old, old_inclusive)) => match collation.compare(&value, old) {
                 std::cmp::Ordering::Less => true,
                 std::cmp::Ordering::Equal => *old_inclusive && !inclusive,
                 std::cmp::Ordering::Greater => false,
@@ -202,13 +264,24 @@ impl TermCollector<'_> {
                 negated: false,
             } = expr
             {
-                if let (Some(column), Some(low_value), Some(high_value)) = (
-                    self.column(expr),
-                    constant(low, self.bindings),
-                    constant(high, self.bindings),
-                ) {
-                    self.add_lower(column.clone(), low_value, true);
-                    self.add_upper(column, high_value, true);
+                if self.refs_target(expr) {
+                    if let (Some(low_value), Some(high_value)) = (
+                        constant(low, self.bindings),
+                        constant(high, self.bindings),
+                    ) {
+                        let collation = crate::collation::comparison_collation(
+                            expr,
+                            low,
+                            &|candidate| self.column_collation(candidate),
+                        );
+                        self.add_lower(expr, collation, low_value, true);
+                        let collation = crate::collation::comparison_collation(
+                            expr,
+                            high,
+                            &|candidate| self.column_collation(candidate),
+                        );
+                        self.add_upper(expr, collation, high_value, true);
+                    }
                 }
             }
             return;
@@ -222,39 +295,46 @@ impl TermCollector<'_> {
             // Disjunctions do not provide safe bounds by themselves.
             return;
         }
-        let flipped = match op {
-            BinaryOp::Lt => BinaryOp::Gt,
-            BinaryOp::LtEq => BinaryOp::GtEq,
-            BinaryOp::Gt => BinaryOp::Lt,
-            BinaryOp::GtEq => BinaryOp::LtEq,
-            other => *other,
-        };
-        let pair = match (self.column(left), self.column(right)) {
-            (Some(column), None) => Some((column, *op, constant(right, self.bindings))),
-            (None, Some(column)) => Some((column, flipped, constant(left, self.bindings))),
+        let pair = match (
+            constant(left, self.bindings),
+            constant(right, self.bindings),
+        ) {
+            (None, Some(value)) if self.refs_target(left) => {
+                Some((left.as_ref(), *op, value, right.as_ref()))
+            }
+            (Some(value), None) if self.refs_target(right) => {
+                Some((right.as_ref(), flipped(*op), value, left.as_ref()))
+            }
             _ => None,
         };
-        let Some((column, op, value)) = pair else {
+        let Some((target, op, value, bound_expr)) = pair else {
             return;
         };
-        let Some(value) = value else {
-            return;
-        };
+        let collation = crate::collation::comparison_collation(target, bound_expr, &|candidate| {
+            self.column_collation(candidate)
+        });
         match op {
             BinaryOp::Eq => {
                 if !value.is_null() {
-                    let term = self.term(column);
+                    let term = self.term(target, collation);
                     if term.equality.is_none() {
                         term.equality = Some(value);
                     }
                 }
             }
-            BinaryOp::Lt => self.add_upper(column, value, false),
-            BinaryOp::LtEq => self.add_upper(column, value, true),
-            BinaryOp::Gt => self.add_lower(column, value, false),
-            BinaryOp::GtEq => self.add_lower(column, value, true),
+            BinaryOp::Lt => self.add_upper(target, collation, value, false),
+            BinaryOp::LtEq => self.add_upper(target, collation, value, true),
+            BinaryOp::Gt => self.add_lower(target, collation, value, false),
+            BinaryOp::GtEq => self.add_lower(target, collation, value, true),
             _ => {}
         }
+    }
+
+    fn find(&self, expr: &Expr, collation: Collation) -> Option<&Term> {
+        self.terms.iter().find(|term| {
+            term.collation == collation
+                && crate::index::key_expressions_match(&term.expr, expr)
+        })
     }
 }
 
@@ -282,27 +362,32 @@ fn choose(best: &mut Option<(f64, AccessPlan)>, cost: f64, plan: AccessPlan) {
 }
 
 fn plan_terms(
-    catalog: &Catalog,
-    table: &Table,
-    terms: &std::collections::BTreeMap<String, ColumnTerms>,
+    indexes: Vec<IndexInfo>,
+    collector: &TermCollector<'_>,
+    predicate: &Expr,
 ) -> AccessPlan {
     let mut best: Option<(f64, AccessPlan)> = None;
-    for index in index_definitions(catalog, table) {
-        if index.columns.is_empty() {
+    for index in indexes {
+        if index.keys.is_empty() {
             continue;
         }
+        if let Some(where_clause) = &index.where_clause {
+            if !crate::index::predicate_implies(predicate, where_clause) {
+                continue;
+            }
+        }
         let mut key = Vec::new();
-        for column in &index.columns {
-            match terms
-                .get(&column.to_ascii_lowercase())
-                .and_then(|term| term.equality.clone())
+        for key_def in &index.keys {
+            match collector
+                .find(&key_def.expr, key_def.collation)
+                .and_then(|term| term.equality.as_ref())
             {
-                Some(value) => key.push(value),
+                Some(value) => key.push(key_def.collation.normalize(value.clone())),
                 None => break,
             }
         }
         let prefix = key.len();
-        if prefix == index.columns.len() {
+        if prefix == index.keys.len() {
             let cost = if index.unique {
                 unique_probe_cost()
             } else {
@@ -328,27 +413,33 @@ fn plan_terms(
                 },
             );
         }
-        let range_column = &index.columns[prefix];
-        if let Some(term) = terms.get(&range_column.to_ascii_lowercase()) {
+        let range_key = &index.keys[prefix];
+        if let Some(term) = collector.find(&range_key.expr, range_key.collation) {
+            let lower = term
+                .lower
+                .as_ref()
+                .map(|(value, inclusive)| (range_key.collation.normalize(value.clone()), *inclusive));
+            let upper = term
+                .upper
+                .as_ref()
+                .map(|(value, inclusive)| (range_key.collation.normalize(value.clone()), *inclusive));
             let bounds_short = key.iter().all(inline_range_value)
-                && term
-                    .lower
+                && lower
                     .iter()
                     .all(|(value, _)| inline_range_value(value))
-                && term
-                    .upper
+                && upper
                     .iter()
                     .all(|(value, _)| inline_range_value(value));
-            if bounds_short && (term.lower.is_some() || term.upper.is_some()) {
+            if bounds_short && (lower.is_some() || upper.is_some()) {
                 choose(
                     &mut best,
                     range_cost(prefix),
                     AccessPlan::Range {
                         columns: index.columns[..prefix].to_vec(),
                         key,
-                        range_column: range_column.clone(),
-                        lower: term.lower.clone(),
-                        upper: term.upper.clone(),
+                        range_column: index.columns[prefix].clone(),
+                        lower,
+                        upper,
                     },
                 );
             }
@@ -361,10 +452,6 @@ fn plan_terms(
 }
 
 /// Choose an access path for one table under a WHERE/ON predicate.
-///
-/// `labels` are the qualified names that may precede a column (alias and table
-/// name). `allow_unqualified` must be false when another source could own the
-/// same unqualified column name.
 pub(crate) fn plan_access(
     catalog: &Catalog,
     table: &Table,
@@ -377,18 +464,53 @@ pub(crate) fn plan_access(
         return AccessPlan::Scan;
     };
     let mut collector = TermCollector {
-        columns: &table.columns,
+        table,
         labels,
         allow_unqualified,
         bindings,
-        terms: std::collections::BTreeMap::new(),
+        terms: Vec::new(),
     };
     collector.visit(predicate);
-    plan_terms(catalog, table, &collector.terms)
+    let indexes = index_definitions(catalog, table);
+    plan_terms(indexes, &collector, predicate)
 }
 
-/// Choose the longest useful equality prefix of an index from columns that
-/// are all bound by equality terms (used for index joins and DML reuse).
+/// Plan using only table-owned indexes (no catalog constraints), for resident
+/// table maps and streaming cursors.
+pub(crate) fn plan_table_indexes(
+    table: &Table,
+    labels: &[String],
+    allow_unqualified: bool,
+    predicate: Option<&Expr>,
+    bindings: &Bindings<'_>,
+) -> AccessPlan {
+    let Some(predicate) = predicate else {
+        return AccessPlan::Scan;
+    };
+    let mut collector = TermCollector {
+        table,
+        labels,
+        allow_unqualified,
+        bindings,
+        terms: Vec::new(),
+    };
+    collector.visit(predicate);
+    let indexes = table
+        .indexes
+        .values()
+        .map(|index| IndexInfo {
+            name: Some(index.name.clone()),
+            columns: index.columns.clone(),
+            unique: index.unique,
+            keys: index.keys.clone(),
+            where_clause: index.where_clause.clone(),
+        })
+        .collect();
+    plan_terms(indexes, &collector, predicate)
+}
+
+/// Choose the longest useful equality prefix of an index from plain columns
+/// that are all bound by equality terms (used for index joins and DML reuse).
 pub(crate) fn choose_equality_prefix(
     catalog: &Catalog,
     table: &Table,
@@ -396,18 +518,29 @@ pub(crate) fn choose_equality_prefix(
 ) -> Option<Vec<String>> {
     let mut best: Option<(f64, Vec<String>)> = None;
     for index in index_definitions(catalog, table) {
-        if index.columns.is_empty() {
+        if index.keys.is_empty()
+            || index.where_clause.is_some()
+            || index
+                .keys
+                .iter()
+                .any(|key| !key.collation.is_binary() || !matches!(&key.expr, Expr::Column { table: None, .. }))
+        {
             continue;
         }
         let prefix = index
-            .columns
+            .keys
             .iter()
-            .take_while(|column| available.contains(&column.to_ascii_lowercase()))
+            .take_while(|key| match &key.expr {
+                Expr::Column { name, .. } => {
+                    available.contains(&name.to_ascii_lowercase())
+                }
+                _ => false,
+            })
             .count();
         if prefix == 0 {
             continue;
         }
-        let cost = if index.unique && prefix == index.columns.len() {
+        let cost = if index.unique && prefix == index.keys.len() {
             unique_probe_cost()
         } else {
             probe_cost(prefix)

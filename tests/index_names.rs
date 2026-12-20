@@ -104,6 +104,8 @@ fn direct_ast_resolves_loaded_index_names_case_insensitively() {
                 name: "mIxEd".into(),
                 table: "T".into(),
                 columns: vec!["b".into()],
+                keys: Vec::new(),
+                where_clause: None,
                 unique: true,
                 if_not_exists,
             },

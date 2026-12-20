@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use std::rc::Rc;
 
 use crate::ast::{
-    ColumnDef, ConflictAlgorithm, Expr, OnConflict, OnConflictAction, TableConstraint,
+    Collation, ColumnDef, ConflictAlgorithm, Expr, OnConflict, OnConflictAction, TableConstraint,
 };
 use crate::catalog::{resolve_columns, Catalog, Table};
 use crate::eval::{eval_expr_bound, sql_truthy, Scope};
@@ -24,6 +24,9 @@ fn inner(mut constraint: &TableConstraint) -> &TableConstraint {
 #[derive(Debug, Clone)]
 pub(crate) struct UniqueKey {
     pub positions: Vec<usize>,
+    pub collations: Vec<Collation>,
+    /// Explicit expression/partial unique index evaluated by name.
+    pub index: Option<String>,
     pub name: Option<String>,
 }
 
@@ -48,13 +51,47 @@ fn unique_keys_for(
 ) -> Result<Vec<UniqueKey>> {
     let mut keys = Vec::new();
     for index in table.indexes.values().filter(|index| index.unique) {
-        let positions = resolve_columns(&table.columns, &index.columns)?;
-        if !keys
+        let simple = index.where_clause.is_none()
+            && index
+                .keys
+                .iter()
+                .all(|key| matches!(&key.expr, Expr::Column { table: None, .. }));
+        if !simple {
+            keys.push(UniqueKey {
+                positions: Vec::new(),
+                collations: Vec::new(),
+                index: Some(index.name.clone()),
+                name: Some(index.name.clone()),
+            });
+            continue;
+        }
+        let positions = index
+            .keys
             .iter()
-            .any(|key: &UniqueKey| key.positions == positions)
-        {
+            .map(|key| match &key.expr {
+                Expr::Column { name, .. } => {
+                    let position = table.column_index(name).ok_or_else(|| {
+                        Error::new(format!("no such column: {name}"))
+                    })?;
+                    Ok(position)
+                }
+                _ => unreachable!("checked simple index key"),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let collations = index
+            .keys
+            .iter()
+            .map(|key| key.collation)
+            .collect::<Vec<_>>();
+        if !keys.iter().any(|key: &UniqueKey| {
+            key.index.is_none()
+                && key.positions == positions
+                && key.collations == collations
+        }) {
             keys.push(UniqueKey {
                 positions,
+                collations,
+                index: None,
                 name: Some(index.name.clone()),
             });
         }
@@ -67,9 +104,19 @@ fn unique_keys_for(
             _ => continue,
         };
         let positions = resolve_columns(&table.columns, columns)?;
-        if !keys.iter().any(|key| key.positions == positions) {
+        let collations = positions
+            .iter()
+            .map(|&position| table.columns[position].collation.unwrap_or_default())
+            .collect::<Vec<_>>();
+        if !keys.iter().any(|key| {
+            key.index.is_none()
+                && key.positions == positions
+                && key.collations == collations
+        }) {
             keys.push(UniqueKey {
                 positions,
+                collations,
+                index: None,
                 name: None,
             });
         }
@@ -77,8 +124,40 @@ fn unique_keys_for(
     Ok(keys)
 }
 
-pub(crate) fn key_values(row: &Row, key: &UniqueKey) -> Option<Vec<Value>> {
-    let values: Vec<Value> = key.positions.iter().map(|&i| row[i].clone()).collect();
+pub(crate) fn key_values(
+    table: &Table,
+    row: &Row,
+    key: &UniqueKey,
+) -> Result<Option<Vec<Value>>> {
+    let values = if let Some(name) = &key.index {
+        let index = table
+            .indexes
+            .get(name)
+            .or_else(|| {
+                table
+                    .indexes
+                    .iter()
+                    .find(|(candidate, _)| candidate.eq_ignore_ascii_case(name))
+                    .map(|(_, index)| index)
+            })
+            .ok_or_else(|| Error::new("missing unique index"))?;
+        match crate::index::key_for_row(table, index, row)? {
+            Some(values) => values,
+            None => return Ok(None),
+        }
+    } else {
+        key.positions
+            .iter()
+            .enumerate()
+            .map(|(slot, &i)| {
+                key.collations
+                    .get(slot)
+                    .copied()
+                    .unwrap_or_default()
+                    .normalize(row[i].clone())
+            })
+            .collect()
+    };
     if values.iter().any(Value::is_null) {
         None
     } else {
@@ -86,11 +165,17 @@ pub(crate) fn key_values(row: &Row, key: &UniqueKey) -> Option<Vec<Value>> {
     }
 }
 
-pub(crate) fn matches(key: &UniqueKey, candidate: &Row, existing: &Row) -> bool {
-    let Some(candidate) = key_values(candidate, key) else {
-        return false;
+pub(crate) fn matches(
+    table: &Table,
+    key: &UniqueKey,
+    candidate: &Row,
+    existing: &Row,
+) -> Result<bool> {
+    let Some(candidate) = key_values(table, candidate, key)? else {
+        return Ok(false);
     };
-    key_values(existing, key).is_some_and(|existing| existing == candidate)
+    Ok(key_values(table, existing, key)?
+        .is_some_and(|existing| existing == candidate))
 }
 
 pub(crate) fn unique_error(key: &UniqueKey) -> Error {
@@ -109,7 +194,14 @@ fn row_scope(table: &Table, row: &Row) -> Scope {
             .columns
             .iter()
             .zip(row)
-            .map(|(column, value)| (label.clone(), Rc::from(column.name.as_str()), value.clone()))
+            .map(|(column, value)| {
+                (
+                    label.clone(),
+                    Rc::from(column.name.as_str()),
+                    value.clone(),
+                    column.collation.unwrap_or_default(),
+                )
+            })
             .collect(),
     }
 }
@@ -120,8 +212,9 @@ pub(crate) fn upsert_scope(table: &Table, existing: &Row, excluded: &Row) -> Sco
     let mut entries = Vec::with_capacity(table.columns.len() * 2);
     for ((column, old), new) in table.columns.iter().zip(existing).zip(excluded) {
         let name: Rc<str> = Rc::from(column.name.as_str());
-        entries.push((table_label.clone(), name.clone(), old.clone()));
-        entries.push((excluded_label.clone(), name, new.clone()));
+        let collation = column.collation.unwrap_or_default();
+        entries.push((table_label.clone(), name.clone(), old.clone(), collation));
+        entries.push((excluded_label.clone(), name, new.clone(), collation));
     }
     Scope { entries }
 }

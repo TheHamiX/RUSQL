@@ -76,7 +76,12 @@ impl<'a> ReturningPlan<'a> {
                 .iter()
                 .zip(row)
                 .map(|(column, value)| {
-                    (label.clone(), Rc::from(column.name.as_str()), value.clone())
+                    (
+                        label.clone(),
+                        Rc::from(column.name.as_str()),
+                        value.clone(),
+                        column.collation.unwrap_or_default(),
+                    )
                 })
                 .collect(),
         };

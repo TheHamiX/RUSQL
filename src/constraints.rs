@@ -879,6 +879,9 @@ fn expression_sql_at(expr: &Expr, minimum_precedence: u8) -> Result<String> {
             sql
         }
         Expr::Cast { expr, to } => format!("CAST({} AS {})", expression_sql(expr)?, to.name()),
+        Expr::Collate { expr, collation } => {
+            format!("{} COLLATE {}", expression_sql(expr)?, collation.name())
+        }
         _ => {
             return Err(Error::new(
                 "CHECK requires a scalar expression without parameters or subqueries",
@@ -913,9 +916,10 @@ fn visit_expr(expr: &mut Expr, table: &str, old: &str, new: &str, table_rename: 
                 *name = new.into();
             }
         }
-        Expr::Unary { expr, .. } | Expr::IsNull { expr, .. } | Expr::Cast { expr, .. } => {
-            visit_expr(expr, table, old, new, table_rename)
-        }
+        Expr::Unary { expr, .. }
+        | Expr::IsNull { expr, .. }
+        | Expr::Cast { expr, .. }
+        | Expr::Collate { expr, .. } => visit_expr(expr, table, old, new, table_rename),
         Expr::Binary { left, right, .. } => {
             visit_expr(left, table, old, new, table_rename);
             visit_expr(right, table, old, new, table_rename);

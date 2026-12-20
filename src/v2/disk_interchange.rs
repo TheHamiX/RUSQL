@@ -542,13 +542,29 @@ fn schema(cat: &Catalog, output: &mut impl Write) -> io::Result<()> {
             output.write_all(b" ON ")?;
             quoted(output, &table.name, b'"')?;
             output.write_all(b" (")?;
-            for (i, column) in index.columns.iter().enumerate() {
+            for (i, key) in index.keys.iter().enumerate() {
                 if i > 0 {
                     output.write_all(b", ")?;
                 }
-                quoted(output, column, b'"')?;
+                match &key.expr {
+                    crate::ast::Expr::Column { table: None, name } => {
+                        quoted(output, name, b'"')?
+                    }
+                    expr => {
+                        let sql = crate::render::expr_sql(expr)
+                            .map_err(|e| std::io::Error::other(e.message))?;
+                        output.write_all(sql.as_bytes())?;
+                    }
+                }
             }
-            output.write_all(b");\n")?;
+            output.write_all(b")")?;
+            if let Some(where_clause) = &index.where_clause {
+                let sql = crate::render::expr_sql(where_clause)
+                    .map_err(|e| std::io::Error::other(e.message))?;
+                output.write_all(b" WHERE ")?;
+                output.write_all(sql.as_bytes())?;
+            }
+            output.write_all(b";\n")?;
         }
         for name in automatic
             .keys()

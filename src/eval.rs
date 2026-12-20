@@ -6,7 +6,8 @@ use std::collections::{BTreeMap, HashSet};
 use std::rc::Rc;
 
 use crate::ast::{
-    BinaryOp, Expr, UnaryOp, WindowExpr, WindowFrame, WindowFrameBound, WindowFrameUnits,
+    BinaryOp, Collation, Expr, UnaryOp, WindowExpr, WindowFrame, WindowFrameBound,
+    WindowFrameUnits,
 };
 use crate::error::{Error, Result};
 use crate::value::Value;
@@ -16,7 +17,30 @@ use crate::value::Value;
 /// scanned row copies references instead of reallocating names per cell.
 #[derive(Clone, Debug, Default)]
 pub struct Scope {
-    pub entries: Vec<(Rc<str>, Rc<str>, Value)>,
+    pub entries: Vec<(Rc<str>, Rc<str>, Value, Collation)>,
+}
+
+/// Effective direct column collation for an expression, when it is a column.
+pub(crate) fn direct_column_collation(expr: &Expr, scope: &Scope) -> Option<Collation> {
+    match expr {
+        Expr::Column { table, name } => scope.column_collation(table.as_deref(), name),
+        Expr::Cast { expr, .. } => direct_column_collation(expr, scope),
+        _ => None,
+    }
+}
+
+/// Collation for an expression used in ORDER BY, GROUP BY or index keys.
+pub(crate) fn expression_collation(expr: &Expr, scope: &Scope) -> Collation {
+    if let Some(c) = crate::collation::explicit_collation(expr) {
+        return c;
+    }
+    direct_column_collation(expr, scope).unwrap_or(Collation::Binary)
+}
+
+fn comparison_collation(left: &Expr, right: &Expr, scope: &Scope) -> Collation {
+    crate::collation::comparison_collation(left, right, &|expr| {
+        direct_column_collation(expr, scope)
+    })
 }
 
 pub(crate) fn table_label_matches(label: &str, wanted: &str) -> bool {
@@ -43,7 +67,7 @@ pub(crate) fn table_label_matches(label: &str, wanted: &str) -> bool {
 impl Scope {
     pub fn get(&self, table: Option<&str>, column: &str) -> Result<Value> {
         let mut found: Option<&Value> = None;
-        for (label, name, value) in &self.entries {
+        for (label, name, value, _) in &self.entries {
             if name.eq_ignore_ascii_case(column)
                 && table.is_none_or(|wanted| table_label_matches(label, wanted))
                 && (table.is_some() || !label.eq_ignore_ascii_case("excluded"))
@@ -55,7 +79,7 @@ impl Scope {
             }
         }
         if found.is_none() && table.is_none() {
-            for (label, name, value) in &self.entries {
+            for (label, name, value, _) in &self.entries {
                 if label.eq_ignore_ascii_case("excluded") && name.eq_ignore_ascii_case(column) {
                     found = Some(value);
                     break;
@@ -70,6 +94,21 @@ impl Scope {
             None => column.to_string(),
         };
         Err(Error::new(format!("no such column: {full}")))
+    }
+    pub(crate) fn column_collation(
+        &self,
+        table: Option<&str>,
+        column: &str,
+    ) -> Option<Collation> {
+        for (label, name, _, collation) in &self.entries {
+            if name.eq_ignore_ascii_case(column)
+                && table.is_none_or(|wanted| table_label_matches(label, wanted))
+                && (table.is_some() || !label.eq_ignore_ascii_case("excluded"))
+            {
+                return Some(*collation);
+            }
+        }
+        None
     }
 }
 
@@ -239,7 +278,7 @@ pub fn contains_aggregate(expr: &Expr) -> bool {
                     .any(|(a, b)| contains_aggregate(a) || contains_aggregate(b))
                 || else_expr.as_deref().is_some_and(contains_aggregate)
         }
-        Expr::Cast { expr, .. } => contains_aggregate(expr),
+        Expr::Cast { expr, .. } | Expr::Collate { expr, .. } => contains_aggregate(expr),
         Expr::InSubquery { expr, .. } => contains_aggregate(expr),
         _ => false,
     }
@@ -314,6 +353,10 @@ pub(crate) fn extract_windows(expr: &Expr, windows: &mut Vec<WindowExpr>) -> Exp
             Expr::Cast { expr, to } => Expr::Cast {
                 expr: Box::new(walk(expr, windows)),
                 to: *to,
+            },
+            Expr::Collate { expr, collation } => Expr::Collate {
+                expr: Box::new(walk(expr, windows)),
+                collation: *collation,
             },
             Expr::Between {
                 expr,
@@ -773,6 +816,7 @@ pub(crate) fn eval_expr_bound(
         Expr::Column { table, name } => {
             crate::query::column(scope, table.as_deref(), name, bindings)
         }
+        Expr::Collate { expr, .. } => eval_expr_bound(expr, scope, group, bindings),
         Expr::ScalarSubquery(_) | Expr::Exists(_) | Expr::InSubquery { .. } => {
             crate::query::eval_subquery(expr, scope, group, bindings)
         }
@@ -800,7 +844,19 @@ pub(crate) fn eval_expr_bound(
                 reject_blobs([&l, &r])?;
                 check_text_bytes(bindings, l.to_text().len().checked_add(r.to_text().len()))?;
             }
-            eval_binary(op, &l, &r)
+            if matches!(
+                op,
+                BinaryOp::Eq
+                    | BinaryOp::Neq
+                    | BinaryOp::Lt
+                    | BinaryOp::LtEq
+                    | BinaryOp::Gt
+                    | BinaryOp::GtEq
+            ) {
+                eval_comparison(op, &l, &r, comparison_collation(left, right, scope))
+            } else {
+                eval_binary(op, &l, &r)
+            }
         }
         Expr::Function {
             name,
@@ -821,8 +877,18 @@ pub(crate) fn eval_expr_bound(
             let v = eval_expr_bound(expr, scope, group, bindings)?;
             let lo = eval_expr_bound(low, scope, group, bindings)?;
             let hi = eval_expr_bound(high, scope, group, bindings)?;
-            let lower = eval_binary(&BinaryOp::GtEq, &v, &lo)?;
-            let upper = eval_binary(&BinaryOp::LtEq, &v, &hi)?;
+            let lower = eval_comparison(
+                &BinaryOp::GtEq,
+                &v,
+                &lo,
+                comparison_collation(expr, low, scope),
+            )?;
+            let upper = eval_comparison(
+                &BinaryOp::LtEq,
+                &v,
+                &hi,
+                comparison_collation(expr, high, scope),
+            )?;
             let inside = sql_and(&lower, &upper)?;
             if *negated {
                 sql_not(inside)
@@ -847,7 +913,13 @@ pub(crate) fn eval_expr_bound(
                 let iv = eval_expr_bound(item, scope, group, bindings)?;
                 if iv.is_null() {
                     unknown = true;
-                } else if v.cmp(&iv) == Ordering::Equal {
+                } else if eval_comparison(
+                    &BinaryOp::Eq,
+                    &v,
+                    &iv,
+                    comparison_collation(expr, item, scope),
+                )? == Value::Boolean(true)
+                {
                     return Ok(Value::Boolean(!*negated));
                 }
             }
@@ -895,7 +967,9 @@ pub(crate) fn eval_expr_bound(
             let equal = match (l.is_null(), r.is_null()) {
                 (true, true) => true,
                 (true, false) | (false, true) => false,
-                _ => l.cmp(&r) == Ordering::Equal,
+                _ => {
+                    comparison_collation(left, right, scope).compare(&l, &r) == Ordering::Equal
+                }
             };
             Ok(Value::Boolean(equal != *negated))
         }
@@ -915,6 +989,7 @@ pub(crate) fn eval_expr_bound(
             let v = eval_expr_bound(expr, scope, group, bindings)?;
             v.cast_to(*to)
         }
+        Expr::Collate { expr, .. } => eval_expr_bound(expr, scope, group, bindings),
     }
 }
 
@@ -930,7 +1005,15 @@ fn eval_case(
         let op = eval_expr_bound(op_expr, scope, group, bindings)?;
         for (when, then) in branches {
             let wv = eval_expr_bound(when, scope, group, bindings)?;
-            if !op.is_null() && !wv.is_null() && op.cmp(&wv) == Ordering::Equal {
+            if !op.is_null()
+                && !wv.is_null()
+                && eval_comparison(
+                    &BinaryOp::Eq,
+                    &op,
+                    &wv,
+                    comparison_collation(op_expr, when, scope),
+                )? == Value::Boolean(true)
+            {
                 return eval_expr_bound(then, scope, group, bindings);
             }
         }
@@ -1030,6 +1113,29 @@ fn eval_arith(op: &BinaryOp, a: &Value, b: &Value) -> Result<Value> {
     Ok(Value::Real(value))
 }
 
+/// Evaluate a comparison under the resolved collation.
+pub(crate) fn eval_comparison(
+    op: &BinaryOp,
+    l: &Value,
+    r: &Value,
+    collation: Collation,
+) -> Result<Value> {
+    if l.is_null() || r.is_null() {
+        return Ok(Value::Null);
+    }
+    let ord = collation.compare(l, r);
+    let b = match op {
+        BinaryOp::Eq | BinaryOp::Is => ord == Ordering::Equal,
+        BinaryOp::Neq => ord != Ordering::Equal,
+        BinaryOp::Lt => ord == Ordering::Less,
+        BinaryOp::LtEq => ord != Ordering::Greater,
+        BinaryOp::Gt => ord == Ordering::Greater,
+        BinaryOp::GtEq => ord != Ordering::Less,
+        _ => false,
+    };
+    Ok(Value::Boolean(b))
+}
+
 pub(crate) fn eval_binary(op: &BinaryOp, l: &Value, r: &Value) -> Result<Value> {
     match op {
         BinaryOp::And => sql_and(l, r),
@@ -1039,22 +1145,7 @@ pub(crate) fn eval_binary(op: &BinaryOp, l: &Value, r: &Value) -> Result<Value> 
         | BinaryOp::Lt
         | BinaryOp::LtEq
         | BinaryOp::Gt
-        | BinaryOp::GtEq => {
-            if l.is_null() || r.is_null() {
-                return Ok(Value::Null);
-            }
-            let ord = l.cmp(r);
-            let b = match op {
-                BinaryOp::Eq => ord == Ordering::Equal,
-                BinaryOp::Neq => ord != Ordering::Equal,
-                BinaryOp::Lt => ord == Ordering::Less,
-                BinaryOp::LtEq => ord != Ordering::Greater,
-                BinaryOp::Gt => ord == Ordering::Greater,
-                BinaryOp::GtEq => ord != Ordering::Less,
-                _ => false,
-            };
-            Ok(Value::Boolean(b))
-        }
+        | BinaryOp::GtEq => eval_comparison(op, l, r, Collation::Binary),
         BinaryOp::Concat => {
             if l.is_null() || r.is_null() {
                 Ok(Value::Null)

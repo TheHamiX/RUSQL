@@ -926,17 +926,28 @@ impl Database {
                 ));
             }
             for index in t.indexes.values() {
+                let rendered = index
+                    .keys
+                    .iter()
+                    .map(|key| match &key.expr {
+                        crate::ast::Expr::Column { table: None, name } => quote_ident(name),
+                        expr => crate::render::expr_sql(expr)
+                            .unwrap_or_else(|_| quote_ident(&index.name)),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let where_sql = index
+                    .where_clause
+                    .as_ref()
+                    .and_then(|expr| crate::render::expr_sql(expr).ok())
+                    .map_or_else(String::new, |expr| format!(" WHERE {expr}"));
                 s.push_str(&format!(
-                    "CREATE {}INDEX IF NOT EXISTS {} ON {} ({});\n",
+                    "CREATE {}INDEX IF NOT EXISTS {} ON {} ({}){};\n",
                     if index.unique { "UNIQUE " } else { "" },
                     quote_ident(&index.name),
                     quote_ident(&t.name),
-                    index
-                        .columns
-                        .iter()
-                        .map(|c| quote_ident(c))
-                        .collect::<Vec<_>>()
-                        .join(", ")
+                    rendered,
+                    where_sql
                 ));
             }
             for name in automatic

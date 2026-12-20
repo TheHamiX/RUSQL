@@ -305,6 +305,8 @@ impl State {
                                     columns: index.columns.clone(),
                                     unique: index.unique,
                                     map: BTreeMap::new(),
+                                    keys: index.keys.clone(),
+                                    where_clause: index.where_clause.clone(),
                                 },
                             )
                         })

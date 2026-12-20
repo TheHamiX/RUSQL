@@ -65,6 +65,7 @@ fn add_column_reuses_column_type_constraint_and_default_parsing() {
             unique: true,
             default: Some(Value::Integer(-7)),
             autoincrement: false,
+            collation: None,
         }),
     };
     for sql in [

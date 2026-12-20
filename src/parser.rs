@@ -12,6 +12,26 @@ pub fn parse_statements(sql: &str) -> Result<Vec<Statement>> {
         .collect())
 }
 
+/// Parse one standalone expression, used for persisted expression indexes.
+pub(crate) fn parse_expression(sql: &str) -> Result<Expr> {
+    let tokens = tokenize(sql)?;
+    let mut p = Parser {
+        tokens,
+        pos: 0,
+        nesting: 0,
+        derived: Vec::new(),
+        parameters: Default::default(),
+    };
+    let expr = p.nested(Self::parse_expr)?;
+    if !p.at_end() {
+        return Err(Error::new(format!(
+            "unexpected {} after expression",
+            describe(p.peek())
+        )));
+    }
+    Ok(expr)
+}
+
 pub(crate) fn parse_with_metadata(
     sql: &str,
 ) -> Result<Vec<(Statement, crate::params::ParameterMetadata)>> {
@@ -365,15 +385,30 @@ impl Parser {
         self.expect_word("on")?;
         let table = self.parse_table_name()?;
         self.expect_symbol(Sym::LParen)?;
-        let mut columns = vec![self.parse_ident()?];
-        while self.match_symbol(Sym::Comma) {
-            columns.push(self.parse_ident()?);
+        let mut keys = Vec::new();
+        let mut columns = Vec::new();
+        loop {
+            let expr = self.nested(Self::parse_expr)?;
+            if let Expr::Column { table: None, name } = &expr {
+                columns.push(name.clone());
+            }
+            keys.push(expr);
+            if !self.match_symbol(Sym::Comma) {
+                break;
+            }
         }
         self.expect_symbol(Sym::RParen)?;
+        let where_clause = if self.match_word("where") {
+            Some(self.nested(Self::parse_expr)?)
+        } else {
+            None
+        };
         Ok(Statement::CreateIndex {
             name,
             table,
             columns,
+            keys,
+            where_clause,
             unique,
             if_not_exists,
         })
@@ -569,6 +604,7 @@ impl Parser {
             unique: false,
             default: None,
             autoincrement: false,
+            collation: None,
         };
         let mut constraints = Vec::new();
         loop {
@@ -623,6 +659,15 @@ impl Parser {
                 );
                 None
             } else if self.match_word("null") {
+                None
+            } else if self.match_word("collate") {
+                if def.collation.is_some() {
+                    return Err(Error::new("COLLATE specified more than once"));
+                }
+                let name = self.parse_ident()?;
+                def.collation = Some(Collation::from_name(&name).ok_or_else(|| {
+                    Error::new(format!("unknown collation: {name}"))
+                })?);
                 None
             } else if self.match_word("autoincrement") {
                 if !def.primary_key || def.data_type != DataType::Integer {
@@ -1471,9 +1516,10 @@ impl Parser {
             }
             let mut push = |child| pending.push((child, depth + 1));
             match node {
-                Expr::Unary { expr, .. } | Expr::IsNull { expr, .. } | Expr::Cast { expr, .. } => {
-                    push(expr.as_ref())
-                }
+                Expr::Unary { expr, .. }
+                | Expr::IsNull { expr, .. }
+                | Expr::Cast { expr, .. }
+                | Expr::Collate { expr, .. } => push(expr.as_ref()),
                 Expr::Binary { left, right, .. } => {
                     push(left.as_ref());
                     push(right.as_ref());
@@ -1786,8 +1832,22 @@ impl Parser {
         } else if self.match_symbol(Sym::Plus) {
             self.nested(Self::parse_unary)
         } else {
-            self.parse_primary()
+            self.parse_collate()
         }
+    }
+
+    fn parse_collate(&mut self) -> Result<Expr> {
+        let mut expr = self.parse_primary()?;
+        while self.match_word("collate") {
+            let name = self.parse_ident()?;
+            let collation = Collation::from_name(&name)
+                .ok_or_else(|| Error::new(format!("unknown collation: {name}")))?;
+            expr = Expr::Collate {
+                expr: Box::new(expr),
+                collation,
+            };
+        }
+        Ok(expr)
     }
 
     fn parse_primary(&mut self) -> Result<Expr> {

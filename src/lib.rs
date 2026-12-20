@@ -28,6 +28,7 @@
 
 pub mod ast;
 pub mod catalog;
+mod collation;
 mod compound;
 mod conflict;
 mod constraints;
@@ -39,6 +40,7 @@ pub mod error;
 pub mod eval;
 pub mod exec;
 mod execution;
+mod index;
 pub mod lexer;
 mod pager;
 mod params;

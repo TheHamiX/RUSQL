@@ -386,6 +386,9 @@ pub(crate) fn expr_sql(expr: &Expr) -> Result<String> {
             out
         }
         Expr::Cast { expr, to } => format!("CAST({} AS {})", expr_sql(expr)?, to.name()),
+        Expr::Collate { expr, collation } => {
+            format!("{} COLLATE {}", wrap(expr)?, collation.name())
+        }
         Expr::ScalarSubquery(query) => format!("({})", statement_sql(query)?),
         Expr::Exists(query) => format!("EXISTS ({})", statement_sql(query)?),
     })

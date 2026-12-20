@@ -13,14 +13,24 @@ pub(crate) fn table_scope(table: &Table, label: &str) -> Scope {
         entries: table
             .columns
             .iter()
-            .map(|c| (label.clone(), Rc::from(c.name.as_str()), Value::Null))
+            .map(|c| {
+                (
+                    label.clone(),
+                    Rc::from(c.name.as_str()),
+                    Value::Null,
+                    c.collation.unwrap_or_default(),
+                )
+            })
             .collect(),
     }
 }
 
 pub(crate) fn children(expr: &Expr) -> Vec<&Expr> {
     match expr {
-        Expr::Unary { expr, .. } | Expr::IsNull { expr, .. } | Expr::Cast { expr, .. } => {
+        Expr::Unary { expr, .. }
+        | Expr::IsNull { expr, .. }
+        | Expr::Cast { expr, .. }
+        | Expr::Collate { expr, .. } => {
             vec![expr]
         }
         Expr::Binary { left, right, .. } => vec![left, right],
@@ -246,7 +256,8 @@ pub(crate) fn source_scope(
         labels.push(label.to_ascii_lowercase());
         let right = crate::query::table(cat, bindings, &join.table)?;
         let on = join_condition(join, &scope, right, &label)?;
-        scope.entries.extend(table_scope(right, &label).entries);
+        let right_scope = table_scope(right, &label);
+        scope.entries.extend(right_scope.entries);
         if let Some(on) = &on {
             expression(on, &scope, false, bindings)?;
         }

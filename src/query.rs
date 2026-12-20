@@ -86,7 +86,7 @@ pub(crate) fn table_label(name: &str, alias: &Option<String>) -> String {
 
 fn local_column(scope: &Scope, table: Option<&str>, name: &str) -> Result<Option<Value>> {
     let mut found: Option<&Value> = None;
-    for (label, column, value) in &scope.entries {
+    for (label, column, value, _) in &scope.entries {
         if column.eq_ignore_ascii_case(name)
             && table.is_none_or(|wanted| crate::eval::table_label_matches(label, wanted))
             && (table.is_some() || !label.eq_ignore_ascii_case("excluded"))
@@ -98,7 +98,7 @@ fn local_column(scope: &Scope, table: Option<&str>, name: &str) -> Result<Option
         }
     }
     if found.is_none() && table.is_none() {
-        for (label, column, value) in &scope.entries {
+        for (label, column, value, _) in &scope.entries {
             if label.eq_ignore_ascii_case("excluded") && column.eq_ignore_ascii_case(name) {
                 found = Some(value);
                 break;
@@ -112,7 +112,7 @@ fn local_column(scope: &Scope, table: Option<&str>, name: &str) -> Result<Option
         scope
             .entries
             .iter()
-            .any(|(label, _, _)| crate::eval::table_label_matches(label, table))
+            .any(|(label, _, _, _)| crate::eval::table_label_matches(label, table))
     }) {
         return Err(Error::new(format!(
             "no such column: {}.{name}",
@@ -737,6 +737,7 @@ pub(crate) fn materialized(
             unique: false,
             default: None,
             autoincrement: false,
+            collation: None,
         });
     }
     Ok(Table {
@@ -1421,6 +1422,13 @@ fn expand_expr(
         Expr::Cast { expr: inner, to } => Expr::Cast {
             expr: Box::new(recurse(inner, state, stack)?),
             to: *to,
+        },
+        Expr::Collate {
+            expr: inner,
+            collation,
+        } => Expr::Collate {
+            expr: Box::new(recurse(inner, state, stack)?),
+            collation: *collation,
         },
         Expr::Between {
             expr: inner,
