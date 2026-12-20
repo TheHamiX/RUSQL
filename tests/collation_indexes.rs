@@ -680,7 +680,7 @@ fn disk_collated_expression_partial_indexes_persist_and_migrate_layout() {
         assert_eq!(
             store
                 .snapshot()
-                .get(&vec![Value::Integer(3)])
+                .get(&[Value::Integer(3)])
                 .unwrap()
                 .unwrap(),
             b"3"
