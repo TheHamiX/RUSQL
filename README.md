@@ -31,10 +31,12 @@ newer:
 cargo install --git https://github.com/TheHamiX/RUSQL.git --tag v0.4.0 --bin rusql
 ```
 
-The prebuilt archive is Linux-only. The source and tests also build on Windows.
-On Windows, durable storage syncs files and relies on NTFS metadata journaling
-because the standard library cannot sync a directory. Linux is tested here;
-Windows runtime is not verified by the Linux test suite.
+The prebuilt archive is Linux-only. The source and tests build on Linux, macOS
+and Windows, and hosted CI runs fmt, Clippy, debug/release/doc tests and
+examples on all three platforms, plus the Rust 1.89 MSRV check; hard-memory
+acceptance runs remain Linux-only. On Unix, durable storage syncs the parent
+directory. On Windows, durable storage syncs files and relies on NTFS metadata
+journaling because the standard library cannot sync a directory.
 
 ```sh
 cargo run --release -- app.db --atomic -f examples/embedded.sql
@@ -50,7 +52,7 @@ cargo run -- --help
 cargo install --path . --bin rusql
 ```
 
-A database path is required. On Unix, durable storage also syncs the parent directory. Windows builds compile for the disk engine, but the Linux suite does not verify Windows runtime behavior.
+A database path is required. On Unix, durable storage also syncs the parent directory; Windows relies on file flushes and NTFS metadata journaling.
 
 Run UTF-8 SQL with `-e`, `-f FILE`, `-f -` or piped stdin:
 
@@ -161,7 +163,7 @@ Prepare one statement, then supply Rust `Value`s without SQL interpolation. Hand
 | Attach | `ATTACH [DATABASE] 'file' AS name`, `DETACH [DATABASE] name`; `name.table`, `name.table.col` and `name.table.*` references |
 | Expressions | arithmetic, bitwise `&` `|` `<<` `>>` `~`, comparison, three-valued AND/OR/NOT, concatenation, IS [NOT] NULL, IS / IS NOT, BETWEEN/IN/LIKE/GLOB, CASE, CAST |
 | Aggregates | COUNT, SUM, AVG, MIN, MAX; DISTINCT arguments and COUNT(*) |
-| Window functions | ROW_NUMBER, RANK, DENSE_RANK, COUNT, SUM, AVG, MIN, MAX; OVER ([PARTITION BY ...] [ORDER BY ...] [ROWS/RANGE frame]); frames support BETWEEN with UNBOUNDED/N PRECEDING/FOLLOWING and CURRENT ROW, and aggregate windows default to peers-inclusive peers or the whole partition |
+| Window functions | ROW_NUMBER, RANK, DENSE_RANK, COUNT, SUM, AVG, MIN, MAX; OVER ([PARTITION BY ...] [ORDER BY ...] [ROWS/RANGE frame]); frames support BETWEEN with UNBOUNDED/N PRECEDING/FOLLOWING and CURRENT ROW; aggregate windows use the whole partition without ORDER BY and a peers-inclusive running frame with ORDER BY |
 | Functions | COALESCE/IFNULL/NULLIF/TYPEOF; text case/length/trim (optional character set)/substring/replace/instr/hex/unhex/quote/unicode/char/concat/concat_ws; ABS/FLOOR/CEIL/ROUND/SQRT/POWER/SIGN/MOD/LN/LOG/LOG2/LOG10/EXP; IIF/IF, LIKELY/UNLIKELY/LIKELIHOOD, LIKE/GLOB, PRINTF/FORMAT; scalar MIN/MAX with two or more arguments |
 | Transactions | BEGIN / START TRANSACTION, COMMIT / END, ROLLBACK; SAVEPOINT name, RELEASE [SAVEPOINT] name, ROLLBACK [TRANSACTION] TO [SAVEPOINT] name |
 | Comments | line comments and nested block comments |
@@ -182,7 +184,7 @@ Foreign-key actions support NO ACTION, RESTRICT, CASCADE, SET NULL and SET DEFAU
 
 Disk indexes store ordered composite keys plus a row id, so leading equality prefixes and single-column range bounds (`<`, `<=`, `>`, `>=`, `BETWEEN`) scan only matching index entries; the full WHERE/ON predicate always decides every row. Key components longer than 32 encoded bytes are stored as fixed-size digests so long TEXT/BLOB keys still fit a page; equality probes and joins match digests, while range probes on an index that holds any digest fall back to a full scan. A small cost-based planner compares full-scan and index costs and chooses the cheapest access path for SELECT, UPDATE, DELETE and equality joins. Costs use fixed selectivity estimates (no persisted ANALYZE statistics), disjunctions fall back to a scan, and columns that are not a leading index column cannot use the index. Files written with the old hashed index layout still read through it and are upgraded once on their first write. Other joins and foreign-key checks can perform repeated scans: bounded RAM does not imply constant runtime.
 
-Disk commits are incremental: a row-only commit writes just its data pages and skips the unchanged catalog checkpoint record. Pages orphaned by a committed transaction (old COW path pages, replaced overflow values and deleted keys) return to an in-memory free list and are reused in place by later commits when no snapshot reader is alive. While any snapshot (including clones, cursors and pinned snapshots) is alive, pages freed by commits are kept and not reused. Rewriting a leaf drops deleted-key tombstones whenever a live entry remains; a fully deleted leaf keeps its tombstones until another live entry reuses it or `vacuum` compacts it. The free list is not persisted: after reopen those pages stay until `vacuum` copies only live rows, schema, indexes and metadata (preserving identities and REAL bits). Page headers and pages are checksummed and validated for type, identity, generation and snapshot frontier; corrupt, truncated or stale pages fail closed.
+Disk commits are incremental: a row-only commit writes just its data pages and skips the unchanged catalog checkpoint record. Pages orphaned by a committed transaction (old copy-on-write path pages and replaced overflow values) return to an in-memory free list and are reused in place by later commits when no snapshot reader is alive. While any snapshot (including clones, cursors and pinned snapshots) is alive, pages freed by commits are kept and not reused. Rewriting a leaf drops deleted-key tombstones whenever a live entry remains; a fully deleted leaf keeps its tombstones until another live entry reuses it or `vacuum` compacts it. The free list is not persisted: after reopen those pages stay until `vacuum` copies only live rows, schema, indexes and metadata (preserving identities and REAL bits). Page-file headers and 4096-byte pages are CRC-32 checksummed and validated for type, layout, identity, generation and snapshot frontier; corrupt, truncated or stale pages fail closed.
 
 Recursive CTEs (`WITH RECURSIVE`) iterate a base arm and one or more UNION / UNION ALL recursive arms. Recursive arms cannot use aggregates, GROUP BY, INTERSECT/EXCEPT or a global ORDER BY / LIMIT, and iteration stops after 1000 rounds with an error. `SAVEPOINT` outside a transaction starts one; `RELEASE` discards a savepoint and later ones without committing. `INTERSECT ALL` and `EXCEPT ALL` keep row multiplicities. GROUP BY accepts 1-based output ordinals and output aliases; ORDER BY accepts them in plain and compound SELECTs. Type length/precision/scale parameters (`VARCHAR(255)`, `DECIMAL(10,2)`) parse and are ignored. Window functions are allowed only in SELECT projections and ORDER BY of non-grouped queries. They support `ROWS` and `RANGE` frames (`BETWEEN ... AND ...` or a single start bound); RANGE offsets need exactly one numeric ORDER BY term and treat NULLs as peers. Window functions reject DISTINCT arguments, nested aggregates, GROUP BY together with aggregates, and `GROUPS` frames.
 
@@ -190,9 +192,9 @@ Recursive CTEs (`WITH RECURSIVE`) iterate a base arm and one or more UNION / UNI
 
 Views are read-only named queries. `CREATE VIEW name [(columns)] AS SELECT ...` stores the rendered query in catalog storage and in WAL metadata; references expand to derived sources inside the enclosing statement, so views work in joins, subqueries, CTEs and DML predicates. Views can reference other views; cycles fail with `view cycle`. View definitions cannot use parameters. `DROP VIEW [IF EXISTS]` removes a view; a view and a table cannot share a name. `SELECT *` on a view returns the view's output columns.
 
-Pragmas are read-only introspection statements that return rows: `PRAGMA table_info(table)` (cid, name, type, notnull, dflt_value, pk), `PRAGMA table_list`, `PRAGMA index_list(table)`, `PRAGMA integrity_check`, `PRAGMA foreign_keys` (always 1), and `PRAGMA database_list`. Unknown pragmas, missing/extra arguments and setter forms (`PRAGMA x = y`) are rejected.
+Pragmas are read-only introspection statements that return rows: `PRAGMA table_info(table)` (cid, name, type, notnull, dflt_value, pk), `table_xinfo(table)`, `table_list`, `index_list(table)`, `index_info(index)`, `foreign_key_list(table)`, `integrity_check`, `foreign_keys` (always 1), `database_list`, `encoding`, `journal_mode`, `page_size` and `collation_list`. Unknown pragmas, missing/extra arguments and setter forms (`PRAGMA x = y`) are rejected.
 
-Triggers run per row in the memory, v2 and disk engines. Body statements must be `INSERT`, `INSERT ... SELECT`, `UPDATE` or `DELETE`; `INSTEAD OF` triggers are rejected. `OLD` and `NEW` are read-only. A trigger that fires itself deeper than 64 levels fails with `trigger recursion depth exceeded`, and a failed trigger rolls back the whole statement. Dropping a table drops its triggers. Trigger definitions persist in catalog storage and WAL/checkpoint metadata; SQL dump currently omits triggers.
+Triggers run per row in the memory, v2 and disk engines. Body statements must be `INSERT`, `INSERT ... SELECT`, `UPDATE` or `DELETE`; `INSTEAD OF` triggers are rejected. `OLD` and `NEW` are read-only. A trigger that fires itself deeper than 64 levels fails with `trigger recursion depth exceeded`, and a failed trigger rolls back the whole statement. Dropping a table drops its triggers. Trigger definitions persist in catalog storage and WAL/checkpoint metadata; `schema_sql` and CLI `.schema` include them, while `dump_sql` and CLI `.dump` currently omit them.
 
 `ATTACH` makes another database visible as `name.table` for SELECT, JOIN, INSERT, UPDATE and DELETE. A catalog-format file is read and written, and writes are saved back to its file. A paged disk-format file is readable but read-only (`attached database name is read-only`). Triggers cannot be created on attached tables, and DDL (`CREATE TABLE` etc.) on attached tables is not supported. Attached databases are not part of SQL dump. In the v2 and disk engines attachment state is kept in commit metadata, so it also survives reopening the main database; this differs from SQLite where ATTACH is per connection.
 
@@ -226,9 +228,9 @@ Scripts passed to the CLI may use sqlite3-style dot commands: `.tables [pattern]
 
 ## Persistence and resource bounds
 
-Private pages are synced before a fixed-size root journal record is appended and synced. Journal sync decides commit. A later redundant-manifest failure preserves the committed receipt and fences writes until reopen. Ambiguous journal failures report `OutcomeUnknown`; callers must reopen and reconcile instead of assuming rollback. Recovery streams descriptors without reconstructing all rows. Checkpoint rotates root metadata instead of serializing the database.
+WAL frames, checkpoint descriptors and 4096-byte pages are versioned and CRC-32 validated. Private pages are synced before a fixed-size root journal record is appended and synced. Journal sync decides commit. A later redundant-manifest failure preserves the committed receipt and fences writes until reopen. Ambiguous journal failures report `OutcomeUnknown`; callers must reopen and reconcile instead of assuming rollback. Recovery streams descriptors without reconstructing all rows, truncates only an incomplete WAL tail and fails closed on corrupt, duplicate, gapped or oversized records. Checkpoint publication replaces `.checkpoint` before rotating the WAL header.
 
-Keep the root journal, `.pages` and `.checkpoint` files together. Use export for a consistent backup. The page file is append-only; rollback, update and delete can leave unreachable pages. `Database::vacuum(DEST)` (CLI `--vacuum DEST`) writes a compacted fresh database that contains only live pages, using bounded RAM while the source stays open and unchanged; open DEST instead of the old file when you want to reclaim disk space.
+Keep the root journal, `.pages` and `.checkpoint` files together. Use export for a consistent backup. The page file is append-only; rollback, update and delete can leave unreachable pages. `Database::vacuum(DEST)` (CLI `--vacuum DEST`) writes a compacted fresh database that contains only live rows, schema, indexes and metadata with preserved identities and REAL bits, using bounded RAM while the source and its pinned snapshots stay intact. `DEST` must be fresh and must not alias the source or its reserved sidecars; the temporary snapshot and sidecars are removed on success, cancellation or error, and an interrupted destination migration keeps its documented incomplete marker. Open DEST instead of the old file to reclaim disk space.
 
 RAM contains bounded schema/metadata, configured cache pages, sort runs/merge readers and individual decoded records. A single record must fit its record limit. Aggregate database size does not determine resident memory. `Database::default_options()` lifts total intermediate relation quotas for disk execution; explicitly lower logical quotas still apply. Work, output, SQL, metadata and per-value limits remain independent. Query collectors enforce output limits; streaming APIs permit larger output.
 
