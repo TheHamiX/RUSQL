@@ -449,7 +449,7 @@ fn kills_at_every_wal_recovery_truncation_boundary_and_repeatedly_recover() {
         complete.truncate(complete.len() - 5);
         std::fs::write(t.file(), complete).unwrap();
         kill_at_barrier(&t, &format!("wal-recovery|{barrier:?}"));
-        let (mut log, recovery) = DurableLog::open(&t.file(), 32768).unwrap();
+        let (log, recovery) = DurableLog::open(&t.file(), 32768).unwrap();
         assert_eq!(recovery.commits.len(), 1, "{barrier:?}");
         assert_eq!(recovery.commits[0].payload, b"retained");
         drop(log);
