@@ -731,7 +731,8 @@ fn disk_collated_expression_partial_indexes_persist_and_migrate_layout() {
 #[test]
 fn catalog_plain_format_extends_compatibly_for_collations_and_expression_indexes() {
     use rusql::catalog::Catalog;
-    let legacy = "RUSQL\nTABLE\tt\nCOL\tn\tINTEGER\t0\t0\t0\t-\nIDX\tix\t0\tn\nROW\ti1\nENDTABLE\n";
+    let legacy =
+        "RUSQL\nTABLE\ttt\nCOL\ttn\tINTEGER\t0\t0\t0\t-\nIDX\ttix\t0\ttn\nROW\ti1\nENDTABLE\n";
     let old = Catalog::from_storage_string(legacy).unwrap();
     assert_eq!(old.to_storage_string(), legacy);
 
