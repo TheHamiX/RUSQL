@@ -54,9 +54,16 @@ only `RUSQL\n` produces the same bytes as a valid legacy empty catalog. The
 envelope cannot detect complete removal of its metadata; its integrity checks
 apply when the envelope remains identifiable.
 
-`Catalog::to_storage_string` preserves the original plain serialization API.
-`from_storage_string` accepts both forms and verifies envelopes before parsing
-catalog records. `max_storage_bytes` bounds physical file bytes, including
+`Catalog::to_storage_string` preserves the original plain serialization API
+for catalogs without collations, expression keys or partial indexes. New
+features extend that plain record stream compatibly: `COL` accepts optional
+trailing AUTOINCREMENT and `COLLATE` fields, expression/partial index records
+use `IDX2`, and a catalog using those features starts with a `FORMAT` record
+carrying version 2 after `RUSQL`. Older plain `RUSQL` files without `FORMAT`
+remain readable and load as version 1; `FORMAT` versions other than 1 or 2 are
+rejected.
+`from_storage_string` accepts both envelope and plain forms and verifies
+envelopes before parsing catalog records. `max_storage_bytes` bounds physical file bytes, including
 envelope metadata. A legacy file near that limit may need a larger limit after
 its first successful save. The catalog and snapshot payload are still
 materialized in memory; this format does not introduce an on-disk B-tree.

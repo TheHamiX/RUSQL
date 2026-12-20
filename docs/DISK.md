@@ -84,8 +84,16 @@ and a cost-based planner (fixed selectivity estimates, no persisted ANALYZE
 statistics) chooses between those probes and a full scan for SELECT, UPDATE,
 DELETE and equality joins. The full predicate always rechecks every row. Key
 components over 32 encoded bytes are indexed as fixed-size digests; range
-probes on an index that holds a digest fall back to a full scan. Files with the
-older hashed index layout remain readable and upgrade on first write.
+probes on an index that holds a digest fall back to a full scan. Index layout
+marker `3` stores collation-normalized keys for declared `BINARY`/`NOCASE`/
+`RTRIM` columns, deterministic expression keys and partial-index predicates
+(rows excluded by a false/NULL predicate have no index entry). The planner uses
+a key only when the predicate expression and effective collation match and, for
+a partial index, the query contains its predicate as a top-level conjunct;
+otherwise it scans. Existing unmarked hashed-layout files remain readable
+through their legacy probe/scan and upgrade on first write; older ordered
+layout marker `2` files remain readable through scans and rebuild as marker
+`3` on their first write.
 
 ### Commit, checkpoint and recovery protocol
 

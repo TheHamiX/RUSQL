@@ -104,6 +104,28 @@ readers, WAL and page projection have their own documented semantics and limits.
   sources and unmatched rows affect zero rows, NULL assignments remain NULL,
   and errors, constraint failures, triggers and output limits roll back the
   statement or transaction. No disk format or metadata fields changed.
+- `COLLATE BINARY|NOCASE|RTRIM` applies to TEXT comparisons (`=`, `!=`, `<`,
+  `<=`, `>`, `>=`, `BETWEEN`, `IN`, `IS`, CASE and join equality), `ORDER BY`,
+  `GROUP BY` and index keys; non-TEXT values keep normal order and NULLs remain
+  distinct. Column declarations set defaults and postfix `expr COLLATE`
+  overrides them (explicit COLLATE, then column collation, then BINARY).
+  Unknown names, duplicate column COLLATE and `ON CONFLICT` COLLATE fail
+  explicitly; UNIQUE/PK keys compare under their effective collation with NULL
+  keys exempt.
+- `CREATE [UNIQUE] INDEX` supports deterministic scalar expression keys and
+  optional partial `WHERE` predicates (no parameters, subqueries, aggregates,
+  windows, `*` or other-table qualifiers). Index maps/page entries normalize
+  keys by effective collation, include only predicate-true partial rows, and
+  update on INSERT/UPDATE/DELETE/ALTER RENAME/rollback. The planner uses an
+  index only with matching expression and collation and, for partial indexes,
+  a matching top-level query conjunct; mismatches scan safely. Expression keys
+  report cid -2/NULL in `PRAGMA index_info`, DROP COLUMN rejects referenced
+  columns, and RENAME rewrites expressions/predicates. Catalog storage keeps
+  legacy plain records readable and adds optional `COL` AUTOINCREMENT/COLLATE
+  fields, `IDX2` expression/predicate records and `FORMAT` version 2; disk
+  layout marker `3` replaces marker `2` (old marker-2 and unmarked hash files
+  remain readable through scans and rebuild on first write). Dumps, restores and
+  schema export preserve column COLLATE, expression keys and partial WHERE.
 
 ## Compatibility and operational limits
 
@@ -121,8 +143,10 @@ additive. `Statement::Insert` and `Statement::InsertSelect` gained optional
 `Statement::CreateTable` and `Statement::CreateConstrainedTable` gained a
 `temporary` field, `Statement::CreateTableAs` is new, and `Statement::Update`
 gained `alias` and `from` fields; `Catalog` gained a connection-local `temp`
-namespace (`TempCatalog`). Constructing these literals requires the new fields.
-See the README for supported syntax and API examples.
+namespace (`TempCatalog`). `ColumnDef` gained `collation`, `Expr` gained
+`Collate`, `IndexDef` gained `keys`/`where_clause`, and `Statement::CreateIndex`
+gained `keys`/`where_clause` fields. Constructing these literals requires the
+new fields. See the README for supported syntax and API examples.
 
 New saves retain the first RUSQL line and add a version 1 envelope/constraint
 records. Existing plain files load and migrate on successful save; old binaries
