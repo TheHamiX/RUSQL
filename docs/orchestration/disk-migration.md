@@ -151,6 +151,13 @@ audited against the existing whole-file journal protocol and now has a
 dedicated failure regression preserving both the current database and an
 existing destination with a corrupt journal.
 
+Interrupted create-only publication can leave a hidden
+`.<name>.<pid>.<counter>.new` hard-link sibling beside a complete destination.
+Migration source validation removes matching stale publication siblings before
+the Unix hard-link alias check, and the source `.lock` is explicitly unlocked
+when migration returns so an inherited descriptor in a concurrently spawned
+process cannot keep the source busy.
+
 Deterministic private hooks exercise child-process process exits at every export
 create barrier (write, sync, link, directory sync) and every migration marker
 step (creation, write, sync, directory sync, destination creation, import,

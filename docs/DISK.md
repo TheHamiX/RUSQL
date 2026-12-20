@@ -182,7 +182,11 @@ streamed, synced and hard-linked into place, then the parent directory is
 synced; the temporary file is removed on success or ordinary failure. An
 interrupted export leaves either a complete destination or no destination,
 with only an ignored hidden temporary file possibly left by process death.
-Existing destinations, symlinks, reserved source sidecar aliases, cancellation,
+When such a destination is used as a migration source, stale hidden
+`<name>.<pid>.<counter>.new` hard-link siblings are removed before the source's
+Unix hard-link alias check; migration also explicitly unlocks the source `.lock`
+on return so an inherited descriptor in a concurrently spawned process cannot
+keep it busy. Existing destinations, symlinks, reserved source sidecar aliases, cancellation,
 stream errors and disk-full failures preserve the destination and clean the
 temporary file. CLI `--export-csv` and `--dump` file outputs use the same
 create-only publication; `-` still streams to stdout. On Unix each publication

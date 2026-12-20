@@ -1,3 +1,66 @@
+# Atomic backup, restore and migration publication (2026-12-20)
+
+Commit `f05f475174ddd4c9ab1eeeb9f909d36718e9a5b1` on `main` passed the
+complete GitHub Actions matrix
+([run 50572587399](https://github.com/TheHamiX/RUSQL/actions/runs/50572587399)):
+
+| Job | Measured result |
+| --- | --- |
+| `msrv` (`cargo +1.89.0 check --all-targets`) | passed |
+| `check (ubuntu-latest)` | passed — fmt, denied-warning Clippy, debug/release all-target tests, doc tests, examples and CLI smoke |
+| `check (macos-latest)` | passed — same steps |
+| `check (windows-latest)` | passed — same steps |
+| `optional (accelerated\|bwtree\|replication\|uring)` | all passed — locked fmt, Clippy, tests, bench check, doc tests and Rust 1.89 checks |
+| `disk-memory` | skipped — manual `workflow_dispatch` 512 MiB/128 MiB acceptance |
+
+Publication and recovery hardening in this change:
+
+- A shared create-only protocol writes a uniquely named sibling temporary file
+  (private mode on Unix), streams and syncs it, closes it, publishes it with a
+  hard link that cannot replace an existing destination, syncs the parent
+  directory (no-op fallback where the standard library cannot sync directories)
+  and removes the temporary file. Before publication errors map to
+  `NotCommitted`; after the link they map to `OutcomeUnknown`. Ordinary errors,
+  cancellation, stream errors and disk-full failures remove the temporary file
+  and preserve any existing destination. `migration::export`,
+  `migration::export_legacy` and CLI `--export-csv`/`--dump` file outputs use
+  it; CLI file output is streamed through a buffered writer without buffering
+  the whole export in memory.
+- Migration normalizes source and destination leaf paths under canonical
+  parents and rejects destinations whose main or sidecar paths overlap the
+  source or any possible source sidecar. It creates, syncs and directory-syncs
+  the `.migration-incomplete` marker before creating destination files, drops
+  the marker handle before destination creation (required on Windows), and
+  treats marker removal plus parent-directory sync as publication; a directory
+  sync error after marker removal reports `OutcomeUnknown`. Failed destinations
+  are retained with their synced marker so normal open refuses them and retry
+  uses a fresh destination; source bytes are never rewritten.
+- A destination used as a migration source cleans stale hidden
+  `.<name>.<pid>.<counter>.new` hard-link siblings left by an interrupted
+  create-only publication before the Unix hard-link alias check. Migration
+  explicitly unlocks its source `.lock` on return so an inherited descriptor in
+  a concurrently spawned process cannot keep the source busy.
+- `save_as` already used the whole-file journal replacement protocol; a new
+  regression covers a corrupt journal destination while preserving both the
+  current database and existing destination bytes.
+
+New deterministic tests in `src/v2/disk_migration.rs` cover child-process exits
+at every export create barrier (write, sync, link and directory sync) and every
+migration marker/publication step, observer-error destination state, cancelled
+export temporary cleanup, stale publication-link cleanup during migration,
+symlink and overlapping-sidecar rejection, and migration/export crash recovery
+on Linux, macOS and Windows. `tests/disk_cli.rs` covers atomic create-only CLI
+file export preserving existing destinations and leaving no temporary files;
+`tests/recovery.rs` covers `save_as` failure preserving the current database
+and existing destination. Existing legacy, old-v2, `RUSQLX1` and SQLite
+migration fixtures continue to verify readable sources and preserved
+identity/metadata; no disk format bytes or SQL behavior changed.
+Tests exercise Linux, macOS and Windows runtime paths in the matrix, while the
+symlink-specific assertions are Unix-only. This record makes no hardware
+power-loss claim beyond the executed process-interruption and fault tests.
+
+---
+
 # Page validation, reuse and vacuum hardening (2026-12-20)
 
 Commit `ff13f8a` on `main` passed the complete GitHub Actions matrix
