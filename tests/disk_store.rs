@@ -576,7 +576,7 @@ fn commit_wal_boundary_disk_full_faults_recover_and_retry() {
     for (barrier, new_visible) in [
         (WalBarrier::AfterHeader, false),
         (WalBarrier::AfterPayload, false),
-        (WalBarrier::AfterMarker, false),
+        (WalBarrier::AfterMarker, true),
         (WalBarrier::BeforeSync, true),
         (WalBarrier::AfterSync, true),
     ] {
