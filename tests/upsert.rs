@@ -659,12 +659,16 @@ fn upsert_and_conflict_algorithms_preserve_autoincrement_counters() {
 
 #[test]
 fn work_limits_abort_conflict_statements_without_partial_rows() {
-    for (engine, mut db) in low_work_engines(7) {
+    for (engine, mut db) in low_work_engines(12) {
         db.execute_sql("CREATE TABLE t(id INTEGER PRIMARY KEY, k TEXT UNIQUE)")
             .unwrap_or_else(|error| panic!("{engine}: {error}"));
         db.execute_sql("INSERT INTO t VALUES (1,'a')")
             .unwrap_or_else(|error| panic!("{engine}: {error}"));
-        let error = exec(&mut *db, "INSERT OR IGNORE INTO t VALUES (2,'a'),(3,'b')").unwrap_err();
+        let error = exec(
+            &mut *db,
+            "INSERT OR IGNORE INTO t VALUES (2,'a'),(3,'b'),(4,'c'),(5,'d'),(6,'e')",
+        )
+        .unwrap_err();
         assert!(
             error.contains("execution work limit exceeded"),
             "{engine}: {error}"
