@@ -180,11 +180,7 @@ fn exec(db: &mut dyn Engine, sql: &str) -> Result<QueryResult, String> {
     Ok(results.pop().expect("statement result"))
 }
 
-fn returning(
-    db: &mut dyn Engine,
-    sql: &str,
-    engine: &str,
-) -> (Vec<String>, Vec<Vec<Value>>) {
+fn returning(db: &mut dyn Engine, sql: &str, engine: &str) -> (Vec<String>, Vec<Vec<Value>>) {
     match exec(db, sql).unwrap_or_else(|error| panic!("{engine}: {sql}: {error}")) {
         QueryResult::Select { columns, rows } => (columns, rows),
         other => panic!("{engine}: expected RETURNING rows for {sql}, got {other:?}"),
@@ -297,10 +293,7 @@ fn returning_insert_update_delete_defaults_and_nulls() {
         assert_eq!(columns, vec!["id", "n", "name"], "{engine}");
         assert_eq!(
             rows,
-            vec![
-                vec![i(1), i(6), t("a")],
-                vec![i(2), i(6), t("b")]
-            ],
+            vec![vec![i(1), i(6), t("a")], vec![i(2), i(6), t("b")]],
             "{engine} update rows"
         );
 
@@ -415,11 +408,8 @@ fn returning_empty_inputs_and_conflict_skips() {
         assert_eq!(columns, vec!["id", "n"], "{engine}");
         assert!(rows.is_empty(), "{engine} empty UPDATE");
 
-        let (columns, rows) = returning(
-            &mut *db,
-            "DELETE FROM t WHERE id = 42 RETURNING id",
-            engine,
-        );
+        let (columns, rows) =
+            returning(&mut *db, "DELETE FROM t WHERE id = 42 RETURNING id", engine);
         assert_eq!(columns, vec!["id"], "{engine}");
         assert!(rows.is_empty(), "{engine} empty DELETE");
 
@@ -510,11 +500,7 @@ fn upsert_and_replace_returning_report_affected_rows() {
             "INSERT OR REPLACE INTO t(id, k, n) VALUES (1, 'a', 11) RETURNING id, k, n",
             engine,
         );
-        assert_eq!(
-            rows,
-            vec![vec![i(1), t("a"), i(11)]],
-            "{engine} OR REPLACE"
-        );
+        assert_eq!(rows, vec![vec![i(1), t("a"), i(11)]], "{engine} OR REPLACE");
 
         let (columns, rows) = returning(
             &mut *db,
@@ -526,10 +512,7 @@ fn upsert_and_replace_returning_report_affected_rows() {
 
         assert_eq!(
             db.rows("SELECT id, k, n FROM t ORDER BY id"),
-            vec![
-                vec![i(1), t("a"), i(11)],
-                vec![i(2), t("b"), i(7)]
-            ],
+            vec![vec![i(1), t("a"), i(11)], vec![i(2), t("b"), i(7)]],
             "{engine}"
         );
     }
@@ -591,10 +574,7 @@ fn returning_snapshot_visibility_for_subqueries() {
         );
         assert_eq!(
             rows,
-            vec![
-                vec![i(3), i(11), i(2)],
-                vec![i(4), i(12), i(2)]
-            ],
+            vec![vec![i(3), i(11), i(2)], vec![i(4), i(12), i(2)]],
             "{engine} INSERT SELECT snapshot"
         );
         assert_eq!(
@@ -738,11 +718,7 @@ fn returning_constraint_failure_and_statement_rollback() {
             "{engine} check rollback"
         );
 
-        assert!(exec(
-            &mut *db,
-            "INSERT INTO req VALUES (1, NULL) RETURNING id"
-        )
-        .is_err());
+        assert!(exec(&mut *db, "INSERT INTO req VALUES (1, NULL) RETURNING id").is_err());
         assert_eq!(
             db.rows("SELECT COUNT(*) FROM req"),
             vec![vec![i(0)]],
@@ -784,7 +760,11 @@ fn returning_transaction_and_savepoint_rollback() {
         assert_eq!(rows, vec![vec![i(10), i(10)]], "{engine} insert in tx");
         db.execute_sql("SAVEPOINT s")
             .unwrap_or_else(|error| panic!("{engine}: {error}"));
-        let (_, rows) = returning(&mut *db, "UPDATE t SET n = 99 WHERE id = 10 RETURNING n", engine);
+        let (_, rows) = returning(
+            &mut *db,
+            "UPDATE t SET n = 99 WHERE id = 10 RETURNING n",
+            engine,
+        );
         assert_eq!(rows, vec![vec![i(99)]], "{engine} update in savepoint");
         db.execute_sql("ROLLBACK TO s;")
             .unwrap_or_else(|error| panic!("{engine}: {error}"));
@@ -861,9 +841,7 @@ fn returning_prepared_parameters_and_reuse() {
                 "{engine} prepared insert"
             );
         }
-        let error = db
-            .execute_prepared(&insert, &[i(5), i(50)])
-            .unwrap_err();
+        let error = db.execute_prepared(&insert, &[i(5), i(50)]).unwrap_err();
         assert!(error.contains("expected 3 parameters"), "{engine}: {error}");
 
         let update = db
@@ -879,11 +857,7 @@ fn returning_prepared_parameters_and_reuse() {
             "{engine} prepared update"
         );
 
-        let error = exec(
-            &mut *db,
-            "INSERT INTO t(id, n) VALUES (6, 60) RETURNING ?",
-        )
-        .unwrap_err();
+        let error = exec(&mut *db, "INSERT INTO t(id, n) VALUES (6, 60) RETURNING ?").unwrap_err();
         assert!(error.contains("unbound parameter"), "{engine}: {error}");
     }
 }
@@ -897,11 +871,7 @@ fn returning_output_limits_roll_back_statement() {
     for (engine, mut db) in limited_engines(rows_limits) {
         db.execute_sql("CREATE TABLE t(n INT);")
             .unwrap_or_else(|error| panic!("{engine}: {error}"));
-        let error = exec(
-            &mut *db,
-            "INSERT INTO t(n) VALUES (1), (2) RETURNING n",
-        )
-        .unwrap_err();
+        let error = exec(&mut *db, "INSERT INTO t(n) VALUES (1), (2) RETURNING n").unwrap_err();
         assert!(
             error.contains("output row limit exceeded"),
             "{engine}: {error}"
