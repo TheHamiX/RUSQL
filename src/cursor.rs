@@ -49,7 +49,7 @@ enum CursorMode {
 struct Stream {
     snapshot: Arc<Catalog>,
     table: Option<String>,
-    names: Vec<(Rc<str>, Rc<str>)>,
+    names: Vec<crate::exec::ColumnName>,
     projections: Vec<Expr>,
     predicate: Option<Expr>,
     position: usize,

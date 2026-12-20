@@ -158,11 +158,11 @@ pub(crate) fn key_values(
             })
             .collect()
     };
-    if values.iter().any(Value::is_null) {
+    Ok(if values.iter().any(Value::is_null) {
         None
     } else {
         Some(values)
-    }
+    })
 }
 
 pub(crate) fn matches(

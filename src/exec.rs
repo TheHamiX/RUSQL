@@ -1682,7 +1682,7 @@ fn ordered_matches(
 type UpdatePlan<'a> = (
     Vec<(usize, &'a Expr)>,
     String,
-    Vec<(Rc<str>, Rc<str>)>,
+    Vec<ColumnName>,
     Vec<ColumnDef>,
     Vec<crate::value::DataType>,
     Vec<(usize, Row, Row)>,
@@ -2487,7 +2487,7 @@ fn plan_group_by(groups: &[Expr], projections: &[Proj<'_>], binding: &Scope) -> 
             let is_source = binding
                 .entries
                 .iter()
-                .any(|(_, column, _)| column.eq_ignore_ascii_case(name));
+                .any(|(_, column, _, _)| column.eq_ignore_ascii_case(name));
             if !is_source {
                 let mut matches = projections
                     .iter()

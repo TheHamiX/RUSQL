@@ -22,7 +22,7 @@ pub(crate) fn parse_expression(sql: &str) -> Result<Expr> {
         derived: Vec::new(),
         parameters: Default::default(),
     };
-    let expr = p.nested(Self::parse_expr)?;
+    let expr = p.nested(|parser| parser.parse_expr())?;
     if !p.at_end() {
         return Err(Error::new(format!(
             "unexpected {} after expression",

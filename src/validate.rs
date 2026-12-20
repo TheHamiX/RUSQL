@@ -195,13 +195,13 @@ pub(crate) fn join_condition(
         let mut matches = left
             .entries
             .iter()
-            .filter(|(_, column, _)| column.eq_ignore_ascii_case(name));
+            .filter(|(_, column, _, _)| column.eq_ignore_ascii_case(name));
         let first = matches.next();
         if matches.next().is_some() {
             return Err(Error::new(format!("ambiguous column: {name}")));
         }
         first
-            .map(|(label, column, _)| (label.to_string(), column.to_string()))
+            .map(|(label, column, _, _)| (label.to_string(), column.to_string()))
             .ok_or_else(|| {
                 Error::new(format!(
                     "cannot join using column {name} - column not present in both tables"

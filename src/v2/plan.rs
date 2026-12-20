@@ -121,7 +121,6 @@ pub(crate) fn index_definitions(catalog: &Catalog, table: &Table) -> Vec<IndexIn
     out
 }
 
-#[derive(Default)]
 struct Term {
     expr: Expr,
     collation: Collation,
@@ -211,7 +210,9 @@ impl TermCollector<'_> {
                 self.terms.push(Term {
                     expr: expr.clone(),
                     collation,
-                    ..Term::default()
+                    equality: None,
+                    lower: None,
+                    upper: None,
                 });
                 self.terms.len() - 1
             }

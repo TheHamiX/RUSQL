@@ -4,7 +4,8 @@
 use super::plan::{self, AccessPlan};
 use super::spill::{Config, Relation, RelationBuilder};
 use crate::ast::{
-    BinaryOp, CommonTableExpr, CompoundOperator, CompoundSelect, Expr, JoinKind, Select, Statement,
+    BinaryOp, Collation, CommonTableExpr, CompoundOperator, CompoundSelect, Expr, JoinKind,
+    Select, Statement,
 };
 use crate::catalog::{Catalog, Table};
 use crate::eval::{eval_const_int_bound, eval_expr_bound, sql_truthy, Scope};
@@ -1248,7 +1249,11 @@ fn select_rows(
         }
         filtered = extended.finish()?;
         for slot in 0..windows.len() {
-            names.push((Rc::from("__rusql_window"), Rc::from(format!("w{slot}"))));
+            names.push((
+                Rc::from("__rusql_window"),
+                Rc::from(format!("w{slot}")),
+                Collation::Binary,
+            ));
         }
     }
     let mut output = builder(context.config, bindings)?;

@@ -1124,7 +1124,7 @@ pub(crate) fn eval_comparison(
     }
     let ord = collation.compare(l, r);
     let b = match op {
-        BinaryOp::Eq | BinaryOp::Is => ord == Ordering::Equal,
+        BinaryOp::Eq => ord == Ordering::Equal,
         BinaryOp::Neq => ord != Ordering::Equal,
         BinaryOp::Lt => ord == Ordering::Less,
         BinaryOp::LtEq => ord != Ordering::Greater,
