@@ -1398,7 +1398,7 @@ mod tests {
 
     #[test]
     fn migration_crash_child() {
-        let Ok(root) = std::env::var_os("RUSQL_MIGRATION_UNIT_ROOT") else {
+        let Some(root) = std::env::var_os("RUSQL_MIGRATION_UNIT_ROOT") else {
             return;
         };
         let root = PathBuf::from(root);
@@ -1584,7 +1584,7 @@ mod tests {
         let dir = Dir::new();
         let db_path = dir.path("db");
         disk_source(&db_path);
-        let mut options = Database::default_options();
+        let options = Database::default_options();
         options.cancellation.cancel();
         let db = Database::open_with_options(&db_path, options).unwrap();
         let snapshot = db.snapshot().unwrap();
