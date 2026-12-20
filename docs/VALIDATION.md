@@ -1,3 +1,43 @@
+# Page validation, reuse and vacuum hardening (2026-12-20)
+
+Commit `ff13f8a` on `main` passed the complete GitHub Actions matrix
+([run 50566483452](https://github.com/TheHamiX/RUSQL/actions/runs/50566483452)):
+
+| Job | Measured result |
+| --- | --- |
+| `msrv` (`cargo +1.89.0 check --all-targets`) | passed |
+| `check (ubuntu-latest)` | passed — fmt, denied-warning Clippy, debug/release all-target tests, doc tests, examples and CLI smoke |
+| `check (macos-latest)` | passed — same steps |
+| `check (windows-latest)` | passed — same steps |
+| `optional (accelerated\|bwtree\|replication\|uring)` | all passed — locked fmt, Clippy, tests, bench check, doc tests and Rust 1.89 checks |
+| `disk-memory` | skipped — manual `workflow_dispatch` 512 MiB/128 MiB acceptance |
+
+Storage hardening in this change:
+
+- Page-file headers and 4096-byte pages validate CRC-32 checksums, page type,
+  reserved zero bytes, payload length and page identity; truncated page files
+  and truncated headers classify as corruption. Checkpoint roots validate both
+  their page-file identity and checksummed page layout while remaining valid
+  after in-place reuse of old checkpoint root pages.
+- Rewritten leaves drop deleted-key tombstones whenever a live entry remains;
+  completely deleted leaves keep tombstones until a later live entry or vacuum.
+  Live snapshot clones, cursors and pinned snapshots retain old pages and
+  suppress reuse until the last reader drops; reopen discards the in-memory free
+  list.
+- `Database::vacuum` removes its temporary exact snapshot and all temporary
+  sidecars on success, cancellation or error, rejects existing destinations and
+  source sidecar aliases, preserves source bytes and pinned snapshots, and
+  preserves live row identities, metadata, indexes, constraints and REAL bits.
+- New tests in `tests/pager.rs` cover page header/page layout, identity,
+  generation, frontier, manifest corruption, truncated files and manifest
+  temporary-file cleanup. New tests in `tests/disk_reclaim.rs` cover
+  reader-pinned reuse and snapshot retention across reopen, indexed
+  delete/reinsert tombstone churn and bounded page reuse, vacuum compaction and
+  temporary cleanup, and `StorageFull` overwrite faults on reused pages with
+  recovery and retry. Existing 0.4 page files remain readable.
+
+---
+
 # WAL, checkpoint and recovery hardening (2026-12-20)
 
 Commit `ab8d59d` on `main` passed the complete GitHub Actions matrix
