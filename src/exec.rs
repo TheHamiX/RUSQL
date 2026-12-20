@@ -1701,18 +1701,6 @@ fn update_rows(
         }
         let names = column_names(&label, &t.columns);
         let updates = if let Some(from) = from {
-            let source = validate::source_scope(cat, &Some(from.clone()), bindings)?;
-            let mut validation = validate::table_scope(t, &label);
-            validation.entries.extend(source.entries);
-            if let Some(expr) = where_clause {
-                validate::expression(expr, &validation, false, bindings)?;
-            }
-            for order in order_by {
-                validate::expression(&order.expr, &validation, false, bindings)?;
-            }
-            for (_, expr) in &resolved {
-                validate::expression(expr, &validation, false, bindings)?;
-            }
             let base_label = crate::query::table_label(&from.name, &from.alias);
             if base_label.eq_ignore_ascii_case(&label) {
                 return Err(Error::new(format!(
@@ -1731,6 +1719,18 @@ fn update_rows(
                     )));
                 }
                 seen_labels.push(join_label.to_ascii_lowercase());
+            }
+            let source = validate::source_scope(cat, &Some(from.clone()), bindings)?;
+            let mut validation = validate::table_scope(t, &label);
+            validation.entries.extend(source.entries);
+            if let Some(expr) = where_clause {
+                validate::expression(expr, &validation, false, bindings)?;
+            }
+            for order in order_by {
+                validate::expression(&order.expr, &validation, false, bindings)?;
+            }
+            for (_, expr) in &resolved {
+                validate::expression(expr, &validation, false, bindings)?;
             }
             let mut budget = QueryBudget::new(query_limits);
             let (scopes, _layout) =

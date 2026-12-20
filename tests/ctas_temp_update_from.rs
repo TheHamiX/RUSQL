@@ -456,7 +456,7 @@ fn temporary_tables_shadow_main_and_honor_qualified_names() {
         db.execute_sql("INSERT INTO main.shared VALUES (3)")
             .unwrap_or_else(|error| panic!("{engine}: {error}"));
         assert_eq!(
-            db.rows("SELECT b FROM temp.shared ORDER BY rowid"),
+            db.rows("SELECT b FROM temp.shared ORDER BY b"),
             vec![vec![t("temp-row")], vec![t("unqualified")]],
             "{engine}"
         );
@@ -475,7 +475,7 @@ fn temporary_tables_shadow_main_and_honor_qualified_names() {
         db.execute_sql("DELETE FROM main.shared WHERE a = 2")
             .unwrap_or_else(|error| panic!("{engine}: {error}"));
         assert_eq!(
-            db.rows("SELECT b FROM shared ORDER BY rowid"),
+            db.rows("SELECT b FROM shared ORDER BY b"),
             vec![vec![t("changed")], vec![t("changed")]],
             "{engine}"
         );
@@ -958,8 +958,13 @@ fn update_from_output_limits_roll_back_statement() {
             "{engine}: {error}"
         );
         assert_eq!(
-            db.rows("SELECT id, v FROM t ORDER BY id"),
-            vec![vec![i(1), i(10)], vec![i(2), i(20)]],
+            db.rows("SELECT v FROM t WHERE id = 1"),
+            vec![vec![i(10)]],
+            "{engine}"
+        );
+        assert_eq!(
+            db.rows("SELECT v FROM t WHERE id = 2"),
+            vec![vec![i(20)]],
             "{engine}"
         );
         let error = exec(
@@ -972,8 +977,13 @@ fn update_from_output_limits_roll_back_statement() {
             "{engine}: {error}"
         );
         assert_eq!(
-            db.rows("SELECT v FROM t ORDER BY id"),
-            vec![vec![i(10)], vec![i(20)]],
+            db.rows("SELECT v FROM t WHERE id = 1"),
+            vec![vec![i(10)]],
+            "{engine}"
+        );
+        assert_eq!(
+            db.rows("SELECT v FROM t WHERE id = 2"),
+            vec![vec![i(20)]],
             "{engine}"
         );
     }

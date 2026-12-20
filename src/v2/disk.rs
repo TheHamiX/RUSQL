@@ -2268,19 +2268,6 @@ fn mutate(
             let target_scope = crate::validate::table_scope(&definition, &label);
             let (offset, limit) = mutation_slice(limit, offset, b)?;
             let from_layout = if let Some(from) = from {
-                let source =
-                    crate::validate::source_scope(&before.state.catalog, &Some(from.clone()), b)?;
-                let mut validation = target_scope.clone();
-                validation.entries.extend(source.entries);
-                if let Some(e) = where_clause {
-                    crate::validate::expression(e, &validation, false, b)?;
-                }
-                for order in order_by {
-                    crate::validate::expression(&order.expr, &validation, false, b)?;
-                }
-                for (_, expr) in assignments {
-                    crate::validate::expression(expr, &validation, false, b)?;
-                }
                 let base_label = crate::query::table_label(&from.name, &from.alias);
                 if base_label.eq_ignore_ascii_case(&label) {
                     return Err(sql_error(format!(
@@ -2299,6 +2286,19 @@ fn mutate(
                         )));
                     }
                     seen.push(join_label.to_ascii_lowercase());
+                }
+                let source =
+                    crate::validate::source_scope(&before.state.catalog, &Some(from.clone()), b)?;
+                let mut validation = target_scope.clone();
+                validation.entries.extend(source.entries);
+                if let Some(e) = where_clause {
+                    crate::validate::expression(e, &validation, false, b)?;
+                }
+                for order in order_by {
+                    crate::validate::expression(&order.expr, &validation, false, b)?;
+                }
+                for (_, expr) in assignments {
+                    crate::validate::expression(expr, &validation, false, b)?;
                 }
                 let (layout, relation) =
                     disk_query::from_rows(before, from, b, options.query_limits, spill)?;
