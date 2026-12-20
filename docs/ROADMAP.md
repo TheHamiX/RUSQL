@@ -46,12 +46,13 @@ more scalar functions including `printf`/`format` and scalar `min`/`max`,
 seven more read-only pragmas and CLI `.mode column`, then `INSERT OR ...`
 conflict clauses and `ON CONFLICT` UPSERT in the memory, v2 and disk engines,
 then `RETURNING` on top-level `INSERT`, `INSERT ... SELECT`, `UPDATE` and
-`DELETE` in those engines.
+`DELETE` in those engines, then `CREATE TABLE ... AS SELECT`, connection-local
+`CREATE TEMP/TEMPORARY TABLE` with shadowing and `UPDATE ... FROM` in the same
+engines.
 RUSQL still writes only its own file format and dialect; remaining catch-up is
 behavioral parity, not byte compatibility. Known SQLite gaps that still need
-work: `WITHOUT ROWID` tables, `CREATE TABLE ... AS SELECT`, temp
-tables, `INSTEAD OF` triggers on views, `COLLATE` and expression/partial
-indexes, `UPDATE ... FROM`, `GROUPS`/`EXCLUDE`/`FILTER` window features, more
+work: `WITHOUT ROWID` tables, `INSTEAD OF` triggers on views, `COLLATE` and
+expression/partial indexes, `GROUPS`/`EXCLUDE`/`FILTER` window features, more
 window and date/time/JSON functions, PRAGMA setters, `WITHOUT ROWID`/virtual-table
 import, interactive CLI mode, CLI `.schema`/`.dump` pattern filters and writing
 SQLite files.

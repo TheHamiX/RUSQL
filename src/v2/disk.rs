@@ -2726,8 +2726,7 @@ fn create_table_as_disk(
         }
     } else {
         let mut bytes = 0usize;
-        let mut count = 0usize;
-        for item in relation_rows.iter()? {
+        for (count, item) in relation_rows.iter()?.enumerate() {
             b.step(1)?;
             let mut row = item?;
             b.execution_limits()
@@ -2742,7 +2741,6 @@ fn create_table_as_disk(
             }
             let rid = RowId(next(&mut tx.state.next_row)?);
             put_row(tx, tid, rid, &row, options)?;
-            count += 1;
         }
     }
     tx.state.schema_version = tx

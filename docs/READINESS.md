@@ -82,6 +82,28 @@ readers, WAL and page projection have their own documented semantics and limits.
   Trigger bodies reject `RETURNING`; prepared parameters, output/work limits and
   statement/transaction rollback follow the normal statement rules. Existing
   files remain readable; no disk format or metadata fields changed.
+- `CREATE TABLE ... AS SELECT` executes the read query first and publishes the
+  target only after output names are non-empty/unique and values coerce. Types
+  come from source columns/expression inference with a TEXT fallback; empty
+  results keep the typed columns and NULLs stay NULL. Query/coercion/output-limit
+  failures roll back without a partial table, and CTAS tables persist in
+  catalog storage, dumps and schema export.
+- `CREATE TEMP/TEMPORARY TABLE` tables are connection-local and shadow main
+  tables for unqualified references; `temp.name` and `main.name` (including
+  qualified columns and stars) select the namespace. Temp tables support DDL,
+  DML, CTAS, indexes, AUTOINCREMENT and PRIMARY KEY/UNIQUE/NOT NULL/CHECK
+  constraints, roll back with transactions/savepoints, and reject triggers.
+  `PRAGMA table_list` reports the `temp` schema and `table_info`/`index_list`
+  resolve the shadow. Temp tables are never serialized to catalog storage, WAL
+  checkpoints, snapshots, schema export or dumps.
+- `UPDATE ... FROM` uses SQLite's arbitrary-one matching rule: each target row
+  is updated at most once from one matching source row. Joins, derived and
+  aggregate sources, target aliases, `WHERE`, `ORDER BY`/`LIMIT/OFFSET`,
+  `RETURNING`, triggers and constraints are supported; duplicate target/source
+  aliases are rejected and self-joins need a distinct source alias. Empty
+  sources and unmatched rows affect zero rows, NULL assignments remain NULL,
+  and errors, constraint failures, triggers and output limits roll back the
+  statement or transaction. No disk format or metadata fields changed.
 
 ## Compatibility and operational limits
 
@@ -95,8 +117,12 @@ updating older struct literals. New options, controls and cursor APIs are
 additive. `Statement::Insert` and `Statement::InsertSelect` gained optional
 `or_conflict` and `on_conflict` fields for the new clauses, and
 `Statement::Insert`, `Statement::InsertSelect`, `Statement::Update` and
-`Statement::Delete` gained a `returning` field (empty when absent). See the
-README for supported syntax and API examples.
+`Statement::Delete` gained a `returning` field (empty when absent).
+`Statement::CreateTable` and `Statement::CreateConstrainedTable` gained a
+`temporary` field, `Statement::CreateTableAs` is new, and `Statement::Update`
+gained `alias` and `from` fields; `Catalog` gained a connection-local `temp`
+namespace (`TempCatalog`). Constructing these literals requires the new fields.
+See the README for supported syntax and API examples.
 
 New saves retain the first RUSQL line and add a version 1 envelope/constraint
 records. Existing plain files load and migrate on successful save; old binaries

@@ -245,9 +245,7 @@ pub(crate) fn contains_subquery(statement: &Statement) -> bool {
         }
         _ => {}
     }
-    statements
-        .into_iter()
-        .any(|statement| contains_subquery(statement))
+    statements.into_iter().any(contains_subquery)
 }
 
 pub(crate) fn is_read(statement: &Statement) -> bool {

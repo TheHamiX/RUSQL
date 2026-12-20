@@ -268,7 +268,7 @@ pub(crate) fn rows(
         "foreign_key_list" => {
             let table = table_argument(name, arg)?;
             let mut rows = Vec::new();
-            if let Some(constraints) = cat.constraints_for(&table) {
+            if let Some(constraints) = cat.constraints_for(table) {
                 let mut id = 0i64;
                 for raw in constraints {
                     let TableConstraint::ForeignKey {
@@ -283,7 +283,7 @@ pub(crate) fn rows(
                     };
                     for (seq, column) in columns.iter().enumerate() {
                         let target = referenced_columns.get(seq).cloned().or_else(|| {
-                            cat.get_table(&referenced_table).ok().and_then(|table| {
+                            cat.get_table(referenced_table).ok().and_then(|table| {
                                 table
                                     .columns
                                     .iter()
