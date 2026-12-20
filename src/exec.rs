@@ -8,7 +8,7 @@ use std::rc::Rc;
 
 use crate::ast::ColumnDef;
 use crate::ast::*;
-use crate::catalog::{resolve_columns, Catalog, IndexDef, Table};
+use crate::catalog::{Catalog, IndexDef, Table};
 use crate::error::{Error, Result};
 use crate::eval::{contains_aggregate, eval_const_int_bound, eval_expr_bound, sql_truthy, Scope};
 use crate::params::Bindings;

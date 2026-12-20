@@ -1,7 +1,6 @@
 //! Owned snapshot cursors: simple SELECTs stream; other reads materialize within limits.
 
 use std::iter::FusedIterator;
-use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::ast::{Expr, Statement};

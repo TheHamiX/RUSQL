@@ -493,17 +493,3 @@ pub(crate) fn rename_column(index: &mut IndexDef, old: &str, new: &str) {
         }
     }
 }
-
-pub(crate) fn expression_uses_column(expr: &Expr, column: &str) -> bool {
-    fn uses(expr: &Expr, column: &str) -> bool {
-        if let Expr::Column { name, .. } = expr {
-            if name.eq_ignore_ascii_case(column) {
-                return true;
-            }
-        }
-        crate::validate::children(expr)
-            .into_iter()
-            .any(|child| uses(child, column))
-    }
-    uses(expr, column)
-}

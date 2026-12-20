@@ -55,15 +55,6 @@ pub(crate) fn explicit_collation(expr: &Expr) -> Option<Collation> {
     }
 }
 
-/// Expression collation for index keys/ORDER BY without column-scope context.
-pub(crate) fn expression_collation(expr: &Expr) -> Collation {
-    match expr {
-        Expr::Collate { collation, .. } => *collation,
-        Expr::Cast { expr, .. } => expression_collation(expr),
-        _ => Collation::Binary,
-    }
-}
-
 /// SQLite comparison-collation precedence for two operands: explicit COLLATE
 /// wins (left first), then a column's declared collation (left first), else
 /// BINARY.

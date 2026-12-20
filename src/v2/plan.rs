@@ -6,7 +6,7 @@
 //! selectivity factors (no persisted ANALYZE statistics exist yet), and returns
 //! one access path. The executor always rechecks the full predicate, so
 //! candidate scans may return extra rows but never miss a match.
-use crate::ast::{BinaryOp, ColumnDef, Collation, Expr, TableConstraint, UnaryOp};
+use crate::ast::{BinaryOp, Collation, Expr, TableConstraint, UnaryOp};
 use crate::catalog::{Catalog, IndexKey, Table};
 use crate::params::Bindings;
 use crate::Value;
