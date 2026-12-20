@@ -833,16 +833,17 @@ impl Parser {
                 ));
             }
             loop {
-                let column = match self.peek() {
-                    Token::Word(word) if !is_reserved(word) => self.parse_ident()?,
-                    Token::QuotedIdent(_) => self.parse_ident()?,
-                    other => {
-                        return Err(Error::new(format!(
-                            "ON CONFLICT target requires column names, found {}",
-                            describe(other)
-                        )))
-                    }
-                };
+                let is_column = matches!(
+                    self.peek(),
+                    Token::Word(word) if !is_reserved(word)
+                ) || matches!(self.peek(), Token::QuotedIdent(_));
+                if !is_column {
+                    return Err(Error::new(format!(
+                        "ON CONFLICT target requires column names, found {}",
+                        describe(self.peek())
+                    )));
+                }
+                let column = self.parse_ident()?;
                 if self.match_word("collate") {
                     let _ = self.parse_ident()?;
                     return Err(Error::new("COLLATE in ON CONFLICT target is not supported"));

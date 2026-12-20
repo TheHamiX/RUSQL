@@ -71,23 +71,27 @@ pub(crate) fn table<'a>(
 }
 
 fn local_column(scope: &Scope, table: Option<&str>, name: &str) -> Result<Option<Value>> {
-    let matches = |include_excluded: bool| {
-        scope.entries.iter().filter(move |(label, column, _)| {
-            column.eq_ignore_ascii_case(name)
-                && table.is_none_or(|table| table.eq_ignore_ascii_case(label))
-                && (table.is_some() || include_excluded || !label.eq_ignore_ascii_case("excluded"))
-        })
-    };
-    let mut candidates = matches(false);
-    let first = candidates.next();
-    let multiple = candidates.next().is_some();
-    let first = match (first, multiple) {
-        (Some(_), true) => return Err(Error::new(format!("ambiguous column: {name}"))),
-        (Some(first), false) => Some(first),
-        (None, _) if table.is_none() => matches(true).next(),
-        (None, _) => None,
-    };
-    if let Some((_, _, value)) = first {
+    let mut found: Option<&Value> = None;
+    for (label, column, value) in &scope.entries {
+        if column.eq_ignore_ascii_case(name)
+            && table.is_none_or(|wanted| label.eq_ignore_ascii_case(wanted))
+            && (table.is_some() || !label.eq_ignore_ascii_case("excluded"))
+        {
+            if found.is_some() {
+                return Err(Error::new(format!("ambiguous column: {name}")));
+            }
+            found = Some(value);
+        }
+    }
+    if found.is_none() && table.is_none() {
+        for (label, column, value) in &scope.entries {
+            if label.eq_ignore_ascii_case("excluded") && column.eq_ignore_ascii_case(name) {
+                found = Some(value);
+                break;
+            }
+        }
+    }
+    if let Some(value) = found {
         return Ok(Some(value.clone()));
     }
     if table.is_some_and(|table| {

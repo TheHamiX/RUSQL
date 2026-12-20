@@ -458,6 +458,7 @@ impl State {
         let (result, removals) = super::identity_tracking::capture(|| {
             exec::execute_stmt_bound(&mut self.catalog, stmt, bindings, limits)
         });
+        let result = result.map_err(Error::from);
         if result.is_err() && !bindings.partial_statement() {
             return Err(result.expect_err("checked error"));
         }

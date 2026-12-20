@@ -21,23 +21,27 @@ pub struct Scope {
 
 impl Scope {
     pub fn get(&self, table: Option<&str>, column: &str) -> Result<Value> {
-        let matches = |include_excluded: bool| {
-            self.entries.iter().filter(move |(t, c, _)| {
-                c.eq_ignore_ascii_case(column)
-                    && table.is_none_or(|wanted| t.eq_ignore_ascii_case(wanted))
-                    && (table.is_some() || include_excluded || !t.eq_ignore_ascii_case("excluded"))
-            })
-        };
-        let mut candidates = matches(false);
-        let first = candidates.next();
-        let multiple = candidates.next().is_some();
-        let first = match (first, multiple) {
-            (Some(_), true) => return Err(Error::new(format!("ambiguous column: {column}"))),
-            (Some(first), false) => Some(first),
-            (None, _) if table.is_none() => matches(true).next(),
-            (None, _) => None,
-        };
-        if let Some((_, _, value)) = first {
+        let mut found: Option<&Value> = None;
+        for (label, name, value) in &self.entries {
+            if name.eq_ignore_ascii_case(column)
+                && table.is_none_or(|wanted| label.eq_ignore_ascii_case(wanted))
+                && (table.is_some() || !label.eq_ignore_ascii_case("excluded"))
+            {
+                if found.is_some() && table.is_none() {
+                    return Err(Error::new(format!("ambiguous column: {column}")));
+                }
+                found = Some(value);
+            }
+        }
+        if found.is_none() && table.is_none() {
+            for (label, name, value) in &self.entries {
+                if label.eq_ignore_ascii_case("excluded") && name.eq_ignore_ascii_case(column) {
+                    found = Some(value);
+                    break;
+                }
+            }
+        }
+        if let Some(value) = found {
             return Ok(value.clone());
         }
         let full = match table {
