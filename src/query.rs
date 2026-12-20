@@ -236,7 +236,7 @@ pub(crate) fn contains_subquery(statement: &Statement) -> bool {
     match statement {
         Statement::Derived(query)
         | Statement::InsertSelect { query, .. }
-        | Statement::CreateTableAs { query, .. } => statements.push(query),
+        | Statement::CreateTableAs { query, .. } => statements.push(query.as_ref()),
         Statement::With { ctes, body } | Statement::WithRecursive { ctes, body } => {
             for cte in ctes {
                 statements.push(&cte.query);
@@ -247,7 +247,7 @@ pub(crate) fn contains_subquery(statement: &Statement) -> bool {
     }
     statements
         .into_iter()
-        .any(crate::query::contains_subquery)
+        .any(|statement| contains_subquery(statement))
 }
 
 pub(crate) fn is_read(statement: &Statement) -> bool {

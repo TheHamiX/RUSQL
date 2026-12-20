@@ -858,7 +858,6 @@ impl MemoryDatabase {
         }
         let mut staged = tx.staged.as_ref().expect("staged").clone();
         self.validate_constraints(&staged.catalog)?;
-        let temp = std::mem::take(&mut staged.catalog.temp);
         let batch = WriteBatch::between(&tx.base.state, &staged);
         let id = tx.id;
         if batch.is_empty() {
@@ -878,6 +877,7 @@ impl MemoryDatabase {
                             before.to_storage_string() != catalog.to_storage_string()
                         })
                 });
+            let temp = staged.catalog.temp;
             if attached_changed {
                 let mut guard = self.shared.lock()?;
                 let before = guard.current.clone();
@@ -923,6 +923,7 @@ impl MemoryDatabase {
         // Readers can pin the committed root after writer admission. Recheck
         // under the publication lock before any durable write.
         self.check_retention(&guard, tx.base.pin.id, id)?;
+        let temp = std::mem::take(&mut staged.catalog.temp);
         staged.commit_seq = guard
             .current
             .commit_seq

@@ -319,6 +319,42 @@ impl Snapshot {
             done: false,
         })
     }
+    fn temp_table(&self, name: &str) -> Option<&Table> {
+        let key = name.to_ascii_lowercase();
+        if let Some((schema, table)) = key.split_once('.') {
+            if schema == "temp" {
+                return self.state.catalog.temp.tables.get(table);
+            }
+            return None;
+        }
+        self.state.catalog.temp.tables.get(&key)
+    }
+    fn main_name(name: &str) -> String {
+        let key = name.to_ascii_lowercase();
+        if let Some(table) = key.strip_prefix("main.") {
+            table.to_string()
+        } else {
+            key
+        }
+    }
+    fn scan_main(&self, name: &str) -> crate::Result<disk_query::RowScan<'_>> {
+        let key = Self::main_name(name);
+        let t = self
+            .state
+            .identities
+            .get(&key)
+            .ok_or_else(|| sql_error(format!("no such table: {name}")))?
+            .id;
+        let (lo, hi) = row_bounds(t);
+        let iter = self.pages.scan(Some(lo), Some(hi));
+        Ok(Box::new(iter.map(|r| {
+            let (k, v) = r.map_err(sql_error)?;
+            if k.len() != 3 {
+                return Err(sql_error("invalid disk row key"));
+            }
+            Ok((id(&k[2])?, decode_row(&v)?))
+        })))
+    }
 }
 pub(crate) fn attached_catalog_from_paged(
     path: &std::path::Path,
@@ -563,42 +599,6 @@ impl DiskRead for Snapshot {
     }
     fn catalog(&self) -> &Catalog {
         &self.state.catalog
-    }
-    fn temp_table(&self, name: &str) -> Option<&Table> {
-        let key = name.to_ascii_lowercase();
-        if let Some((schema, table)) = key.split_once('.') {
-            if schema == "temp" {
-                return self.state.catalog.temp.tables.get(table);
-            }
-            return None;
-        }
-        self.state.catalog.temp.tables.get(&key)
-    }
-    fn main_name(name: &str) -> String {
-        let key = name.to_ascii_lowercase();
-        if let Some(table) = key.strip_prefix("main.") {
-            table.to_string()
-        } else {
-            key
-        }
-    }
-    fn scan_main(&self, name: &str) -> crate::Result<disk_query::RowScan<'_>> {
-        let key = Self::main_name(name);
-        let t = self
-            .state
-            .identities
-            .get(&key)
-            .ok_or_else(|| sql_error(format!("no such table: {name}")))?
-            .id;
-        let (lo, hi) = row_bounds(t);
-        let iter = self.pages.scan(Some(lo), Some(hi));
-        Ok(Box::new(iter.map(|r| {
-            let (k, v) = r.map_err(sql_error)?;
-            if k.len() != 3 {
-                return Err(sql_error("invalid disk row key"));
-            }
-            Ok((id(&k[2])?, decode_row(&v)?))
-        })))
     }
     fn scan(&self, name: &str) -> crate::Result<disk_query::RowScan<'_>> {
         if let Some(table) = self.temp_table(name) {

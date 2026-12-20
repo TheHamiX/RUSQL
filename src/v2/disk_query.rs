@@ -863,7 +863,7 @@ fn source(
         let indexed = match &on {
             Some(condition) if context.local(&join.table)?.is_none() => {
                 let pairs =
-                    join_equality_pairs(condition, right_label, &right.columns, &left_names);
+                    join_equality_pairs(condition, &right_label, &right.columns, &left_names);
                 let available: BTreeSet<String> = pairs
                     .iter()
                     .map(|(column, _)| column.to_ascii_lowercase())

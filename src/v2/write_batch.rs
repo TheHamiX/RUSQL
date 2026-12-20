@@ -485,7 +485,7 @@ impl State {
         while let Statement::With { body, .. } = mutation {
             mutation = body;
         }
-        let temporary = temporary_target(&self.catalog, stmt);
+        let temporary = Self::temporary_target(&self.catalog, stmt);
         let dropped_column = if let Statement::AlterTable {
             name,
             action: AlterTableAction::DropColumn(column),
