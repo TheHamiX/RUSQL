@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Add `RETURNING` to top-level `INSERT`, `INSERT ... SELECT`, `UPDATE` and `DELETE` in the memory, v2 and disk engines. `RETURNING *`, `table.*`, expressions and aliases return the inserted or updated row (including defaults, AUTOINCREMENT keys and UPSERT updated rows) or the deleted row; rows are buffered and returned only after all modifications, triggers and constraints succeed. Expressions validate against the target table (top-level aggregates and windows are rejected), subqueries see the statement-start snapshot, trigger bodies reject `RETURNING`, prepared parameters work in `RETURNING` expressions, and output row/byte and work limits roll back the statement. No disk format or metadata fields changed.
 - Add `INSERT OR {REPLACE|IGNORE|FAIL|ABORT|ROLLBACK}` and `ON CONFLICT [target] DO NOTHING|DO UPDATE SET ... [WHERE ...]` UPSERT in the parser and in the memory, v2 and disk engines, for both `VALUES` and `INSERT ... SELECT`. Targets must match a PRIMARY KEY or UNIQUE constraint; expression, `COLLATE`, ordered and partial-index targets are rejected explicitly. `DO UPDATE` expressions can reference existing columns and `excluded.*`. Unique conflicts keep NULLs distinct, local NOT NULL/CHECK constraints and work limits apply, and conflict algorithms preserve statement/transaction rules (`ABORT` rolls back the statement, `FAIL` keeps earlier rows in the statement, `ROLLBACK` ends the transaction, `IGNORE` skips and `REPLACE` deletes conflicting rows). No disk format or metadata fields changed.
 
 ## 0.4.0 — 2026-12-19

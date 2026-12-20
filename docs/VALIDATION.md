@@ -1,3 +1,72 @@
+# DML RETURNING (2026-12-20)
+
+Commit `b2ab7345743e57d65fd7d668c273b358b1468769` on `main` passed the
+complete GitHub Actions matrix
+([run 50583214021](https://github.com/TheHamiX/RUSQL/actions/runs/50583214021)):
+
+| Job | Measured result |
+| --- | --- |
+| `msrv` (`cargo +1.89.0 check --all-targets`) | passed |
+| `check (ubuntu-latest)` | passed — fmt, denied-warning Clippy, debug/release all-target tests, doc tests, examples and CLI smoke |
+| `check (macos-latest)` | passed — same steps |
+| `check (windows-latest)` | passed — same steps |
+| `optional (accelerated\|bwtree\|replication\|uring)` | all passed — locked fmt, Clippy, tests, bench check, doc tests and Rust 1.89 checks |
+| `disk-memory` | skipped — manual `workflow_dispatch` 512 MiB/128 MiB acceptance |
+
+SQL behavior added in this change:
+
+- `RETURNING {* | table.* | expr [AS alias], ...}` parses, renders and executes
+  on top-level `INSERT ... VALUES`, `INSERT ... SELECT`, `UPDATE` and `DELETE`
+  in the memory, v2 and disk engines, including `WITH` bodies, ordered/limited
+  UPDATE/DELETE, `INSERT OR ...` conflict clauses and `ON CONFLICT` UPSERT.
+  `Statement::Insert`, `Statement::InsertSelect`, `Statement::Update` and
+  `Statement::Delete` gained a `returning` field (empty when absent). Trigger
+  bodies reject `RETURNING` at parse time and in `create_trigger` for
+  constructed ASTs; empty returning lists and trailing `RETURNING` on non-DML
+  statements fail explicitly. No disk format or metadata fields changed.
+- Shared validation/evaluation in `src/returning.rs` expands `*`/`table.*` and
+  validates expressions against the target table using SELECT-compatible output
+  names. Top-level aggregate and window functions are rejected while subqueries
+  may use them; unknown columns/table qualifiers fail before any row is changed.
+  RETURNING expressions participate in parameter preflight and prepared
+  statement slots (positional and named), work stepping, and output row/byte
+  limits, counting star-expanded columns and value payload bytes.
+- `INSERT`/`UPDATE` return the post-change row (defaults, generated
+  AUTOINCREMENT keys and the updated row for `ON CONFLICT DO UPDATE`), and
+  `DELETE` returns the removed row. `INSERT OR IGNORE`, skipped `DO NOTHING`
+  and false `DO UPDATE ... WHERE` rows produce no result row. Empty
+  `INSERT ... SELECT` sources and zero-row UPDATE/DELETE return an empty
+  `Select` with the validated columns. Rows are buffered in memory and emitted
+  only after all modifications, triggers and constraints succeed; scalar/IN/
+  EXISTS subqueries use the statement-start snapshot, AFTER triggers do not
+  alter returned values, and trigger/constraint/limit errors roll back the
+  statement. `OR FAIL` retains earlier rows in the statement but returns the
+  error without partial RETURNING rows. The disk engine compares returned-row
+  counts for `changes()` and preserves `last_insert_rowid()` behavior, and its
+  attached-table rewrite preserves the RETURNING field.
+- README, CHANGELOG, READINESS and ROADMAP now document RETURNING syntax,
+  output naming, snapshot/trigger/rollback behavior, prepared-parameter and
+  limit interactions, trigger-body rejection and the AST field addition.
+  RETURNING on attached tables is routed through the attached rewrite path but
+  has no dedicated test in this change.
+
+New deterministic tests in `tests/returning.rs` (13 tests) cover parser
+acceptance and rejection (trigger bodies, empty lists, non-DML trailing
+clauses), INSERT/UPDATE/DELETE column names and values, defaults,
+AUTOINCREMENT, NULLs, qualified stars, validation errors (unknown column/table,
+aggregate, window), empty inputs and conflict skips, UPSERT/REPLACE affected
+rows, statement snapshot visibility for subqueries across INSERT/UPDATE/DELETE
+and INSERT SELECT, trigger value/side-effect behavior plus BEFORE/AFTER trigger
+failure rollback, unique/CHECK/NOT NULL/foreign-key failures and `OR FAIL`,
+transaction/savepoint rollback, ordered UPDATE/DELETE limits, prepared
+parameter binding/reuse and unbound/mismatch errors, output row/byte limit
+rollback, and disk reopen persistence with `changes()`/`last_insert_rowid()`.
+Memory and v2 cases run on every host; disk cases are `cfg(unix)` and ran on
+Linux and macOS in this matrix. Existing constraint, trigger, migration, pager
+and crash suites passed unchanged.
+
+---
+
 # INSERT conflict clauses and UPSERT (2026-12-20)
 
 Commit `179ecbbe5189f0b35797269f4ffdb6335cb7c31c` on `main` passed the

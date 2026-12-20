@@ -72,6 +72,16 @@ readers, WAL and page projection have their own documented semantics and limits.
   `FAIL` preserves earlier rows in its statement, `ABORT` rolls back the
   statement, and `ROLLBACK` ends the active transaction. Existing files remain
   readable; no disk format or metadata fields changed.
+- `RETURNING` applies to top-level `INSERT`, `INSERT ... SELECT`, `UPDATE` and
+  `DELETE` in all three engines with `*`, `table.*`, expressions and aliases
+  validated against the target table (top-level aggregates/windows rejected).
+  Inserted/updated rows (including defaults, AUTOINCREMENT keys and UPSERT
+  updates) and deleted rows are buffered and returned only after all
+  modifications, triggers and constraints succeed, with statement-start snapshot
+  visibility for subqueries and unchanged returned values by AFTER triggers.
+  Trigger bodies reject `RETURNING`; prepared parameters, output/work limits and
+  statement/transaction rollback follow the normal statement rules. Existing
+  files remain readable; no disk format or metadata fields changed.
 
 ## Compatibility and operational limits
 
@@ -83,8 +93,10 @@ ORDER BY/LIMIT/OFFSET fields, and `Statement::Values` is new. Use Default-based
 construction when adding fields to struct literals. QueryLimits' byte field also requires
 updating older struct literals. New options, controls and cursor APIs are
 additive. `Statement::Insert` and `Statement::InsertSelect` gained optional
-`or_conflict` and `on_conflict` fields for the new clauses. See the README for
-supported syntax and API examples.
+`or_conflict` and `on_conflict` fields for the new clauses, and
+`Statement::Insert`, `Statement::InsertSelect`, `Statement::Update` and
+`Statement::Delete` gained a `returning` field (empty when absent). See the
+README for supported syntax and API examples.
 
 New saves retain the first RUSQL line and add a version 1 envelope/constraint
 records. Existing plain files load and migrate on successful save; old binaries
