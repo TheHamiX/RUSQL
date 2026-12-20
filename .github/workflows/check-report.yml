@@ -1,8 +1,6 @@
 name: check-report
 on:
   push:
-    paths:
-      - .github/workflows/check-report.yml
 permissions:
   contents: read
 jobs:
