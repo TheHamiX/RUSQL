@@ -13,6 +13,8 @@ const MAGIC: &str = "RUSQL";
 type PendingKeys = (String, Vec<(usize, Vec<Value>)>);
 /// `(index name, [(row position, old key, new key)])` for rows being updated.
 type UpdatePlan = (String, Vec<(usize, Vec<Value>, Vec<Value>)>);
+/// Table constraints plus the table they constrain and whether it is temporary.
+type ConstraintEntry<'a> = (String, bool, &'a Table, &'a Vec<TableConstraint>);
 
 #[derive(Debug, Clone)]
 pub struct IndexDef {
@@ -444,7 +446,7 @@ impl Catalog {
 
     /// Whether `name` resolves to a temporary table (explicit `temp.name` or
     /// an unqualified name shadowed by a temp table).
-    pub fn constraint_entries(&self) -> Result<Vec<(String, bool, &Table, &Vec<TableConstraint>)>> {
+    pub fn constraint_entries(&self) -> Result<Vec<ConstraintEntry<'_>>> {
         let mut out = Vec::new();
         for (name, constraints) in &self.constraints {
             let table = self

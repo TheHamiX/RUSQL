@@ -145,7 +145,7 @@ pub(crate) fn rows(
     let rows = match name {
         "table_info" => {
             let table = table_argument(name, arg)?;
-            match cat.get_table(&table).ok() {
+            match cat.get_table(table).ok() {
                 Some(table) => table
                     .columns
                     .iter()
@@ -166,7 +166,7 @@ pub(crate) fn rows(
         }
         "table_xinfo" => {
             let table = table_argument(name, arg)?;
-            match cat.get_table(&table).ok() {
+            match cat.get_table(table).ok() {
                 Some(table) => table
                     .columns
                     .iter()
@@ -223,7 +223,7 @@ pub(crate) fn rows(
         }
         "index_list" => {
             let table = table_argument(name, arg)?;
-            match cat.get_table(&table).ok() {
+            match cat.get_table(table).ok() {
                 Some(table) => table
                     .indexes
                     .values()
