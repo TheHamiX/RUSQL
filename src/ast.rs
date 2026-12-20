@@ -74,11 +74,15 @@ pub enum Statement {
         table: String,
         columns: Vec<String>,
         rows: Vec<Vec<Expr>>,
+        or_conflict: Option<ConflictAlgorithm>,
+        on_conflict: Option<OnConflict>,
     },
     InsertSelect {
         table: String,
         columns: Vec<String>,
         query: Box<Statement>,
+        or_conflict: Option<ConflictAlgorithm>,
+        on_conflict: Option<OnConflict>,
     },
     Select(Box<Select>),
     CompoundSelect(Box<CompoundSelect>),
@@ -156,6 +160,31 @@ pub struct ColumnDef {
     /// `INTEGER PRIMARY KEY AUTOINCREMENT`: omitted/NULL keys take a fresh
     /// counter value that is never reused.
     pub autoincrement: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConflictAlgorithm {
+    Rollback,
+    Abort,
+    Fail,
+    Ignore,
+    Replace,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum OnConflictAction {
+    Nothing,
+    Update {
+        assignments: Vec<(String, Expr)>,
+        where_clause: Option<Expr>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct OnConflict {
+    /// Empty when the clause has no parenthesized target (`DO NOTHING`).
+    pub target: Vec<String>,
+    pub action: OnConflictAction,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

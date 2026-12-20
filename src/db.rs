@@ -782,22 +782,41 @@ impl Database {
                             other,
                             bindings,
                             query_limits,
-                        )?;
-                        staged.save_attached()?;
-                        self.persist(&staged, path)?;
-                        self.catalog = staged;
-                        return Ok(result);
+                        );
+                        match result {
+                            Ok(result) => {
+                                staged.save_attached()?;
+                                self.persist(&staged, path)?;
+                                self.catalog = staged;
+                                return Ok(result);
+                            }
+                            Err(error)
+                                if control.partial_statement()
+                                    && !control.rollback_transaction() =>
+                            {
+                                staged.save_attached()?;
+                                self.persist(&staged, path)?;
+                                self.catalog = staged;
+                                return Err(error);
+                            }
+                            Err(error) => return Err(error),
+                        }
                     }
                 }
                 let result =
-                    exec::execute_stmt_bound(self.current_mut(), other, bindings, query_limits)?;
-                if writes {
+                    exec::execute_stmt_bound(self.current_mut(), other, bindings, query_limits);
+                let partial = control.partial_statement();
+                let rollback = control.rollback_transaction();
+                if writes && (result.is_ok() || (partial && !rollback)) {
                     self.current().save_attached()?;
+                    if self.tx.is_some() {
+                        self.tx_dirty = true;
+                    }
                 }
-                if writes && self.tx.is_some() {
-                    self.tx_dirty = true;
+                if rollback && self.tx.is_some() {
+                    self.rollback()?;
                 }
-                Ok(result)
+                result
             }
         }
     }

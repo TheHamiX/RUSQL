@@ -29,6 +29,7 @@
 pub mod ast;
 pub mod catalog;
 mod compound;
+mod conflict;
 mod constraints;
 mod csv;
 mod cursor;

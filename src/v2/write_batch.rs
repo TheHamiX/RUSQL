@@ -458,7 +458,9 @@ impl State {
         let (result, removals) = super::identity_tracking::capture(|| {
             exec::execute_stmt_bound(&mut self.catalog, stmt, bindings, limits)
         });
-        let result = result?;
+        if result.is_err() && !bindings.partial_statement() {
+            return Err(result.expect_err("checked error"));
+        }
         let attached_target = match mutation {
             Statement::Insert { table, .. }
             | Statement::InsertSelect { table, .. }
@@ -470,7 +472,7 @@ impl State {
             sync_views(&self.catalog, &mut self.metadata)?;
             sync_triggers(&self.catalog, &mut self.metadata)?;
             sync_attached(&self.catalog, &mut self.metadata)?;
-            return Ok(result);
+            return result;
         }
         for (table, removed) in removals {
             let ids = self.identities.get_mut(&table).ok_or_else(|| {
@@ -577,7 +579,7 @@ impl State {
         sync_views(&self.catalog, &mut self.metadata)?;
         sync_triggers(&self.catalog, &mut self.metadata)?;
         sync_attached(&self.catalog, &mut self.metadata)?;
-        Ok(result)
+        result
     }
     fn bump_schema(&mut self) -> Result<()> {
         self.schema_version = self

@@ -66,6 +66,73 @@ fn tail_dml_sql(
     tail_sql(order_by, limit, offset)
 }
 
+fn insert_sql(
+    table: &str,
+    columns: &[String],
+    source: &str,
+    or_conflict: &Option<ConflictAlgorithm>,
+    on_conflict: Option<&OnConflict>,
+) -> Result<String> {
+    let mut out = String::from("INSERT");
+    if let Some(algorithm) = or_conflict {
+        out.push_str(" OR ");
+        out.push_str(match algorithm {
+            ConflictAlgorithm::Rollback => "ROLLBACK",
+            ConflictAlgorithm::Abort => "ABORT",
+            ConflictAlgorithm::Fail => "FAIL",
+            ConflictAlgorithm::Ignore => "IGNORE",
+            ConflictAlgorithm::Replace => "REPLACE",
+        });
+    }
+    out.push_str(" INTO ");
+    out.push_str(&quote(table));
+    if !columns.is_empty() {
+        out.push_str(&format!(
+            " ({})",
+            columns
+                .iter()
+                .map(|column| quote(column))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    out.push(' ');
+    out.push_str(source);
+    if let Some(on_conflict) = on_conflict {
+        out.push_str(" ON CONFLICT");
+        if !on_conflict.target.is_empty() {
+            out.push_str(&format!(
+                " ({})",
+                on_conflict
+                    .target
+                    .iter()
+                    .map(|column| quote(column))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        match &on_conflict.action {
+            OnConflictAction::Nothing => out.push_str(" DO NOTHING"),
+            OnConflictAction::Update {
+                assignments,
+                where_clause,
+            } => {
+                let rendered = assignments
+                    .iter()
+                    .map(|(column, value)| {
+                        Ok(format!("{} = {}", quote(column), expr_sql(value)?))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                out.push_str(&format!(" DO UPDATE SET {}", rendered.join(", ")));
+                if let Some(where_clause) = where_clause {
+                    out.push_str(&format!(" WHERE {}", expr_sql(where_clause)?));
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 fn quote(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
@@ -532,18 +599,9 @@ pub(crate) fn statement_sql(statement: &Statement) -> Result<String> {
             table,
             columns,
             rows,
+            or_conflict,
+            on_conflict,
         } => {
-            let mut out = format!("INSERT INTO {}", quote(table));
-            if !columns.is_empty() {
-                out.push_str(&format!(
-                    " ({})",
-                    columns
-                        .iter()
-                        .map(|column| quote(column))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ));
-            }
             let rendered = rows
                 .iter()
                 .map(|row| {
@@ -556,30 +614,27 @@ pub(crate) fn statement_sql(statement: &Statement) -> Result<String> {
                     ))
                 })
                 .collect::<Result<Vec<_>>>()?;
-            out.push_str(" VALUES ");
-            out.push_str(&rendered.join(", "));
-            Ok(out)
+            insert_sql(
+                table,
+                columns,
+                &format!("VALUES {}", rendered.join(", ")),
+                or_conflict,
+                on_conflict.as_ref(),
+            )
         }
         Statement::InsertSelect {
             table,
             columns,
             query,
-        } => {
-            let mut out = format!("INSERT INTO {}", quote(table));
-            if !columns.is_empty() {
-                out.push_str(&format!(
-                    " ({})",
-                    columns
-                        .iter()
-                        .map(|column| quote(column))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ));
-            }
-            out.push(' ');
-            out.push_str(&statement_sql(query)?);
-            Ok(out)
-        }
+            or_conflict,
+            on_conflict,
+        } => insert_sql(
+            table,
+            columns,
+            &statement_sql(query)?,
+            or_conflict,
+            on_conflict.as_ref(),
+        ),
         Statement::Update {
             table,
             assignments,

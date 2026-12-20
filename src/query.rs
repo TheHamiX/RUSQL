@@ -10,7 +10,8 @@ pub use budget::{Budget, Reservation};
 pub use cursor::{scan, scan_source, CatalogSource, Cursor, CursorLimits};
 
 use crate::ast::{
-    ColumnDef, CommonTableExpr, CompoundOperator, CompoundSelect, Expr, SelectItem, Statement,
+    ColumnDef, CommonTableExpr, CompoundOperator, CompoundSelect, ConflictAlgorithm, Expr,
+    OnConflict, OnConflictAction, SelectItem, Statement,
 };
 use crate::catalog::{Catalog, Table};
 use crate::eval::{eval_expr_bound, Scope};
@@ -70,14 +71,24 @@ pub(crate) fn table<'a>(
 }
 
 fn local_column(scope: &Scope, table: Option<&str>, name: &str) -> Result<Option<Value>> {
-    let mut matches = scope.entries.iter().filter(|(label, column, _)| {
-        column.eq_ignore_ascii_case(name)
-            && table.is_none_or(|table| table.eq_ignore_ascii_case(label))
-    });
-    let first = matches.next();
-    if matches.next().is_some() {
-        return Err(Error::new(format!("ambiguous column: {name}")));
-    }
+    let matches = |include_excluded: bool| {
+        scope.entries.iter().filter(move |(label, column, _)| {
+            column.eq_ignore_ascii_case(name)
+                && table.is_none_or(|table| table.eq_ignore_ascii_case(label))
+                && (table.is_some()
+                    || include_excluded
+                    || !label.eq_ignore_ascii_case("excluded"))
+        })
+    };
+    let mut candidates = matches(false);
+    let first = candidates.next();
+    let multiple = candidates.next().is_some();
+    let first = match (first, multiple) {
+        (Some(_), true) => return Err(Error::new(format!("ambiguous column: {name}"))),
+        (Some(first), false) => Some(first),
+        (None, _) if table.is_none() => matches(true).next(),
+        (None, _) => None,
+    };
     if let Some((_, _, value)) = first {
         return Ok(Some(value.clone()));
     }
@@ -567,6 +578,8 @@ pub(crate) fn insert_statement(
     query: &Statement,
     bindings: &Bindings<'_>,
     limits: QueryLimits,
+    or_conflict: Option<ConflictAlgorithm>,
+    on_conflict: Option<&OnConflict>,
 ) -> Result<Statement> {
     crate::params::preflight(query, bindings)?;
     let target = cat.get_table(table)?;
@@ -602,6 +615,8 @@ pub(crate) fn insert_statement(
             .into_iter()
             .map(|row| row.into_iter().map(Expr::Literal).collect())
             .collect(),
+        or_conflict,
+        on_conflict: on_conflict.cloned(),
     })
 }
 
@@ -1035,15 +1050,21 @@ fn expand_statement(
             table,
             columns,
             query,
+            or_conflict,
+            on_conflict,
         } => Statement::InsertSelect {
             table: table.clone(),
             columns: columns.clone(),
             query: Box::new(expand_statement(cat, query, state, stack)?),
+            or_conflict: *or_conflict,
+            on_conflict: expand_on_conflict(cat, on_conflict, state, stack)?,
         },
         Statement::Insert {
             table,
             columns,
             rows,
+            or_conflict,
+            on_conflict,
         } => Statement::Insert {
             table: table.clone(),
             columns: columns.clone(),
@@ -1055,6 +1076,8 @@ fn expand_statement(
                         .collect::<Result<Vec<_>>>()
                 })
                 .collect::<Result<Vec<_>>>()?,
+            or_conflict: *or_conflict,
+            on_conflict: expand_on_conflict(cat, on_conflict, state, stack)?,
         },
         Statement::Update {
             table,
@@ -1213,6 +1236,39 @@ fn expand_source(
     }
     *name = cte_name;
     Ok(())
+}
+
+fn expand_on_conflict(
+    cat: &Catalog,
+    on_conflict: &Option<OnConflict>,
+    state: &mut ViewState,
+    stack: &mut Vec<String>,
+) -> Result<Option<OnConflict>> {
+    let Some(on_conflict) = on_conflict else {
+        return Ok(None);
+    };
+    let action = match &on_conflict.action {
+        OnConflictAction::Nothing => OnConflictAction::Nothing,
+        OnConflictAction::Update {
+            assignments,
+            where_clause,
+        } => OnConflictAction::Update {
+            assignments: assignments
+                .iter()
+                .map(|(column, expr)| {
+                    Ok((column.clone(), expand_expr(cat, expr, state, stack)?))
+                })
+                .collect::<Result<Vec<_>>>()?,
+            where_clause: where_clause
+                .as_ref()
+                .map(|expr| expand_expr(cat, expr, state, stack))
+                .transpose()?,
+        },
+    };
+    Ok(Some(OnConflict {
+        target: on_conflict.target.clone(),
+        action,
+    }))
 }
 
 fn expand_expr(

@@ -1,0 +1,293 @@
+//! INSERT conflict resolution and UPSERT validation shared by both engines.
+use std::collections::HashSet;
+use std::rc::Rc;
+
+use crate::ast::{
+    ColumnDef, ConflictAlgorithm, Expr, OnConflict, OnConflictAction, TableConstraint,
+};
+use crate::catalog::{resolve_columns, Catalog, Table};
+use crate::eval::{eval_expr_bound, sql_truthy, Scope};
+use crate::params::Bindings;
+use crate::validate;
+use crate::{Error, Result, Row, Value};
+
+fn inner(mut constraint: &TableConstraint) -> &TableConstraint {
+    while let TableConstraint::Named { constraint: nested, .. } = constraint {
+        constraint = nested;
+    }
+    constraint
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct UniqueKey {
+    pub positions: Vec<usize>,
+    pub name: Option<String>,
+}
+
+/// Every PRIMARY KEY / UNIQUE constraint, whether backed by an index or a table
+/// constraint. Duplicate column sets are checked once.
+pub(crate) fn unique_keys(cat: &Catalog, table: &Table) -> Result<Vec<UniqueKey>> {
+    let mut keys = Vec::new();
+    for index in table.indexes.values().filter(|index| index.unique) {
+        let positions = resolve_columns(&table.columns, &index.columns)?;
+        if !keys.iter().any(|key: &UniqueKey| key.positions == positions) {
+            keys.push(UniqueKey {
+                positions,
+                name: Some(index.name.clone()),
+            });
+        }
+    }
+    for constraint in cat
+        .constraints
+        .get(&table.name.to_ascii_lowercase())
+        .into_iter()
+        .flatten()
+    {
+        let columns = match inner(constraint) {
+            TableConstraint::PrimaryKey { columns } | TableConstraint::Unique { columns } => columns,
+            _ => continue,
+        };
+        let positions = resolve_columns(&table.columns, columns)?;
+        if !keys.iter().any(|key| key.positions == positions) {
+            keys.push(UniqueKey {
+                positions,
+                name: None,
+            });
+        }
+    }
+    Ok(keys)
+}
+
+pub(crate) fn key_values(row: &Row, key: &UniqueKey) -> Option<Vec<Value>> {
+    let values: Vec<Value> = key.positions.iter().map(|&i| row[i].clone()).collect();
+    if values.iter().any(Value::is_null) {
+        None
+    } else {
+        Some(values)
+    }
+}
+
+pub(crate) fn matches(key: &UniqueKey, candidate: &Row, existing: &Row) -> bool {
+    let Some(candidate) = key_values(candidate, key) else {
+        return false;
+    };
+    key_values(existing, key).is_some_and(|existing| existing == candidate)
+}
+
+pub(crate) fn unique_error(key: &UniqueKey) -> Error {
+    match &key.name {
+        Some(name) => Error::new(format!("duplicate value violates unique constraint '{name}'")),
+        None => Error::new("duplicate value violates table key constraint"),
+    }
+}
+
+fn row_scope(table: &Table, row: &Row) -> Scope {
+    let label: Rc<str> = Rc::from(table.name.as_str());
+    Scope {
+        entries: table
+            .columns
+            .iter()
+            .zip(row)
+            .map(|(column, value)| {
+                (
+                    label.clone(),
+                    Rc::from(column.name.as_str()),
+                    value.clone(),
+                )
+            })
+            .collect(),
+    }
+}
+
+pub(crate) fn upsert_scope(table: &Table, existing: &Row, excluded: &Row) -> Scope {
+    let table_label: Rc<str> = Rc::from(table.name.as_str());
+    let excluded_label: Rc<str> = Rc::from("excluded");
+    let mut entries = Vec::with_capacity(table.columns.len() * 2);
+    for ((column, old), new) in table.columns.iter().zip(existing).zip(excluded) {
+        let name: Rc<str> = Rc::from(column.name.as_str());
+        entries.push((table_label.clone(), name.clone(), old.clone()));
+        entries.push((excluded_label.clone(), name, new.clone()));
+    }
+    Scope { entries }
+}
+
+fn non_null_violation(columns: &[ColumnDef], row: &Row) -> Option<Error> {
+    columns
+        .iter()
+        .zip(row)
+        .find(|(column, value)| {
+            value.is_null() && (column.not_null || column.primary_key)
+        })
+        .map(|(column, _)| Error::new(format!("column '{}' cannot be NULL", column.name)))
+}
+
+/// SQLite REPLACE fills a NULL in a NOT NULL column with its default when one
+/// exists; otherwise the ordinary NOT NULL violation remains.
+pub(crate) fn apply_replace_defaults(columns: &[ColumnDef], row: &mut Row) {
+    for (column, value) in columns.iter().zip(row.iter_mut()) {
+        if value.is_null() && (column.not_null || column.primary_key) {
+            if let Some(default) = &column.default {
+                *value = default.clone();
+            }
+        }
+    }
+}
+
+/// Local row constraints (NOT NULL, PRIMARY KEY NULL and CHECK). Uniqueness is
+/// checked separately because its conflict resolution depends on the clause.
+pub(crate) fn check_row(
+    cat: &Catalog,
+    table: &Table,
+    row: &Row,
+    bindings: &Bindings<'_>,
+) -> Result<()> {
+    if let Some(error) = non_null_violation(&table.columns, row) {
+        return Err(error);
+    }
+    let scope = row_scope(table, row);
+    for constraint in cat
+        .constraints
+        .get(&table.name.to_ascii_lowercase())
+        .into_iter()
+        .flatten()
+    {
+        match inner(constraint) {
+            TableConstraint::PrimaryKey { columns } => {
+                let positions = resolve_columns(&table.columns, columns)?;
+                if positions.iter().any(|&i| row[i].is_null()) {
+                    return Err(Error::new("PRIMARY KEY columns cannot be NULL"));
+                }
+            }
+            TableConstraint::Check { expr } => {
+                let value = eval_expr_bound(expr, &scope, None, bindings)?;
+                if !value.is_null() && !sql_truthy(&value)? {
+                    return Err(Error::new(format!(
+                        "CHECK constraint failed on table '{}'",
+                        table.name
+                    )));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+pub(crate) struct UpsertPlan<'a> {
+    pub target: Option<usize>,
+    pub update: bool,
+    pub assignments: Vec<(usize, &'a Expr)>,
+    pub where_clause: Option<&'a Expr>,
+}
+
+/// Validate a conflict target and every UPSERT expression even when the source
+/// produces zero rows. Only plain columns matching a PRIMARY KEY or UNIQUE
+/// constraint are accepted as targets.
+pub(crate) fn resolve_upsert<'a>(
+    table: &Table,
+    keys: &[UniqueKey],
+    on_conflict: &'a OnConflict,
+    bindings: &Bindings<'_>,
+) -> Result<UpsertPlan<'a>> {
+    let mut target = None;
+    if !on_conflict.target.is_empty() {
+        let mut seen = HashSet::new();
+        let mut wanted = Vec::with_capacity(on_conflict.target.len());
+        for name in &on_conflict.target {
+            let position = table
+                .column_index(name)
+                .ok_or_else(|| Error::new(format!("no such column: {name}")))?;
+            if !seen.insert(position) {
+                return Err(Error::new(format!(
+                    "duplicate column in ON CONFLICT target: {name}"
+                )));
+            }
+            wanted.push(position);
+        }
+        wanted.sort_unstable();
+        let index = keys
+            .iter()
+            .position(|key| {
+                let mut positions = key.positions.clone();
+                positions.sort_unstable();
+                positions == wanted
+            })
+            .ok_or_else(|| {
+                Error::new("ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint")
+            })?;
+        target = Some(index);
+    }
+    let mut assignments = Vec::new();
+    let mut where_clause = None;
+    let mut update = false;
+    match &on_conflict.action {
+        OnConflictAction::Nothing => {}
+        OnConflictAction::Update {
+            assignments: list,
+            where_clause: filter,
+        } => {
+            update = true;
+            if target.is_none() {
+                return Err(Error::new(
+                    "ON CONFLICT DO UPDATE requires a conflict target",
+                ));
+            }
+            let nulls = vec![Value::Null; table.columns.len()];
+            let scope = upsert_scope(table, &nulls, &nulls);
+            let mut seen = HashSet::new();
+            for (name, expr) in list {
+                let position = table
+                    .column_index(name)
+                    .ok_or_else(|| Error::new(format!("no such column: {name}")))?;
+                if !seen.insert(position) {
+                    return Err(Error::new(format!(
+                        "duplicate assignment to column: {name}"
+                    )));
+                }
+                validate::expression(expr, &scope, false, bindings)?;
+                assignments.push((position, expr));
+            }
+            if let Some(filter) = filter {
+                validate::expression(filter, &scope, false, bindings)?;
+            }
+            where_clause = filter.as_ref();
+        }
+    }
+    Ok(UpsertPlan {
+        target,
+        update,
+        assignments,
+        where_clause,
+    })
+}
+
+pub(crate) fn update_row(
+    table: &Table,
+    existing: &Row,
+    excluded: &Row,
+    assignments: &[(usize, &Expr)],
+    bindings: &Bindings<'_>,
+) -> Result<Row> {
+    let scope = upsert_scope(table, existing, excluded);
+    let mut updated = existing.clone();
+    for &(position, expr) in assignments {
+        let value = eval_expr_bound(expr, &scope, None, bindings)?;
+        updated[position] = value.coerce_to(table.columns[position].data_type)?;
+    }
+    Ok(updated)
+}
+
+/// Mark the error according to the statement's conflict algorithm. IGNORE and
+/// REPLACE callers decide whether to skip or continue before calling this.
+pub(crate) fn mark_error(
+    algorithm: ConflictAlgorithm,
+    bindings: &Bindings<'_>,
+    error: Error,
+) -> Error {
+    match algorithm {
+        ConflictAlgorithm::Fail => bindings.flag_partial_statement(),
+        ConflictAlgorithm::Rollback => bindings.flag_rollback_transaction(),
+        ConflictAlgorithm::Abort | ConflictAlgorithm::Ignore | ConflictAlgorithm::Replace => {}
+    }
+    error
+}

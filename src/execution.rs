@@ -50,6 +50,8 @@ pub(crate) struct ExecutionControl {
     pub(crate) defer_constraints: bool,
     token: CancellationToken,
     remaining: Cell<u64>,
+    partial_statement: Cell<bool>,
+    rollback_transaction: Cell<bool>,
 }
 
 impl ExecutionControl {
@@ -62,7 +64,21 @@ impl ExecutionControl {
             defer_constraints: false,
             token,
             remaining: Cell::new(limits.max_work_steps),
+            partial_statement: Cell::new(false),
+            rollback_transaction: Cell::new(false),
         }
+    }
+    pub(crate) fn flag_partial_statement(&self) {
+        self.partial_statement.set(true);
+    }
+    pub(crate) fn partial_statement(&self) -> bool {
+        self.partial_statement.get()
+    }
+    pub(crate) fn flag_rollback_transaction(&self) {
+        self.rollback_transaction.set(true);
+    }
+    pub(crate) fn rollback_transaction(&self) -> bool {
+        self.rollback_transaction.get()
     }
     pub(crate) fn step(&self, count: u64) -> Result<()> {
         if self.token.is_cancelled() {

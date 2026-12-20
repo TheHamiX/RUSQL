@@ -21,24 +21,30 @@ pub struct Scope {
 
 impl Scope {
     pub fn get(&self, table: Option<&str>, column: &str) -> Result<Value> {
-        let mut found: Option<&Value> = None;
-        for (t, c, v) in &self.entries {
-            if c.eq_ignore_ascii_case(column)
-                && table.is_none_or(|wanted| t.eq_ignore_ascii_case(wanted))
-            {
-                if found.is_some() && table.is_none() {
-                    return Err(Error::new(format!("ambiguous column: {column}")));
-                }
-                found = Some(v);
-            }
+        let matches = |include_excluded: bool| {
+            self.entries.iter().filter(move |(t, c, _)| {
+                c.eq_ignore_ascii_case(column)
+                    && table.is_none_or(|wanted| t.eq_ignore_ascii_case(wanted))
+                    && (table.is_some() || include_excluded || !t.eq_ignore_ascii_case("excluded"))
+            })
+        };
+        let mut candidates = matches(false);
+        let first = candidates.next();
+        let multiple = candidates.next().is_some();
+        let first = match (first, multiple) {
+            (Some(_), true) => return Err(Error::new(format!("ambiguous column: {column}"))),
+            (Some(first), false) => Some(first),
+            (None, _) if table.is_none() => matches(true).next(),
+            (None, _) => None,
+        };
+        if let Some((_, _, value)) = first {
+            return Ok(value.clone());
         }
-        found.cloned().ok_or_else(|| {
-            let full = match table {
-                Some(t) => format!("{t}.{column}"),
-                None => column.to_string(),
-            };
-            Error::new(format!("no such column: {full}"))
-        })
+        let full = match table {
+            Some(t) => format!("{t}.{column}"),
+            None => column.to_string(),
+        };
+        Err(Error::new(format!("no such column: {full}")))
     }
 }
 

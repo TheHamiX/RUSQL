@@ -1266,12 +1266,40 @@ impl MemoryDatabase {
                     self.admit_write()?;
                     let tx = self.tx.as_mut().expect("active transaction");
                     let mut staged = tx.staged.as_ref().expect("staged").clone();
-                    let result =
-                        staged.execute(stmt, bindings, self.shared.options.query_limits)?;
-                    tx.staged = Some(staged);
-                    Ok(result)
+                    let result = staged.execute(
+                        stmt,
+                        bindings,
+                        self.shared.options.query_limits,
+                    );
+                    if result.is_ok() || bindings.partial_statement() {
+                        tx.staged = Some(staged);
+                    }
+                    result
                 })();
-                self.finish_owned(own, result)
+                let rollback = control.rollback_transaction();
+                let partial = control.partial_statement();
+                if rollback {
+                    if self.tx.is_some() {
+                        let _ = self.rollback();
+                    }
+                    result
+                } else if result.is_ok() {
+                    self.finish_owned(own, result)
+                } else if partial {
+                    if own {
+                        match self.commit() {
+                            Ok(_) => result,
+                            Err(error) => {
+                                self.release();
+                                Err(error)
+                            }
+                        }
+                    } else {
+                        result
+                    }
+                } else {
+                    self.finish_owned(own, result)
+                }
             }
         }
     }
@@ -1345,7 +1373,9 @@ impl MemoryDatabase {
             Ok(results)
         })();
         if result.is_err() {
-            self.tx.as_mut().expect("active transaction").staged = previous;
+            if let Some(tx) = self.tx.as_mut() {
+                tx.staged = previous;
+            }
         }
         self.finish_owned(own, result)
     }

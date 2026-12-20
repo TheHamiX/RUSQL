@@ -43,15 +43,16 @@ then SQLite 3 file import (read-only through `Database::import` and
 `last_insert_rowid`) and sqlite3-style CLI dot commands and output flags;
 then SQLite-style expressions (bitwise operators, `IS`/`IS NOT`, `GLOB`),
 more scalar functions including `printf`/`format` and scalar `min`/`max`,
-seven more read-only pragmas and CLI `.mode column`.
+seven more read-only pragmas and CLI `.mode column`, then `INSERT OR ...`
+conflict clauses and `ON CONFLICT` UPSERT in the memory, v2 and disk engines.
 RUSQL still writes only its own file format and dialect; remaining catch-up is
 behavioral parity, not byte compatibility. Known SQLite gaps that still need
-work: UPSERT and `INSERT OR ...` conflict clauses, `RETURNING`, `WITHOUT ROWID`
-tables, `CREATE TABLE ... AS SELECT`, temp tables, `INSTEAD OF` triggers on
-views, `COLLATE` and expression/partial indexes, `UPDATE ... FROM`,
-`GROUPS`/`EXCLUDE`/`FILTER` window features, more window and date/time/JSON
-functions, PRAGMA setters, `WITHOUT ROWID`/virtual-table import, interactive
-CLI mode, CLI `.schema`/`.dump` pattern filters and writing SQLite files.
+work: `RETURNING`, `WITHOUT ROWID` tables, `CREATE TABLE ... AS SELECT`, temp
+tables, `INSTEAD OF` triggers on views, `COLLATE` and expression/partial
+indexes, `UPDATE ... FROM`, `GROUPS`/`EXCLUDE`/`FILTER` window features, more
+window and date/time/JSON functions, PRAGMA setters, `WITHOUT ROWID`/virtual-table
+import, interactive CLI mode, CLI `.schema`/`.dump` pattern filters and writing
+SQLite files.
 Further releases may also select persisted planner statistics, full index
 tombstone cleanup or stronger platform/hardware durability certification.
 The additive v2 profile below supplies immutable committed snapshot readers and

@@ -83,9 +83,18 @@ pub(crate) fn execute_stmt_depth(
             bindings,
             query_limits,
             |bound| execute_stmt_depth(&mut staged, body, bound, query_limits, depth),
-        )?;
-        *cat = staged;
-        return Ok(result);
+        );
+        match result {
+            Ok(result) => {
+                *cat = staged;
+                return Ok(result);
+            }
+            Err(error) if bindings.partial_statement() && !bindings.rollback_transaction() => {
+                *cat = staged;
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        }
     }
     if !cat.constraints.is_empty()
         || !cat.triggers.is_empty()
@@ -96,24 +105,41 @@ pub(crate) fn execute_stmt_depth(
         || crate::query::contains_subquery(stmt)
     {
         let mut staged = cat.clone();
-        let result = crate::query::with_catalog(cat, bindings, query_limits, |bound| {
-            execute_raw(&mut staged, stmt, bound, query_limits, depth)
-        })?;
-        if matches!(
+        let is_dml = matches!(
             stmt,
             Statement::Insert { .. }
                 | Statement::InsertSelect { .. }
                 | Statement::Update { .. }
                 | Statement::Delete { .. }
-        ) {
-            crate::constraints::apply_references_bound(cat, &mut staged, bindings)?;
+        );
+        let result = crate::query::with_catalog(cat, bindings, query_limits, |bound| {
+            execute_raw(&mut staged, stmt, bound, query_limits, depth)
+        });
+        match result {
+            Ok(result) => {
+                if is_dml {
+                    crate::constraints::apply_references_bound(cat, &mut staged, bindings)?;
+                }
+                crate::constraints::validate_local_bound(&staged, bindings)?;
+                if !bindings.defer_constraints() {
+                    crate::constraints::validate_catalog_bound(&staged, bindings)?;
+                }
+                *cat = staged;
+                return Ok(result);
+            }
+            Err(error) if bindings.partial_statement() && !bindings.rollback_transaction() => {
+                if is_dml {
+                    let _ = crate::constraints::apply_references_bound(cat, &mut staged, bindings);
+                }
+                let _ = crate::constraints::validate_local_bound(&staged, bindings);
+                if !bindings.defer_constraints() {
+                    let _ = crate::constraints::validate_catalog_bound(&staged, bindings);
+                }
+                *cat = staged;
+                return Err(error);
+            }
+            Err(error) => return Err(error),
         }
-        crate::constraints::validate_local_bound(&staged, bindings)?;
-        if !bindings.defer_constraints() {
-            crate::constraints::validate_catalog_bound(&staged, bindings)?;
-        }
-        *cat = staged;
-        return Ok(result);
     }
     execute_raw(cat, stmt, bindings, query_limits, depth)
 }
@@ -195,18 +221,60 @@ fn execute_raw(
             table,
             columns,
             rows,
-        } => insert_rows(cat, table, columns, rows, bindings, query_limits, depth),
+            or_conflict,
+            on_conflict,
+        } => insert_rows(
+            cat,
+            table,
+            columns,
+            rows,
+            bindings,
+            query_limits,
+            depth,
+            *or_conflict,
+            on_conflict.as_ref(),
+        ),
         Statement::InsertSelect {
             table,
             columns,
             query,
+            or_conflict,
+            on_conflict,
         } => {
-            let statement =
-                crate::query::insert_statement(cat, table, columns, query, bindings, query_limits)?;
-            let Statement::Insert { rows, .. } = statement else {
+            if let Some(clause) = on_conflict {
+                let target = cat.get_table(table)?;
+                let keys = crate::conflict::unique_keys(cat, target)?;
+                crate::conflict::resolve_upsert(target, &keys, clause, bindings)?;
+            }
+            let statement = crate::query::insert_statement(
+                cat,
+                table,
+                columns,
+                query,
+                bindings,
+                query_limits,
+                *or_conflict,
+                on_conflict.as_ref(),
+            )?;
+            let Statement::Insert {
+                rows,
+                on_conflict: expanded_conflict,
+                ..
+            } = statement
+            else {
                 unreachable!()
             };
-            insert_rows(cat, table, columns, &rows, bindings, query_limits, depth)
+            insert_rows(
+                cat,
+                table,
+                columns,
+                &rows,
+                bindings,
+                query_limits,
+                depth,
+                *or_conflict,
+                expanded_conflict.as_ref(),
+            )
         }
         Statement::Update {
             table,
@@ -655,6 +723,17 @@ fn fire_triggers(
     Ok(())
 }
 
+fn clear_autoincrement(cat: &mut Catalog, table: &str) {
+    let key = table.to_ascii_lowercase();
+    if let Some((schema, name)) = key.split_once('.') {
+        if let Some(attached) = cat.attached.get_mut(schema) {
+            attached.autoincrement.remove(name);
+        }
+    } else {
+        cat.autoincrement.remove(&key);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn insert_rows(
     cat: &mut Catalog,
@@ -664,14 +743,18 @@ fn insert_rows(
     bindings: &Bindings<'_>,
     query_limits: QueryLimits,
     depth: usize,
+    or_conflict: Option<ConflictAlgorithm>,
+    on_conflict: Option<&OnConflict>,
 ) -> Result<QueryResult> {
     cat.ensure_writable(table)?;
+    let algorithm = or_conflict.unwrap_or(ConflictAlgorithm::Abort);
     let auto_col = cat
         .get_table(table)?
         .columns
         .iter()
         .position(|c| c.autoincrement);
-    let mut auto_base = cat.get_autoincrement(table).unwrap_or(0);
+    let auto_before = cat.get_autoincrement(table);
+    let mut auto_base = auto_before.unwrap_or(0);
     if let Some(ci) = auto_col {
         for row in &cat.get_table(table)?.rows {
             if let Some(Value::Integer(value)) = row.get(ci) {
@@ -679,12 +762,7 @@ fn insert_rows(
             }
         }
     }
-    let (col_indices, table_columns, defaults, data_types): (
-        Vec<usize>,
-        Vec<ColumnDef>,
-        Vec<Value>,
-        Vec<crate::value::DataType>,
-    ) = {
+    let (col_indices, table_columns, defaults, data_types, keys, upsert) = {
         let t = cat.get_table(table)?;
         let col_indices: Vec<usize> = if columns.is_empty() {
             (0..t.columns.len()).collect()
@@ -702,14 +780,24 @@ fn insert_rows(
             }
             out
         };
+        let keys = crate::conflict::unique_keys(cat, t)?;
+        let upsert = match on_conflict {
+            Some(clause) => Some(crate::conflict::resolve_upsert(t, &keys, clause, bindings)?),
+            None => None,
+        };
+        let defaults: Vec<Value> = t
+            .columns
+            .iter()
+            .map(|c| c.default.clone().unwrap_or(Value::Null))
+            .collect();
+        let data_types: Vec<crate::value::DataType> = t.columns.iter().map(|c| c.data_type).collect();
         (
             col_indices,
             t.columns.clone(),
-            t.columns
-                .iter()
-                .map(|c| c.default.clone().unwrap_or(Value::Null))
-                .collect(),
-            t.columns.iter().map(|c| c.data_type).collect(),
+            defaults,
+            data_types,
+            keys,
+            upsert,
         )
     };
 
@@ -730,61 +818,304 @@ fn insert_rows(
             let v = eval_expr_bound(expr, &empty, None, bindings)?;
             full[ci] = v.coerce_to(data_types[ci])?;
         }
-        if let Some(ci) = auto_col {
-            match &full[ci] {
-                Value::Null => {
-                    auto_base = auto_base
-                        .checked_add(1)
-                        .ok_or_else(|| Error::new("AUTOINCREMENT counter exhausted"))?;
-                    full[ci] = Value::Integer(auto_base);
-                }
-                Value::Integer(value) => auto_base = auto_base.max(*value),
-                _ => {}
-            }
-        }
         new_rows.push(full);
     }
 
-    let before = matching_triggers(
-        cat,
-        table,
-        TriggerTiming::Before,
-        TriggerEvent::Insert,
-        None,
-    );
-    for row in &new_rows {
-        fire_triggers(
-            cat,
-            &before,
-            &table_columns,
-            None,
-            Some(row),
-            bindings,
-            query_limits,
-            depth,
-        )?;
+    let table_before = cat.get_table(table)?.clone();
+    let mut affected = 0usize;
+    let mut result: Result<()> = Ok(());
+    for mut row in new_rows {
+        let outcome = (|| -> Result<bool> {
+            if let Some(ci) = auto_col {
+                if row[ci].is_null() {
+                    let next = auto_base
+                        .checked_add(1)
+                        .ok_or_else(|| Error::new("AUTOINCREMENT counter exhausted"))?;
+                    row[ci] = Value::Integer(next);
+                }
+            }
+            if algorithm == ConflictAlgorithm::Replace {
+                crate::conflict::apply_replace_defaults(&table_columns, &mut row);
+            }
+            if let Err(error) = crate::conflict::check_row(cat, table, &row, bindings) {
+                return match algorithm {
+                    ConflictAlgorithm::Ignore => Ok(false),
+                    ConflictAlgorithm::Fail | ConflictAlgorithm::Rollback => {
+                        Err(crate::conflict::mark_error(algorithm, bindings, error))
+                    }
+                    ConflictAlgorithm::Abort | ConflictAlgorithm::Replace => Err(error),
+                };
+            }
+            let mut matches: Vec<(usize, usize)> = Vec::new();
+            if !keys.is_empty() {
+                let rows = &cat.get_table(table)?.rows;
+                for (position, existing) in rows.iter().enumerate() {
+                    bindings.step(1)?;
+                    for (index, key) in keys.iter().enumerate() {
+                        if crate::conflict::matches(key, &row, existing) {
+                            matches.push((index, position));
+                        }
+                    }
+                }
+            }
+            if matches.is_empty() {
+                let before = matching_triggers(
+                    cat,
+                    table,
+                    TriggerTiming::Before,
+                    TriggerEvent::Insert,
+                    None,
+                );
+                fire_triggers(
+                    cat,
+                    &before,
+                    &table_columns,
+                    None,
+                    Some(&row),
+                    bindings,
+                    query_limits,
+                    depth,
+                )?;
+                cat.get_table_mut(table)?.append_rows(vec![row.clone()])?;
+                let after = matching_triggers(
+                    cat,
+                    table,
+                    TriggerTiming::After,
+                    TriggerEvent::Insert,
+                    None,
+                );
+                fire_triggers(
+                    cat,
+                    &after,
+                    &table_columns,
+                    None,
+                    Some(&row),
+                    bindings,
+                    query_limits,
+                    depth,
+                )?;
+                if let Some(ci) = auto_col {
+                    if let Some(Value::Integer(value)) = row.get(ci) {
+                        auto_base = auto_base.max(*value);
+                    }
+                }
+                return Ok(true);
+            }
+            if let Some(plan) = &upsert {
+                let target_match = plan
+                    .target
+                    .map(|target| matches.iter().any(|(key, _)| *key == target))
+                    .unwrap_or(!matches.is_empty());
+                if target_match {
+                    if !plan.update {
+                        return Ok(false);
+                    }
+                    let target = plan.target.ok_or_else(|| {
+                        Error::new("ON CONFLICT DO UPDATE requires a conflict target")
+                    })?;
+                    let (_, position) = matches
+                        .iter()
+                        .find(|(key, _)| *key == target)
+                        .copied()
+                        .expect("target conflict exists");
+                    let existing = cat.get_table(table)?.rows[position].clone();
+                    let take = match plan.where_clause {
+                        Some(expr) => {
+                            let table_ref = cat.get_table(table)?;
+                            let scope =
+                                crate::conflict::upsert_scope(table_ref, &existing, &row);
+                            sql_truthy(&eval_expr_bound(expr, &scope, None, bindings)?)?
+                        }
+                        None => true,
+                    };
+                    if !take {
+                        return Ok(false);
+                    }
+                    let updated = {
+                        let table_ref = cat.get_table(table)?;
+                        crate::conflict::update_row(
+                            table_ref,
+                            &existing,
+                            &row,
+                            &plan.assignments,
+                            bindings,
+                        )?
+                    };
+                    if let Err(error) = crate::conflict::check_row(cat, table, &updated, bindings) {
+                        return match algorithm {
+                            ConflictAlgorithm::Ignore => Ok(false),
+                            ConflictAlgorithm::Fail | ConflictAlgorithm::Rollback => {
+                                Err(crate::conflict::mark_error(algorithm, bindings, error))
+                            }
+                            ConflictAlgorithm::Abort | ConflictAlgorithm::Replace => Err(error),
+                        };
+                    }
+                    let mut duplicate = None;
+                    {
+                        let rows = &cat.get_table(table)?.rows;
+                        for (other_position, other) in rows.iter().enumerate() {
+                            if other_position == position {
+                                continue;
+                            }
+                            bindings.step(1)?;
+                            for key in &keys {
+                                if crate::conflict::matches(key, &updated, other) {
+                                    duplicate = Some(crate::conflict::unique_error(key));
+                                    break;
+                                }
+                            }
+                            if duplicate.is_some() {
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(error) = duplicate {
+                        return match algorithm {
+                            ConflictAlgorithm::Ignore => Ok(false),
+                            ConflictAlgorithm::Fail | ConflictAlgorithm::Rollback => {
+                                Err(crate::conflict::mark_error(algorithm, bindings, error))
+                            }
+                            ConflictAlgorithm::Abort | ConflictAlgorithm::Replace => Err(error),
+                        };
+                    }
+                    let changed: Vec<String> = table_columns
+                        .iter()
+                        .zip(existing.iter().zip(updated.iter()))
+                        .filter(|(_, (old, new))| old != new)
+                        .map(|(column, _)| column.name.clone())
+                        .collect();
+                    let before = matching_triggers(
+                        cat,
+                        table,
+                        TriggerTiming::Before,
+                        TriggerEvent::Update(Vec::new()),
+                        Some(&changed),
+                    );
+                    fire_triggers(
+                        cat,
+                        &before,
+                        &table_columns,
+                        Some(&existing),
+                        Some(&updated),
+                        bindings,
+                        query_limits,
+                        depth,
+                    )?;
+                    cat.get_table_mut(table)?
+                        .apply_updates(vec![(position, updated.clone())])?;
+                    let after = matching_triggers(
+                        cat,
+                        table,
+                        TriggerTiming::After,
+                        TriggerEvent::Update(Vec::new()),
+                        Some(&changed),
+                    );
+                    fire_triggers(
+                        cat,
+                        &after,
+                        &table_columns,
+                        Some(&existing),
+                        Some(&updated),
+                        bindings,
+                        query_limits,
+                        depth,
+                    )?;
+                    if let Some(ci) = auto_col {
+                        if let Some(Value::Integer(value)) = updated.get(ci) {
+                            auto_base = auto_base.max(*value);
+                        }
+                    }
+                    return Ok(true);
+                }
+            }
+            match algorithm {
+                ConflictAlgorithm::Ignore => Ok(false),
+                ConflictAlgorithm::Replace => {
+                    let removed: HashSet<usize> =
+                        matches.iter().map(|(_, position)| *position).collect();
+                    let before = matching_triggers(
+                        cat,
+                        table,
+                        TriggerTiming::Before,
+                        TriggerEvent::Insert,
+                        None,
+                    );
+                    fire_triggers(
+                        cat,
+                        &before,
+                        &table_columns,
+                        None,
+                        Some(&row),
+                        bindings,
+                        query_limits,
+                        depth,
+                    )?;
+                    let target = cat.get_table_mut(table)?;
+                    target.remove_rows(&removed)?;
+                    target.append_rows(vec![row.clone()])?;
+                    let after = matching_triggers(
+                        cat,
+                        table,
+                        TriggerTiming::After,
+                        TriggerEvent::Insert,
+                        None,
+                    );
+                    fire_triggers(
+                        cat,
+                        &after,
+                        &table_columns,
+                        None,
+                        Some(&row),
+                        bindings,
+                        query_limits,
+                        depth,
+                    )?;
+                    if let Some(ci) = auto_col {
+                        if let Some(Value::Integer(value)) = row.get(ci) {
+                            auto_base = auto_base.max(*value);
+                        }
+                    }
+                    Ok(true)
+                }
+                ConflictAlgorithm::Fail
+                | ConflictAlgorithm::Rollback
+                | ConflictAlgorithm::Abort => {
+                    let error = crate::conflict::unique_error(&keys[matches[0].0]);
+                    Err(crate::conflict::mark_error(algorithm, bindings, error))
+                }
+            }
+        })();
+        match outcome {
+            Ok(true) => affected += 1,
+            Ok(false) => {}
+            Err(error) => {
+                result = Err(error);
+                break;
+            }
+        }
     }
-    let n = new_rows.len();
-    cat.get_table_mut(table)?.append_rows(new_rows.clone())?;
+    if let Err(error) = result {
+        if bindings.partial_statement() && !bindings.rollback_transaction() {
+            if auto_col.is_some() {
+                cat.set_autoincrement(table, auto_base);
+            }
+            return Err(error);
+        }
+        *cat.get_table_mut(table)? = table_before;
+        if auto_col.is_some() {
+            match auto_before {
+                Some(value) => cat.set_autoincrement(table, value),
+                None => clear_autoincrement(cat, table),
+            }
+        }
+        return Err(error);
+    }
     if auto_col.is_some() {
         cat.set_autoincrement(table, auto_base);
     }
-    let after = matching_triggers(cat, table, TriggerTiming::After, TriggerEvent::Insert, None);
-    for row in &new_rows {
-        fire_triggers(
-            cat,
-            &after,
-            &table_columns,
-            None,
-            Some(row),
-            bindings,
-            query_limits,
-            depth,
-        )?;
-    }
     Ok(QueryResult::Command {
         tag: "INSERT".to_string(),
-        affected: n,
+        affected,
     })
 }
 

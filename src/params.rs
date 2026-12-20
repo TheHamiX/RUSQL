@@ -138,6 +138,37 @@ impl<'a> Bindings<'a> {
         }
     }
 
+    fn control(&self) -> Option<&crate::execution::ExecutionControl> {
+        match self {
+            Self::Controlled { control, .. } => Some(control),
+            Self::Query { bindings, .. }
+            | Self::Disk { bindings, .. }
+            | Self::DiskGroup { bindings, .. } => bindings.control(),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn flag_partial_statement(&self) {
+        if let Some(control) = self.control() {
+            control.flag_partial_statement();
+        }
+    }
+
+    pub(crate) fn partial_statement(&self) -> bool {
+        self.control().is_some_and(|control| control.partial_statement())
+    }
+
+    pub(crate) fn flag_rollback_transaction(&self) {
+        if let Some(control) = self.control() {
+            control.flag_rollback_transaction();
+        }
+    }
+
+    pub(crate) fn rollback_transaction(&self) -> bool {
+        self.control()
+            .is_some_and(|control| control.rollback_transaction())
+    }
+
     pub(crate) fn execution_limits(&self) -> crate::ExecutionLimits {
         match self {
             Self::Controlled { control, .. } => control.limits,
@@ -257,9 +288,32 @@ fn preflight_nodes(mut stack: Vec<(Node<'_>, usize)>, bindings: &Bindings<'_>) -
     Ok(())
 }
 
+fn conflict_roots<'a>(on_conflict: &'a Option<crate::ast::OnConflict>, roots: &mut Vec<&'a Expr>) {
+    if let Some(crate::ast::OnConflict {
+        action:
+            crate::ast::OnConflictAction::Update {
+                assignments,
+                where_clause,
+            },
+        ..
+    }) = on_conflict
+    {
+        roots.extend(assignments.iter().map(|(_, expr)| expr));
+        roots.extend(where_clause);
+    }
+}
+
 pub(crate) fn statement_roots<'a>(stmt: &'a Statement, roots: &mut Vec<&'a Expr>) {
     match stmt {
-        Statement::Insert { rows, .. } => roots.extend(rows.iter().flatten()),
+        Statement::Insert {
+            rows,
+            on_conflict,
+            ..
+        } => {
+            roots.extend(rows.iter().flatten());
+            conflict_roots(on_conflict, roots);
+        }
+        Statement::InsertSelect { on_conflict, .. } => conflict_roots(on_conflict, roots),
         Statement::Update {
             assignments,
             where_clause,

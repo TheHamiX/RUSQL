@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add `INSERT OR {REPLACE|IGNORE|FAIL|ABORT|ROLLBACK}` and `ON CONFLICT [target] DO NOTHING|DO UPDATE SET ... [WHERE ...]` UPSERT in the parser and in the memory, v2 and disk engines, for both `VALUES` and `INSERT ... SELECT`. Targets must match a PRIMARY KEY or UNIQUE constraint; expression, `COLLATE`, ordered and partial-index targets are rejected explicitly. `DO UPDATE` expressions can reference existing columns and `excluded.*`. Unique conflicts keep NULLs distinct, local NOT NULL/CHECK constraints and work limits apply, and conflict algorithms preserve statement/transaction rules (`ABORT` rolls back the statement, `FAIL` keeps earlier rows in the statement, `ROLLBACK` ends the transaction, `IGNORE` skips and `REPLACE` deletes conflicting rows). No disk format or metadata fields changed.
+
 ## 0.4.0 — 2026-12-19
 
 0.4.0 collects the SQLite catch-up work delivered after 0.3.0: richer

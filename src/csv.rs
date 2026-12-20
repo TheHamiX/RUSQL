@@ -192,6 +192,8 @@ pub(crate) fn prepare_import(cat: &Catalog, table: &str, input: &str) -> Result<
         table: table.name.clone(),
         columns,
         rows,
+        or_conflict: None,
+        on_conflict: None,
     }))
 }
 

@@ -1176,12 +1176,12 @@ impl Database {
                 Ok(out)
             }
             Err(e) => {
-                if own {
-                    self.rollback()?
-                } else {
-                    let t = self.tx.as_mut().unwrap();
+                if let Some(t) = self.tx.as_mut() {
                     t.rows.restore(&save)?;
                     t.state = state;
+                }
+                if own {
+                    self.rollback()?;
                 }
                 Err(e)
             }
@@ -1357,6 +1357,8 @@ impl Database {
         // The statement-start read snapshot must not survive into commit, or
         // it would pin old pages and block page reuse.
         drop(before);
+        let rollback = control.rollback_transaction();
+        let partial = control.partial_statement();
         match result {
             Ok(r) => {
                 if let QueryResult::Command { affected, .. } = &r {
@@ -1380,6 +1382,20 @@ impl Database {
                     self.commit_owned()?;
                 }
                 Ok(r)
+            }
+            Err(e) if rollback => {
+                if let Some(tx) = self.tx.as_mut() {
+                    tx.rows.restore(&save)?;
+                    tx.state = old;
+                }
+                self.rollback()?;
+                Err(e)
+            }
+            Err(e) if partial => {
+                if own {
+                    self.commit_owned()?;
+                }
+                Err(e)
             }
             Err(e) => {
                 let tx = self.tx.as_mut().unwrap();
@@ -1516,19 +1532,6 @@ fn autoincrement_base(
     }
     Ok(base)
 }
-fn apply_autoincrement(row: &mut Row, ci: usize, base: &mut i64) -> crate::Result<()> {
-    match row.get(ci) {
-        Some(Value::Null) => {
-            *base = base
-                .checked_add(1)
-                .ok_or_else(|| sql_error("AUTOINCREMENT counter exhausted"))?;
-            row[ci] = Value::Integer(*base);
-        }
-        Some(Value::Integer(value)) => *base = (*base).max(*value),
-        _ => {}
-    }
-    Ok(())
-}
 fn store_autoincrement(tx: &mut Transaction, table: &str, base: i64) {
     tx.state.metadata.insert(
         format!("autoinc:{}", table.to_ascii_lowercase()),
@@ -1575,6 +1578,284 @@ fn mutation_order(
     matched.into_iter().skip(offset).take(limit).collect()
 }
 
+fn disk_conflicts(
+    tx: &Transaction,
+    tid: TableId,
+    keys: &[crate::conflict::UniqueKey],
+    candidate: &Row,
+    skip: Option<u64>,
+    b: &Bindings<'_>,
+) -> crate::Result<Vec<(usize, u64, Row)>> {
+    let (lo, hi) = row_bounds(tid);
+    let mut out = Vec::new();
+    for item in tx.rows.scan(Some(lo), Some(hi)) {
+        b.step(1)?;
+        let (key, value) = item.map_err(sql_error)?;
+        if key.len() != 3 {
+            return Err(sql_error("invalid disk row key"));
+        }
+        let rid = id(&key[2])?;
+        if skip == Some(rid) {
+            continue;
+        }
+        let row = decode_row(&value)?;
+        for (index, unique) in keys.iter().enumerate() {
+            if crate::conflict::matches(unique, candidate, &row) {
+                out.push((index, rid, row.clone()));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn commit_autoincrement(
+    row: &Row,
+    auto_col: Option<usize>,
+    auto_base: &mut i64,
+) {
+    if let Some(ci) = auto_col {
+        if let Some(Value::Integer(value)) = row.get(ci) {
+            *auto_base = (*auto_base).max(*value);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn insert_disk_candidate(
+    tx: &mut Transaction,
+    table: &str,
+    tid: TableId,
+    definition: &Table,
+    keys: &[crate::conflict::UniqueKey],
+    upsert: Option<&crate::conflict::UpsertPlan<'_>>,
+    algorithm: ConflictAlgorithm,
+    auto_col: Option<usize>,
+    auto_base: &mut i64,
+    mut row: Row,
+    b: &Bindings<'_>,
+    options: &Options,
+    spill: Config,
+    depth: usize,
+) -> crate::Result<bool> {
+    if let Some(ci) = auto_col {
+        if row[ci].is_null() {
+            let next = auto_base
+                .checked_add(1)
+                .ok_or_else(|| sql_error("AUTOINCREMENT counter exhausted"))?;
+            row[ci] = Value::Integer(next);
+        }
+    }
+    if algorithm == ConflictAlgorithm::Replace {
+        crate::conflict::apply_replace_defaults(&definition.columns, &mut row);
+    }
+    if let Err(error) = crate::conflict::check_row(&tx.state.catalog, definition, &row, b) {
+        return match algorithm {
+            ConflictAlgorithm::Ignore => Ok(false),
+            _ => Err(crate::conflict::mark_error(algorithm, b, error)),
+        };
+    }
+    let matches = if keys.is_empty() {
+        Vec::new()
+    } else {
+        disk_conflicts(tx, tid, keys, &row, None, b)?
+    };
+    if matches.is_empty() {
+        let before = crate::exec::matching_triggers(
+            &tx.state.catalog,
+            table,
+            TriggerTiming::Before,
+            TriggerEvent::Insert,
+            None,
+        );
+        disk_fire_triggers(
+            tx,
+            &before,
+            &definition.columns,
+            None,
+            Some(&row),
+            b,
+            options,
+            spill,
+            depth,
+        )?;
+        let rid = RowId(next(&mut tx.state.next_row)?);
+        put_row(tx, tid, rid, &row, options)?;
+        let after = crate::exec::matching_triggers(
+            &tx.state.catalog,
+            table,
+            TriggerTiming::After,
+            TriggerEvent::Insert,
+            None,
+        );
+        disk_fire_triggers(
+            tx,
+            &after,
+            &definition.columns,
+            None,
+            Some(&row),
+            b,
+            options,
+            spill,
+            depth,
+        )?;
+        commit_autoincrement(&row, auto_col, auto_base);
+        return Ok(true);
+    }
+    if let Some(plan) = upsert {
+        let target_match = plan
+            .target
+            .map(|target| matches.iter().any(|(key, _, _)| *key == target))
+            .unwrap_or(!matches.is_empty());
+        if target_match {
+            if !plan.update {
+                return Ok(false);
+            }
+            let target = plan
+                .target
+                .ok_or_else(|| sql_error("ON CONFLICT DO UPDATE requires a conflict target"))?;
+            let (_, rid, existing) = matches
+                .iter()
+                .find(|(key, _, _)| *key == target)
+                .cloned()
+                .expect("target conflict exists");
+            let take = match plan.where_clause {
+                Some(expr) => {
+                    let scope = crate::conflict::upsert_scope(definition, &existing, &row);
+                    sql_truthy(&eval_expr_bound(expr, &scope, None, b)?)?
+                }
+                None => true,
+            };
+            if !take {
+                return Ok(false);
+            }
+            let updated =
+                crate::conflict::update_row(definition, &existing, &row, &plan.assignments, b)?;
+            if let Err(error) =
+                crate::conflict::check_row(&tx.state.catalog, definition, &updated, b)
+            {
+                return match algorithm {
+                    ConflictAlgorithm::Ignore => Ok(false),
+                    _ => Err(crate::conflict::mark_error(algorithm, b, error)),
+                };
+            }
+            let conflicts = disk_conflicts(tx, tid, keys, &updated, Some(rid), b)?;
+            if let Some((index, _, _)) = conflicts.first() {
+                let error = crate::conflict::unique_error(&keys[*index]);
+                return match algorithm {
+                    ConflictAlgorithm::Ignore => Ok(false),
+                    _ => Err(crate::conflict::mark_error(algorithm, b, error)),
+                };
+            }
+            let changed: Vec<String> = definition
+                .columns
+                .iter()
+                .zip(existing.iter().zip(updated.iter()))
+                .filter(|(_, (old, new))| old != new)
+                .map(|(column, _)| column.name.clone())
+                .collect();
+            let before = crate::exec::matching_triggers(
+                &tx.state.catalog,
+                table,
+                TriggerTiming::Before,
+                TriggerEvent::Update(Vec::new()),
+                Some(&changed),
+            );
+            disk_fire_triggers(
+                tx,
+                &before,
+                &definition.columns,
+                Some(&existing),
+                Some(&updated),
+                b,
+                options,
+                spill,
+                depth,
+            )?;
+            put_row(tx, tid, RowId(rid), &updated, options)?;
+            let after = crate::exec::matching_triggers(
+                &tx.state.catalog,
+                table,
+                TriggerTiming::After,
+                TriggerEvent::Update(Vec::new()),
+                Some(&changed),
+            );
+            disk_fire_triggers(
+                tx,
+                &after,
+                &definition.columns,
+                Some(&existing),
+                Some(&updated),
+                b,
+                options,
+                spill,
+                depth,
+            )?;
+            commit_autoincrement(&updated, auto_col, auto_base);
+            return Ok(true);
+        }
+    }
+    match algorithm {
+        ConflictAlgorithm::Ignore => Ok(false),
+        ConflictAlgorithm::Replace => {
+            let mut rids = Vec::new();
+            for (_, rid, _) in &matches {
+                if !rids.contains(rid) {
+                    rids.push(*rid);
+                }
+            }
+            let before = crate::exec::matching_triggers(
+                &tx.state.catalog,
+                table,
+                TriggerTiming::Before,
+                TriggerEvent::Insert,
+                None,
+            );
+            disk_fire_triggers(
+                tx,
+                &before,
+                &definition.columns,
+                None,
+                Some(&row),
+                b,
+                options,
+                spill,
+                depth,
+            )?;
+            for rid in rids {
+                remove_row(tx, tid, RowId(rid))?;
+            }
+            let rid = RowId(next(&mut tx.state.next_row)?);
+            put_row(tx, tid, rid, &row, options)?;
+            let after = crate::exec::matching_triggers(
+                &tx.state.catalog,
+                table,
+                TriggerTiming::After,
+                TriggerEvent::Insert,
+                None,
+            );
+            disk_fire_triggers(
+                tx,
+                &after,
+                &definition.columns,
+                None,
+                Some(&row),
+                b,
+                options,
+                spill,
+                depth,
+            )?;
+            commit_autoincrement(&row, auto_col, auto_base);
+            Ok(true)
+        }
+        ConflictAlgorithm::Fail
+        | ConflictAlgorithm::Rollback
+        | ConflictAlgorithm::Abort => {
+            let error = crate::conflict::unique_error(&keys[matches[0].0]);
+            Err(crate::conflict::mark_error(algorithm, b, error))
+        }
+    }
+}
+
 fn mutate(
     tx: &mut Transaction,
     before: &Snapshot,
@@ -1607,6 +1888,8 @@ fn mutate(
             table,
             columns,
             rows,
+            or_conflict,
+            on_conflict,
         } => {
             let definition = tx.state.catalog.get_table(table)?.clone();
             let tid = table_id(&tx.state, table)?;
@@ -1627,6 +1910,18 @@ fn mutate(
             {
                 return Err(sql_error("duplicate INSERT target column"));
             }
+            let keys = crate::conflict::unique_keys(&tx.state.catalog, &definition)?;
+            let upsert = match on_conflict {
+                Some(clause) => Some(crate::conflict::resolve_upsert(
+                    &definition,
+                    &keys,
+                    clause,
+                    b,
+                )?),
+                None => None,
+            };
+            let algorithm = or_conflict.unwrap_or(ConflictAlgorithm::Abort);
+            let mut failure = None;
             for exprs in rows {
                 b.step(1)?;
                 if exprs.len() != positions.len() {
@@ -1642,51 +1937,41 @@ fn mutate(
                     row[i] = eval_expr_bound(e, &crate::eval::Scope::default(), None, b)?
                         .coerce_to(definition.columns[i].data_type)?;
                 }
-                if let Some(ci) = auto_col {
-                    apply_autoincrement(&mut row, ci, &mut auto_base)?;
+                match insert_disk_candidate(
+                    tx,
+                    table,
+                    tid,
+                    &definition,
+                    &keys,
+                    upsert.as_ref(),
+                    algorithm,
+                    auto_col,
+                    &mut auto_base,
+                    row,
+                    b,
+                    options,
+                    spill,
+                    depth,
+                ) {
+                    Ok(true) => count += 1,
+                    Ok(false) => {}
+                    Err(error) => {
+                        failure = Some(error);
+                        break;
+                    }
                 }
-                let before_trigger = crate::exec::matching_triggers(
-                    &tx.state.catalog,
-                    table,
-                    TriggerTiming::Before,
-                    TriggerEvent::Insert,
-                    None,
-                );
-                disk_fire_triggers(
-                    tx,
-                    &before_trigger,
-                    &definition.columns,
-                    None,
-                    Some(&row),
-                    b,
-                    options,
-                    spill,
-                    depth,
-                )?;
-                let rid = RowId(next(&mut tx.state.next_row)?);
-                put_row(tx, tid, rid, &row, options)?;
-                let after_trigger = crate::exec::matching_triggers(
-                    &tx.state.catalog,
-                    table,
-                    TriggerTiming::After,
-                    TriggerEvent::Insert,
-                    None,
-                );
-                disk_fire_triggers(
-                    tx,
-                    &after_trigger,
-                    &definition.columns,
-                    None,
-                    Some(&row),
-                    b,
-                    options,
-                    spill,
-                    depth,
-                )?;
-                count += 1;
             }
             if auto_col.is_some() {
                 store_autoincrement(tx, table, auto_base);
+            }
+            if let Some(error) = failure {
+                if b.partial_statement() && !b.rollback_transaction() {
+                    cascade(tx, before, b, options, spill)?;
+                    let after = view(tx, options, spill);
+                    validate(&after, b, spill, !b.defer_constraints())
+                        .map_err(|e| crate::Error::new(e.to_string()))?;
+                }
+                return Err(error);
             }
             QueryResult::Command {
                 tag: "INSERT".into(),
@@ -1697,6 +1982,8 @@ fn mutate(
             table,
             columns,
             query,
+            or_conflict,
+            on_conflict,
         } => {
             let definition = tx.state.catalog.get_table(table)?.clone();
             let tid = table_id(&tx.state, table)?;
@@ -1717,12 +2004,24 @@ fn mutate(
                 Some(ci) => autoincrement_base(tx, before, table, &definition, ci)?,
                 None => 0,
             };
+            let keys = crate::conflict::unique_keys(&tx.state.catalog, &definition)?;
+            let upsert = match on_conflict {
+                Some(clause) => Some(crate::conflict::resolve_upsert(
+                    &definition,
+                    &keys,
+                    clause,
+                    b,
+                )?),
+                None => None,
+            };
+            let algorithm = or_conflict.unwrap_or(ConflictAlgorithm::Abort);
             let source = disk_query::relation(before, query, b, options.query_limits, spill)?;
             if source.columns.len() != positions.len() {
                 return Err(sql_error(
                     "INSERT query width does not match target columns",
                 ));
             }
+            let mut failure = None;
             for source in source.rows.iter()? {
                 b.step(1)?;
                 let source = source?;
@@ -1734,15 +2033,41 @@ fn mutate(
                 for (&i, v) in positions.iter().zip(source) {
                     row[i] = v.coerce_to(definition.columns[i].data_type)?;
                 }
-                if let Some(ci) = auto_col {
-                    apply_autoincrement(&mut row, ci, &mut auto_base)?;
+                match insert_disk_candidate(
+                    tx,
+                    table,
+                    tid,
+                    &definition,
+                    &keys,
+                    upsert.as_ref(),
+                    algorithm,
+                    auto_col,
+                    &mut auto_base,
+                    row,
+                    b,
+                    options,
+                    spill,
+                    depth,
+                ) {
+                    Ok(true) => count += 1,
+                    Ok(false) => {}
+                    Err(error) => {
+                        failure = Some(error);
+                        break;
+                    }
                 }
-                let rid = RowId(next(&mut tx.state.next_row)?);
-                put_row(tx, tid, rid, &row, options)?;
-                count += 1;
             }
             if auto_col.is_some() {
                 store_autoincrement(tx, table, auto_base);
+            }
+            if let Some(error) = failure {
+                if b.partial_statement() && !b.rollback_transaction() {
+                    cascade(tx, before, b, options, spill)?;
+                    let after = view(tx, options, spill);
+                    validate(&after, b, spill, !b.defer_constraints())
+                        .map_err(|e| crate::Error::new(e.to_string()))?;
+                }
+                return Err(error);
             }
             QueryResult::Command {
                 tag: "INSERT".into(),
@@ -2014,7 +2339,13 @@ fn mutate_attached(
         .remove(schema)
         .ok_or_else(|| sql_error(format!("no such table: {table}")))?;
     let rewritten = match s {
-        Statement::InsertSelect { columns, query, .. } => {
+        Statement::InsertSelect {
+            columns,
+            query,
+            or_conflict,
+            on_conflict,
+            ..
+        } => {
             let source = disk_query::relation(before, query, b, options.query_limits, spill)?;
             let mut rows: Vec<Vec<crate::ast::Expr>> = Vec::new();
             for row in source.rows.iter()? {
@@ -2024,16 +2355,22 @@ fn mutate_attached(
                 table: name.to_string(),
                 columns: columns.clone(),
                 rows,
+                or_conflict: *or_conflict,
+                on_conflict: on_conflict.clone(),
             }
         }
         Statement::Insert {
             table: _,
             columns,
             rows,
+            or_conflict,
+            on_conflict,
         } => Statement::Insert {
             table: name.to_string(),
             columns: columns.clone(),
             rows: rows.clone(),
+            or_conflict: *or_conflict,
+            on_conflict: on_conflict.clone(),
         },
         Statement::Update {
             assignments,
@@ -2068,12 +2405,15 @@ fn mutate_attached(
     let _ = depth;
     let result =
         crate::exec::execute_stmt_bound(&mut sub, &rewritten, b, crate::QueryLimits::default());
+    let partial = b.partial_statement();
     tx.state.catalog.attached.insert(schema.to_string(), sub);
-    let result = result?;
-    super::write_batch::sync_views(&tx.state.catalog, &mut tx.state.metadata).map_err(sql_error)?;
-    super::write_batch::sync_attached(&tx.state.catalog, &mut tx.state.metadata)
-        .map_err(sql_error)?;
-    Ok(result)
+    if result.is_ok() || (partial && !b.rollback_transaction()) {
+        super::write_batch::sync_views(&tx.state.catalog, &mut tx.state.metadata)
+            .map_err(sql_error)?;
+        super::write_batch::sync_attached(&tx.state.catalog, &mut tx.state.metadata)
+            .map_err(sql_error)?;
+    }
+    result
 }
 
 fn schema_change(

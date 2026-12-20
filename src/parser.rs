@@ -746,6 +746,31 @@ impl Parser {
     }
 
     fn parse_insert(&mut self) -> Result<Statement> {
+        let or_conflict = if self.match_word("or") {
+            let algorithm = match self.advance() {
+                Token::Word(word) => match word.to_ascii_lowercase().as_str() {
+                    "rollback" => ConflictAlgorithm::Rollback,
+                    "abort" => ConflictAlgorithm::Abort,
+                    "fail" => ConflictAlgorithm::Fail,
+                    "ignore" => ConflictAlgorithm::Ignore,
+                    "replace" => ConflictAlgorithm::Replace,
+                    _ => {
+                        return Err(Error::new(format!(
+                            "unknown INSERT conflict algorithm: {word}"
+                        )))
+                    }
+                },
+                other => {
+                    return Err(Error::new(format!(
+                        "expected INSERT conflict algorithm, found {}",
+                        describe(&other)
+                    )))
+                }
+            };
+            Some(algorithm)
+        } else {
+            None
+        };
         self.expect_word("into")?;
         let table = self.parse_table_name()?;
         let mut columns = Vec::new();
@@ -757,10 +782,14 @@ impl Parser {
             self.expect_symbol(Sym::RParen)?;
         }
         if self.peek_word("select") || self.peek_word("with") {
+            let query = Box::new(self.parse_query()?);
+            let on_conflict = self.parse_on_conflict()?;
             return Ok(Statement::InsertSelect {
                 table,
                 columns,
-                query: Box::new(self.parse_query()?),
+                query,
+                or_conflict,
+                on_conflict,
             });
         }
         self.expect_word("values")?;
@@ -777,11 +806,122 @@ impl Parser {
                 break;
             }
         }
+        let on_conflict = self.parse_on_conflict()?;
         Ok(Statement::Insert {
             table,
             columns,
             rows,
+            or_conflict,
+            on_conflict,
         })
+    }
+
+    fn parse_on_conflict(&mut self) -> Result<Option<OnConflict>> {
+        if !self.peek_word("on")
+            || !matches!(self.peek_n(1), Some(Token::Word(word)) if word.eq_ignore_ascii_case("conflict"))
+        {
+            return Ok(None);
+        }
+        self.pos += 2;
+        let mut target = Vec::new();
+        let mut parenthesized = false;
+        if self.match_symbol(Sym::LParen) {
+            parenthesized = true;
+            if matches!(self.peek(), Token::Symbol(Sym::RParen)) {
+                return Err(Error::new("ON CONFLICT target requires at least one column"));
+            }
+            loop {
+                let column = match self.peek() {
+                    Token::Word(word) if !is_reserved(word) => self.parse_ident()?,
+                    Token::QuotedIdent(_) => self.parse_ident()?,
+                    other => {
+                        return Err(Error::new(format!(
+                            "ON CONFLICT target requires column names, found {}",
+                            describe(other)
+                        )))
+                    }
+                };
+                if self.match_word("collate") {
+                    let _ = self.parse_ident()?;
+                    return Err(Error::new(
+                        "COLLATE in ON CONFLICT target is not supported",
+                    ));
+                }
+                if self.peek_word("asc") || self.peek_word("desc") {
+                    return Err(Error::new(
+                        "ordered ON CONFLICT targets are not supported",
+                    ));
+                }
+                match self.peek() {
+                    Token::Symbol(Sym::Comma) | Token::Symbol(Sym::RParen) => {}
+                    other => {
+                        return Err(Error::new(format!(
+                            "unsupported ON CONFLICT target expression near {}",
+                            describe(other)
+                        )))
+                    }
+                }
+                target.push(column);
+                if !self.match_symbol(Sym::Comma) {
+                    break;
+                }
+            }
+            self.expect_symbol(Sym::RParen)?;
+        }
+        if self.peek_word("where") {
+            return Err(Error::new(
+                "partial-index ON CONFLICT targets are not supported",
+            ));
+        }
+        if !parenthesized && target.is_empty() && self.peek_word("where") {
+            return Err(Error::new(
+                "partial-index ON CONFLICT targets are not supported",
+            ));
+        }
+        self.expect_word("do")?;
+        let action = if self.match_word("nothing") {
+            OnConflictAction::Nothing
+        } else if self.match_word("update") {
+            if target.is_empty() {
+                return Err(Error::new(
+                    "ON CONFLICT DO UPDATE requires a conflict target",
+                ));
+            }
+            self.expect_word("set")?;
+            let mut assignments = Vec::new();
+            loop {
+                let column = self.parse_ident()?;
+                if assignments
+                    .iter()
+                    .any(|(existing, _): &(String, Expr)| existing.eq_ignore_ascii_case(&column))
+                {
+                    return Err(Error::new(format!(
+                        "duplicate assignment to column: {column}"
+                    )));
+                }
+                self.expect_symbol(Sym::Eq)?;
+                let expr = self.parse_expr()?;
+                assignments.push((column, expr));
+                if !self.match_symbol(Sym::Comma) {
+                    break;
+                }
+            }
+            let where_clause = if self.match_word("where") {
+                Some(self.parse_expr()?)
+            } else {
+                None
+            };
+            OnConflictAction::Update {
+                assignments,
+                where_clause,
+            }
+        } else {
+            return Err(Error::new(format!(
+                "expected NOTHING or UPDATE after ON CONFLICT DO, found {}",
+                describe(self.peek())
+            )));
+        };
+        Ok(Some(OnConflict { target, action }))
     }
 
     fn parse_update(&mut self) -> Result<Statement> {

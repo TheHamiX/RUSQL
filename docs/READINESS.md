@@ -64,6 +64,14 @@ readers, WAL and page projection have their own documented semantics and limits.
 - INSERT SELECT and correlated DML read a statement-start snapshot. Schema
   replay emits foreign references after all tables/indexes; atomic dump restore
   can therefore recreate cyclic relationships before final data validation.
+- `INSERT OR REPLACE/IGNORE/FAIL/ABORT/ROLLBACK` and `ON CONFLICT DO NOTHING` /
+  `DO UPDATE` apply to PRIMARY KEY and UNIQUE conflicts in all three engines,
+  including `INSERT ... SELECT`. `DO UPDATE` exposes the existing row and
+  `excluded.*`; targets are plain column lists matching a UNIQUE or PRIMARY KEY
+  constraint, and NOT NULL/CHECK constraints plus work limits still apply.
+  `FAIL` preserves earlier rows in its statement, `ABORT` rolls back the
+  statement, and `ROLLBACK` ends the active transaction. Existing files remain
+  readable; no disk format or metadata fields changed.
 
 ## Compatibility and operational limits
 
@@ -74,7 +82,9 @@ an autoincrement flag, `Join` gained natural/using fields, UPDATE/DELETE gained
 ORDER BY/LIMIT/OFFSET fields, and `Statement::Values` is new. Use Default-based
 construction when adding fields to struct literals. QueryLimits' byte field also requires
 updating older struct literals. New options, controls and cursor APIs are
-additive. See the README for supported syntax and API examples.
+additive. `Statement::Insert` and `Statement::InsertSelect` gained optional
+`or_conflict` and `on_conflict` fields for the new clauses. See the README for
+supported syntax and API examples.
 
 New saves retain the first RUSQL line and add a version 1 envelope/constraint
 records. Existing plain files load and migrate on successful save; old binaries
