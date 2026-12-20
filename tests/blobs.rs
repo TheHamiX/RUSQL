@@ -351,6 +351,14 @@ fn malformed_binary_storage_and_column_types_fail_cleanly() {
 fn composite_binary_index_enforces_entire_key_and_updates() {
     let mut db = Database::new();
     db.execute_sql("CREATE TABLE t(b BLOB, n INTEGER); CREATE UNIQUE INDEX bn ON t(b,n); INSERT INTO t VALUES(X'ff',1),(X'ff',2),(X'',1),(NULL,1),(NULL,1)").unwrap();
+    assert_eq!(
+        rows(&mut db, "SELECT n FROM t WHERE b=X'ff' ORDER BY n"),
+        vec![vec![Value::Integer(1)], vec![Value::Integer(2)]]
+    );
+    assert_eq!(
+        rows(&mut db, "SELECT n FROM t WHERE b=X'ff' AND n >= 2"),
+        vec![vec![Value::Integer(2)]]
+    );
     assert!(db.execute_sql("INSERT INTO t VALUES(X'ff',1)").is_err());
     assert!(db.execute_sql("UPDATE t SET n=1 WHERE b=X'ff'").is_err());
     assert_eq!(
@@ -366,5 +374,32 @@ fn composite_binary_index_enforces_entire_key_and_updates() {
     assert_eq!(
         rows(&mut db, "SELECT n FROM t WHERE b=X'ff'"),
         vec![vec![Value::Integer(2)]]
+    );
+}
+
+#[test]
+fn composite_index_prefix_probes_and_non_final_ranges() {
+    let mut db = Database::new();
+    db.execute_sql(
+        "CREATE TABLE t(a INTEGER, b INTEGER, c INTEGER);
+         CREATE INDEX iabc ON t(a,b,c);
+         INSERT INTO t VALUES (1,2,3),(1,2,4),(1,3,1),(2,2,5);",
+    )
+    .unwrap();
+    assert_eq!(
+        rows(&mut db, "SELECT c FROM t WHERE a=1 ORDER BY c"),
+        vec![vec![Value::Integer(1)], vec![Value::Integer(3)], vec![Value::Integer(4)]]
+    );
+    assert_eq!(
+        rows(&mut db, "SELECT c FROM t WHERE a=1 AND b=2 ORDER BY c"),
+        vec![vec![Value::Integer(3)], vec![Value::Integer(4)]]
+    );
+    assert_eq!(
+        rows(&mut db, "SELECT c FROM t WHERE a=1 AND b>2 ORDER BY c"),
+        vec![vec![Value::Integer(1)]]
+    );
+    assert_eq!(
+        rows(&mut db, "SELECT c FROM t WHERE a=1 AND b=2 AND c>=4"),
+        vec![vec![Value::Integer(4)]]
     );
 }

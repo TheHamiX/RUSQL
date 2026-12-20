@@ -3082,6 +3082,39 @@ fn build_initial_source(
     build_source(cat, from, None, bindings, budget)
 }
 
+/// Candidate rows for an equality prefix and optional bounds on the following
+/// key component. Composite indexes keep remaining columns after the prefix.
+fn index_prefix_positions(
+    index: &crate::catalog::IndexDef,
+    key: &[Value],
+    bounds: Option<&(Option<(Value, bool)>, Option<(Value, bool)>)>,
+) -> Vec<usize> {
+    let mut positions = Vec::new();
+    let range = (Bound::Included(key.to_vec()), Bound::Unbounded);
+    for (stored, matches) in index.map.range(range) {
+        if stored.len() < key.len() || &stored[..key.len()] != key {
+            break;
+        }
+        if let Some((lower, upper)) = bounds {
+            let component = &stored[key.len()];
+            if let Some((bound, inclusive)) = lower {
+                let order = component.cmp(bound);
+                if order == Ordering::Less || (order == Ordering::Equal && !*inclusive) {
+                    continue;
+                }
+            }
+            if let Some((bound, inclusive)) = upper {
+                let order = component.cmp(bound);
+                if order == Ordering::Greater || (order == Ordering::Equal && !*inclusive) {
+                    continue;
+                }
+            }
+        }
+        positions.extend(matches.iter().copied());
+    }
+    positions
+}
+
 /// Candidate lookup only: callers always evaluate the complete predicate.
 pub(crate) fn lookup_index(
     table: &Table,
@@ -3114,7 +3147,7 @@ pub(crate) fn lookup_index(
                         .all(|(left, right)| left.eq_ignore_ascii_case(right))
                     && safe(index)
                 {
-                    let mut positions = index.map.get(&key).cloned().unwrap_or_default();
+                    let mut positions = index_prefix_positions(index, &key, None);
                     positions.sort_unstable();
                     positions.dedup();
                     return Some(positions);
@@ -3129,30 +3162,7 @@ pub(crate) fn lookup_index(
             lower,
             upper,
         } => {
-            let start = match lower {
-                Some((value, inclusive)) => {
-                    let mut bound = key.clone();
-                    bound.push(value);
-                    if inclusive {
-                        Bound::Included(bound)
-                    } else {
-                        Bound::Excluded(bound)
-                    }
-                }
-                None => Bound::Unbounded,
-            };
-            let end = match upper {
-                Some((value, inclusive)) => {
-                    let mut bound = key.clone();
-                    bound.push(value);
-                    if inclusive {
-                        Bound::Included(bound)
-                    } else {
-                        Bound::Excluded(bound)
-                    }
-                }
-                None => Bound::Unbounded,
-            };
+            let bounds = (lower, upper);
             for index in table.indexes.values() {
                 if index.columns.len() > columns.len()
                     && index.columns[..columns.len()]
@@ -3162,11 +3172,7 @@ pub(crate) fn lookup_index(
                     && index.columns[columns.len()].eq_ignore_ascii_case(&range_column)
                     && safe(index)
                 {
-                    let mut positions: Vec<usize> = index
-                        .map
-                        .range((start.clone(), end.clone()))
-                        .flat_map(|(_, positions)| positions.iter().copied())
-                        .collect();
+                    let mut positions = index_prefix_positions(index, &key, Some(&bounds));
                     positions.sort_unstable();
                     positions.dedup();
                     return Some(positions);
