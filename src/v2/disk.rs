@@ -1366,7 +1366,6 @@ impl Database {
                         let affected = match &r {
                             QueryResult::Command { affected, .. } => *affected,
                             QueryResult::Select { rows, .. } => rows.len(),
-                            _ => 0,
                         };
                         self.changes = affected as u64;
                         if affected > 0 {
@@ -1380,7 +1379,6 @@ impl Database {
                         let affected = match &r {
                             QueryResult::Command { affected, .. } => *affected,
                             QueryResult::Select { rows, .. } => rows.len(),
-                            _ => 0,
                         };
                         self.changes = affected as u64;
                     }
