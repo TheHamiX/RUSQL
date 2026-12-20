@@ -30,6 +30,25 @@ pub(crate) struct UniqueKey {
 /// Every PRIMARY KEY / UNIQUE constraint, whether backed by an index or a table
 /// constraint. Duplicate column sets are checked once.
 pub(crate) fn unique_keys(cat: &Catalog, table: &Table) -> Result<Vec<UniqueKey>> {
+    unique_keys_for(table, cat.constraints_for_table(table))
+}
+
+/// Unique keys for a cloned table descriptor in an explicit namespace.
+pub(crate) fn unique_keys_in(
+    cat: &Catalog,
+    table: &Table,
+    temporary: bool,
+) -> Result<Vec<UniqueKey>> {
+    unique_keys_for(
+        table,
+        cat.constraints_for_table_in(table, temporary),
+    )
+}
+
+fn unique_keys_for(
+    table: &Table,
+    constraints: Option<&Vec<TableConstraint>>,
+) -> Result<Vec<UniqueKey>> {
     let mut keys = Vec::new();
     for index in table.indexes.values().filter(|index| index.unique) {
         let positions = resolve_columns(&table.columns, &index.columns)?;
@@ -43,7 +62,7 @@ pub(crate) fn unique_keys(cat: &Catalog, table: &Table) -> Result<Vec<UniqueKey>
             });
         }
     }
-    for constraint in cat.constraints_for_table(table).into_iter().flatten() {
+    for constraint in constraints.into_iter().flatten() {
         let columns = match inner(constraint) {
             TableConstraint::PrimaryKey { columns } | TableConstraint::Unique { columns } => {
                 columns
@@ -138,11 +157,41 @@ pub(crate) fn check_row(
     row: &Row,
     bindings: &Bindings<'_>,
 ) -> Result<()> {
+    check_row_for(
+        table,
+        row,
+        bindings,
+        cat.constraints_for_table(table),
+    )
+}
+
+/// Local row constraints for a cloned descriptor in an explicit namespace.
+pub(crate) fn check_row_in(
+    cat: &Catalog,
+    table: &Table,
+    row: &Row,
+    bindings: &Bindings<'_>,
+    temporary: bool,
+) -> Result<()> {
+    check_row_for(
+        table,
+        row,
+        bindings,
+        cat.constraints_for_table_in(table, temporary),
+    )
+}
+
+fn check_row_for(
+    table: &Table,
+    row: &Row,
+    bindings: &Bindings<'_>,
+    constraints: Option<&Vec<TableConstraint>>,
+) -> Result<()> {
     if let Some(error) = non_null_violation(&table.columns, row) {
         return Err(error);
     }
     let scope = row_scope(table, row);
-    for constraint in cat.constraints_for_table(table).into_iter().flatten() {
+    for constraint in constraints.into_iter().flatten() {
         match inner(constraint) {
             TableConstraint::PrimaryKey { columns } => {
                 let positions = resolve_columns(&table.columns, columns)?;

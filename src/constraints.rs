@@ -267,7 +267,7 @@ pub(crate) fn create_table(
     constraints: &[TableConstraint],
     temporary: bool,
 ) -> Result<QueryResult> {
-    let key = name.to_ascii_lowercase();
+    let key = Catalog::bare_table_name(name);
     let exists = if temporary {
         cat.temp.tables.contains_key(&key)
     } else {
@@ -1055,7 +1055,7 @@ pub(crate) fn alter_metadata(
     action: &AlterTableAction,
     temporary: bool,
 ) -> Result<()> {
-    let key = table.to_ascii_lowercase();
+    let key = Catalog::bare_table_name(table);
     let constraints = if temporary {
         &mut cat.temp.constraints
     } else {

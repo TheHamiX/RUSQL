@@ -384,13 +384,13 @@ impl Parser {
             return Ok((name, temporary));
         };
         if schema.eq_ignore_ascii_case("temp") {
-            return Ok((table.to_string(), true));
+            return Ok((format!("temp.{table}"), true));
         }
         if schema.eq_ignore_ascii_case("main") {
             if temporary {
                 return Err(Error::new("TEMP table cannot be created in main"));
             }
-            return Ok((table.to_string(), false));
+            return Ok((format!("main.{table}"), false));
         }
         Err(Error::new(format!(
             "cannot create a table in database '{schema}'"

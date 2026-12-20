@@ -1744,7 +1744,7 @@ fn insert_disk_candidate(
     if algorithm == ConflictAlgorithm::Replace {
         crate::conflict::apply_replace_defaults(&definition.columns, &mut row);
     }
-    if let Err(error) = crate::conflict::check_row(&tx.state.catalog, definition, &row, b) {
+    if let Err(error) = crate::conflict::check_row_in(&tx.state.catalog, definition, &row, b, false) {
         return match algorithm {
             ConflictAlgorithm::Ignore => Ok(None),
             _ => Err(crate::conflict::mark_error(algorithm, b, error)),
@@ -1827,7 +1827,7 @@ fn insert_disk_candidate(
             let updated =
                 crate::conflict::update_row(definition, &existing, &row, &plan.assignments, b)?;
             if let Err(error) =
-                crate::conflict::check_row(&tx.state.catalog, definition, &updated, b)
+                crate::conflict::check_row_in(&tx.state.catalog, definition, &updated, b, false)
             {
                 return match algorithm {
                     ConflictAlgorithm::Ignore => Ok(None),
@@ -2012,7 +2012,7 @@ fn mutate(
             {
                 return Err(sql_error("duplicate INSERT target column"));
             }
-            let keys = crate::conflict::unique_keys(&tx.state.catalog, &definition)?;
+            let keys = crate::conflict::unique_keys_in(&tx.state.catalog, &definition, false)?;
             let key_indexes = conflict_index_numbers(&tx.state.catalog, &definition, &keys)?;
             let upsert = match on_conflict {
                 Some(clause) => Some(crate::conflict::resolve_upsert(
@@ -2139,7 +2139,7 @@ fn mutate(
                 Some(ci) => autoincrement_base(tx, before, &table_key, &definition, ci)?,
                 None => 0,
             };
-            let keys = crate::conflict::unique_keys(&tx.state.catalog, &definition)?;
+            let keys = crate::conflict::unique_keys_in(&tx.state.catalog, &definition, false)?;
             let key_indexes = conflict_index_numbers(&tx.state.catalog, &definition, &keys)?;
             let upsert = match on_conflict {
                 Some(clause) => Some(crate::conflict::resolve_upsert(
@@ -3085,7 +3085,13 @@ fn schema_change(
                         .unwrap()
                         .columns
                         .push(cid);
-                    let definition = tx.state.catalog.get_table(&name)?.clone();
+                    let definition = tx
+                        .state
+                        .catalog
+                        .tables
+                        .get(&name)
+                        .ok_or_else(|| sql_error(format!("no such table: {name}")))?
+                        .clone();
                     let value = definition
                         .columns
                         .last()
@@ -3108,7 +3114,9 @@ fn schema_change(
                 }
                 AlterTableAction::DropColumn(column) => {
                     let position = old
-                        .get_table(&name)?
+                        .tables
+                        .get(&name)
+                        .ok_or_else(|| sql_error(format!("no such table: {name}")))?
                         .column_index(column)
                         .ok_or_else(|| sql_error("no such column"))?;
                     tx.state

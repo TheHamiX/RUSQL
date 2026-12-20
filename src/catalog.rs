@@ -564,6 +564,20 @@ impl Catalog {
         }
     }
 
+    /// Constraints for a table descriptor in an explicit namespace.
+    pub fn constraints_for_table_in(
+        &self,
+        table: &Table,
+        temporary: bool,
+    ) -> Option<&Vec<TableConstraint>> {
+        let key = table.name.to_ascii_lowercase();
+        if temporary {
+            self.temp.constraints.get(&key)
+        } else {
+            self.constraints.get(&key)
+        }
+    }
+
     /// Constraints belonging to `table`, using namespace resolution with a
     /// pointer fallback for cloned descriptors.
     pub fn constraints_for_table(&self, table: &Table) -> Option<&Vec<TableConstraint>> {

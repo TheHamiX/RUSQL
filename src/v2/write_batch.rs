@@ -550,7 +550,7 @@ impl State {
                 Statement::CreateTable { name, .. }
                 | Statement::CreateConstrainedTable { name, .. }
                 | Statement::CreateTableAs { name, .. } => {
-                    let name = name.to_ascii_lowercase();
+                    let name = Catalog::bare_table_name(name);
                     if !self.identities.contains_key(&name) {
                         let id = TableId(allocate(&mut self.next_table)?);
                         let mut columns = Vec::new();
@@ -573,19 +573,23 @@ impl State {
                     }
                 }
                 Statement::DropTable { name, .. } => {
-                    if self.identities.remove(&name.to_ascii_lowercase()).is_some() {
+                    if self
+                        .identities
+                        .remove(&Catalog::bare_table_name(name))
+                        .is_some()
+                    {
                         self.bump_schema()?;
                     }
                 }
                 Statement::Insert { table, .. } | Statement::InsertSelect { table, .. } => {
-                    let key = table.to_ascii_lowercase();
+                    let key = Catalog::bare_table_name(table);
                     let ids = self.identities.get_mut(&key).expect("table identity");
                     while ids.rows.len() < self.catalog.tables[&key].rows.len() {
                         ids.rows.push(RowId(allocate(&mut self.next_row)?));
                     }
                 }
                 Statement::AlterTable { name, action } => {
-                    let key = name.to_ascii_lowercase();
+                    let key = Catalog::bare_table_name(name);
                     match action {
                         AlterTableAction::RenameTo(new) => {
                             let ids = self.identities.remove(&key).expect("table identity");

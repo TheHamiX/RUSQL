@@ -378,8 +378,8 @@ pub(crate) fn create_table_into(
     mut columns: Vec<ColumnDef>,
     temporary: bool,
 ) -> Result<QueryResult> {
-    let key = name.to_ascii_lowercase();
-    let label = key.trim_start_matches("temp.").trim_start_matches("main.");
+    let label = Catalog::bare_table_name(&name);
+    let label = label.as_str();
     if label.is_empty() {
         return Err(Error::new("table name cannot be empty"));
     }
@@ -465,11 +465,7 @@ pub(crate) fn create_table_as(
     bindings: &Bindings<'_>,
     query_limits: QueryLimits,
 ) -> Result<QueryResult> {
-    let label = name
-        .to_ascii_lowercase()
-        .trim_start_matches("temp.")
-        .trim_start_matches("main.")
-        .to_string();
+    let label = Catalog::bare_table_name(&name);
     if label.is_empty() {
         return Err(Error::new("table name cannot be empty"));
     }
@@ -801,7 +797,6 @@ pub(crate) fn ctas_static_types(
         }
         Statement::Values { rows, .. } => {
             let first = rows.first()?;
-            let sources = Vec::new();
             first
                 .iter()
                 .map(|expr| match expr {
