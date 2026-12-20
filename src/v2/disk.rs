@@ -1578,30 +1578,56 @@ fn mutation_order(
     matched.into_iter().skip(offset).take(limit).collect()
 }
 
+fn conflict_index_numbers(
+    cat: &Catalog,
+    table: &Table,
+    keys: &[crate::conflict::UniqueKey],
+) -> crate::Result<Vec<usize>> {
+    let mut definitions = Vec::new();
+    for columns in index_definitions(cat, table) {
+        definitions.push(resolve_columns(&table.columns, &columns)?);
+    }
+    let mut out = Vec::with_capacity(keys.len());
+    for key in keys {
+        let index = definitions
+            .iter()
+            .position(|positions| positions == &key.positions)
+            .ok_or_else(|| sql_error("missing disk index for uniqueness constraint"))?;
+        out.push(index);
+    }
+    Ok(out)
+}
+
 fn disk_conflicts(
     tx: &Transaction,
     tid: TableId,
     keys: &[crate::conflict::UniqueKey],
+    key_indexes: &[usize],
     candidate: &Row,
     skip: Option<u64>,
     b: &Bindings<'_>,
 ) -> crate::Result<Vec<(usize, u64, Row)>> {
-    let (lo, hi) = row_bounds(tid);
     let mut out = Vec::new();
-    for item in tx.rows.scan(Some(lo), Some(hi)) {
-        b.step(1)?;
-        let (key, value) = item.map_err(sql_error)?;
-        if key.len() != 3 {
-            return Err(sql_error("invalid disk row key"));
-        }
-        let rid = id(&key[2])?;
-        if skip == Some(rid) {
+    for (index, key) in keys.iter().enumerate() {
+        let Some(values) = crate::conflict::key_values(candidate, key) else {
             continue;
-        }
-        let row = decode_row(&value)?;
-        for (index, unique) in keys.iter().enumerate() {
-            if crate::conflict::matches(unique, candidate, &row) {
-                out.push((index, rid, row.clone()));
+        };
+        let index_no = key_indexes[index];
+        let prefix = index_prefix(tid, index_no, &values);
+        let prefix_len = prefix.len();
+        for item in tx.rows.scan(Some(prefix.clone()), None) {
+            b.step(1)?;
+            let (stored, value) = item.map_err(sql_error)?;
+            if stored.len() != prefix_len + 1 || stored[..prefix_len] != prefix[..] {
+                break;
+            }
+            let rid = id(&stored[prefix_len])?;
+            if skip == Some(rid) {
+                continue;
+            }
+            let row = decode_row(&value)?;
+            if crate::conflict::matches(key, candidate, &row) {
+                out.push((index, rid, row));
             }
         }
     }
@@ -1623,6 +1649,7 @@ fn insert_disk_candidate(
     tid: TableId,
     definition: &Table,
     keys: &[crate::conflict::UniqueKey],
+    key_indexes: &[usize],
     upsert: Option<&crate::conflict::UpsertPlan<'_>>,
     algorithm: ConflictAlgorithm,
     auto_col: Option<usize>,
@@ -1653,7 +1680,7 @@ fn insert_disk_candidate(
     let matches = if keys.is_empty() {
         Vec::new()
     } else {
-        disk_conflicts(tx, tid, keys, &row, None, b)?
+        disk_conflicts(tx, tid, keys, key_indexes, &row, None, b)?
     };
     if matches.is_empty() {
         let before = crate::exec::matching_triggers(
@@ -1734,7 +1761,7 @@ fn insert_disk_candidate(
                     _ => Err(crate::conflict::mark_error(algorithm, b, error)),
                 };
             }
-            let conflicts = disk_conflicts(tx, tid, keys, &updated, Some(rid), b)?;
+            let conflicts = disk_conflicts(tx, tid, keys, key_indexes, &updated, Some(rid), b)?;
             if let Some((index, _, _)) = conflicts.first() {
                 let error = crate::conflict::unique_error(&keys[*index]);
                 return match algorithm {
@@ -1905,6 +1932,7 @@ fn mutate(
                 return Err(sql_error("duplicate INSERT target column"));
             }
             let keys = crate::conflict::unique_keys(&tx.state.catalog, &definition)?;
+            let key_indexes = conflict_index_numbers(&tx.state.catalog, &definition, &keys)?;
             let upsert = match on_conflict {
                 Some(clause) => Some(crate::conflict::resolve_upsert(
                     &definition,
@@ -1937,6 +1965,7 @@ fn mutate(
                     tid,
                     &definition,
                     &keys,
+                    &key_indexes,
                     upsert.as_ref(),
                     algorithm,
                     auto_col,
@@ -1999,6 +2028,7 @@ fn mutate(
                 None => 0,
             };
             let keys = crate::conflict::unique_keys(&tx.state.catalog, &definition)?;
+            let key_indexes = conflict_index_numbers(&tx.state.catalog, &definition, &keys)?;
             let upsert = match on_conflict {
                 Some(clause) => Some(crate::conflict::resolve_upsert(
                     &definition,
@@ -2033,6 +2063,7 @@ fn mutate(
                     tid,
                     &definition,
                     &keys,
+                    &key_indexes,
                     upsert.as_ref(),
                     algorithm,
                     auto_col,
