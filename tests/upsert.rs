@@ -76,7 +76,13 @@ impl Engine for Disk {
 }
 
 fn engines() -> Vec<(&'static str, Box<dyn Engine>)> {
+    #[cfg(unix)]
     let mut engines: Vec<(&'static str, Box<dyn Engine>)> = vec![
+        ("memory", Box::new(Memory(rusql::MemoryDatabase::new()))),
+        ("v2", Box::new(V2(rusql::v2::MemoryDatabase::new()))),
+    ];
+    #[cfg(not(unix))]
+    let engines: Vec<(&'static str, Box<dyn Engine>)> = vec![
         ("memory", Box::new(Memory(rusql::MemoryDatabase::new()))),
         ("v2", Box::new(V2(rusql::v2::MemoryDatabase::new()))),
     ];
@@ -96,7 +102,16 @@ fn low_work_engines(limit: u64) -> Vec<(&'static str, Box<dyn Engine>)> {
         execution_limits: limits,
         ..Default::default()
     };
+    #[cfg(unix)]
     let mut engines: Vec<(&'static str, Box<dyn Engine>)> = vec![
+        ("memory", Box::new(Memory(memory))),
+        (
+            "v2",
+            Box::new(V2(rusql::v2::MemoryDatabase::with_options(options.clone()))),
+        ),
+    ];
+    #[cfg(not(unix))]
+    let engines: Vec<(&'static str, Box<dyn Engine>)> = vec![
         ("memory", Box::new(Memory(memory))),
         (
             "v2",
