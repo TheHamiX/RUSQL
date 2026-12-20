@@ -1,3 +1,41 @@
+# Current CI matrix verification (2026-12-20)
+
+Commit `681a1583f99fafea9e0da827c2bf751880a376f8` on `main` passed the
+complete GitHub Actions matrix
+([run 50556107399](https://github.com/TheHamiX/RUSQL/actions/runs/50556107399)):
+
+| Job | Measured result |
+| --- | --- |
+| `msrv` (`cargo +1.89.0 check --all-targets`) | passed |
+| `check (ubuntu-latest)` | passed — fmt, denied-warning Clippy, debug/release all-target tests, doc tests, examples and CLI smoke |
+| `check (macos-latest)` | passed — same steps |
+| `check (windows-latest)` | passed — same steps |
+| `optional (accelerated)` | passed — locked fmt, Clippy, tests, bench check, doc tests and Rust 1.89 check |
+| `optional (bwtree)` | passed — same companion steps |
+| `optional (replication)` | passed — same companion steps |
+| `optional (uring)` | passed — same companion steps |
+| `disk-memory` | skipped — manual `workflow_dispatch` 512 MiB/128 MiB acceptance |
+
+This change is limited to test portability, CI matrix behavior and one
+platform-stack correction:
+
+- The `disk_rows` helpers in `tests/step2.rs`, `tests/step3.rs` and
+  `tests/step3_triggers_attach.rs` are `cfg(unix)`, matching their only callers,
+  without file-level or global `allow(dead_code)` suppressions.
+- The `check` job strategy sets `fail-fast: false`, so one host failure no
+  longer cancels the other platform jobs.
+- The `rusql-memory` shell runs its command loop on a 16 MiB thread, so its
+  documented 64-level parser nesting limit returns the normal limit error
+  instead of overflowing the Windows main-thread stack in debug builds. No
+  parser, SQL or storage semantics changed.
+
+All three root hosts ran the stable-toolchain jobs; the MSRV and companion jobs
+also ran Rust 1.89.0 checks. Windows CI now executes the enabled persistent-disk
+paths covered by its suites at runtime. This record still makes no claim about
+filesystems, hardware failure or durability beyond the executed CI tests.
+
+---
+
 # Current disk-engine verification (2026-12-12)
 
 Primary API and CLI names select disk SQL. The final root source tree passed
