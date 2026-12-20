@@ -637,6 +637,104 @@ mod tests {
     }
 
     #[test]
+    fn planner_handles_collations_expressions_and_partial_indexes() {
+        let mut catalog = Catalog::default();
+        for statement in parse_statements(
+            "CREATE TABLE t(name TEXT COLLATE NOCASE, v INT);
+             CREATE INDEX ix_name ON t(name);
+             CREATE INDEX ix_lower ON t(lower(name));
+             CREATE INDEX ix_part ON t(v) WHERE v > 0;
+             CREATE INDEX ix_expr ON t(v + 1) WHERE v > 0;",
+        )
+        .unwrap()
+        {
+            crate::exec::execute_stmt(&mut catalog, statement).unwrap();
+        }
+        let table = catalog.get_table("t").unwrap();
+        let bindings = Bindings::empty();
+        let plan = |where_sql: &str| {
+            let statement = parse_statements(&format!("SELECT * FROM t WHERE {where_sql}"))
+                .unwrap()
+                .pop()
+                .unwrap();
+            let crate::ast::Statement::Select(select) = statement else {
+                panic!("expected select");
+            };
+            plan_access(
+                &catalog,
+                table,
+                &["t".to_string()],
+                true,
+                select.where_clause.as_ref(),
+                &bindings,
+            )
+        };
+        assert_eq!(
+            plan("name = 'A'"),
+            AccessPlan::Probe {
+                columns: vec!["name".into()],
+                key: vec![Value::Text("a".into())],
+            }
+        );
+        assert_eq!(
+            plan("name COLLATE BINARY = 'A'"),
+            AccessPlan::Scan,
+            "a BINARY predicate must not use the NOCASE index"
+        );
+        assert_eq!(
+            plan("name = 'a' COLLATE NOCASE"),
+            AccessPlan::Probe {
+                columns: vec!["name".into()],
+                key: vec![Value::Text("a".into())],
+            }
+        );
+        assert_eq!(
+            plan("lower(name) = 'A'"),
+            AccessPlan::Probe {
+                columns: vec!["lower(\"name\")".into()],
+                key: vec![Value::Text("A".into())],
+            }
+        );
+        assert_eq!(
+            plan("lower(name) COLLATE NOCASE = 'A'"),
+            AccessPlan::Scan,
+            "collation mismatch must fall back to a scan"
+        );
+        assert_eq!(
+            plan("v > 0"),
+            AccessPlan::Range {
+                columns: Vec::new(),
+                key: Vec::new(),
+                range_column: "v".into(),
+                lower: Some((Value::Integer(0), false)),
+                upper: None,
+            }
+        );
+        assert_eq!(
+            plan("v = 5"),
+            AccessPlan::Scan,
+            "a partial index predicate must be present in the query"
+        );
+        assert_eq!(
+            plan("v > 0 AND v = 5"),
+            AccessPlan::Probe {
+                columns: vec!["v".into()],
+                key: vec![Value::Integer(5)],
+            }
+        );
+        assert_eq!(
+            plan("v > 0 AND v + 1 >= 10"),
+            AccessPlan::Range {
+                columns: Vec::new(),
+                key: Vec::new(),
+                range_column: "\"v\" + 1".into(),
+                lower: Some((Value::Integer(10), true)),
+                upper: None,
+            }
+        );
+    }
+
+    #[test]
     fn planner_uses_constraint_backed_keys_and_unique_cost() {
         let mut catalog = Catalog::default();
         for statement in parse_statements("CREATE TABLE u(id INT PRIMARY KEY, name TEXT);").unwrap()
