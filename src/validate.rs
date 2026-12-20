@@ -267,7 +267,7 @@ pub(crate) fn source_scope(
 
 fn column_position(expr: &Expr, scope: &Scope) -> Option<usize> {
     if let Expr::Column { table, name } = expr {
-        scope.entries.iter().position(|(t, c, _)| {
+        scope.entries.iter().position(|(t, c, _, _)| {
             c.eq_ignore_ascii_case(name)
                 && table
                     .as_ref()
@@ -293,7 +293,7 @@ pub(crate) fn same_expression(a: &Expr, b: &Expr, scope: &Scope) -> bool {
 fn normalize_columns(expr: &mut Expr, scope: &Scope) {
     match expr {
         Expr::Column { table, name } => {
-            if let Some((label, column, _)) = scope.entries.iter().find(|(label, column, _)| {
+            if let Some((label, column, _, _)) = scope.entries.iter().find(|(label, column, _, _)| {
                 name.eq_ignore_ascii_case(column)
                     && table
                         .as_ref()
@@ -303,9 +303,10 @@ fn normalize_columns(expr: &mut Expr, scope: &Scope) {
                 *name = column.to_ascii_lowercase();
             }
         }
-        Expr::Unary { expr, .. } | Expr::IsNull { expr, .. } | Expr::Cast { expr, .. } => {
-            normalize_columns(expr, scope)
-        }
+        Expr::Unary { expr, .. }
+        | Expr::IsNull { expr, .. }
+        | Expr::Cast { expr, .. }
+        | Expr::Collate { expr, .. } => normalize_columns(expr, scope),
         Expr::Binary { left, right, .. } => {
             normalize_columns(left, scope);
             normalize_columns(right, scope);

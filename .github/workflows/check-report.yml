@@ -1,0 +1,21 @@
+name: check-report
+on:
+  push:
+    paths:
+      - .github/workflows/check-report.yml
+permissions:
+  contents: read
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.89.0
+      - run: |
+          set +e
+          export CARGO_TERM_COLOR=never
+          cargo check --all-targets --message-format short > check.log 2>&1
+          status=$?
+          grep -E 'error' check.log | head -n 100
+          echo "CHECK_STATUS=$status"
+          exit 0

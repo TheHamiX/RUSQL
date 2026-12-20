@@ -989,7 +989,6 @@ pub(crate) fn eval_expr_bound(
             let v = eval_expr_bound(expr, scope, group, bindings)?;
             v.cast_to(*to)
         }
-        Expr::Collate { expr, .. } => eval_expr_bound(expr, scope, group, bindings),
     }
 }
 

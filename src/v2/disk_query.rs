@@ -1279,7 +1279,8 @@ fn select_rows(
                     if let Some(index) =
                         plan.names.iter().position(|n| n.eq_ignore_ascii_case(name))
                     {
-                        return Ok(values[index].clone());
+                        return Ok(crate::eval::expression_collation(expr, scope)
+                            .normalize(values[index].clone()));
                     }
                 }
                 let value = eval_expr_bound(expr, scope, None, bound)?;
