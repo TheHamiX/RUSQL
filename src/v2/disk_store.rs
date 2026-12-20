@@ -117,8 +117,10 @@ impl DiskStore {
         };
         let (log, recovery) = if exclusive {
             DurableLog::create_new(path, RECORD_BYTES)?
-        } else {
+        } else if wal_observer.is_some() {
             DurableLog::open_replay_with_observer(path, RECORD_BYTES, &mut replay, wal_observer)?
+        } else {
+            DurableLog::open_replay(path, RECORD_BYTES, &mut replay)?
         };
         let checkpoint = recovery
             .checkpoint
@@ -143,13 +145,17 @@ impl DiskStore {
         }
         let root = latest.or(checkpoint);
         let page_path = sidecar(path, ".pages");
-        let mut pages = PagedMap::open_shadow_with_observer(
-            &page_path,
-            options,
-            exclusive,
-            root,
-            page_observer,
-        )?;
+        let mut pages = if page_observer.is_some() {
+            PagedMap::open_shadow_with_observer(
+                &page_path,
+                options,
+                exclusive,
+                root,
+                page_observer,
+            )?
+        } else {
+            PagedMap::open_shadow(&page_path, options, exclusive, root)?
+        };
         let root = root.unwrap_or(pages.root_descriptor()?);
         if let Some(checkpoint) = checkpoint {
             pages.validate_root_page(checkpoint.root)?;
