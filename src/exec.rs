@@ -491,11 +491,7 @@ pub(crate) fn create_table_as(
         return Err(Error::new("CREATE TABLE AS requires a read query"));
     }
     let result = crate::query::execute(cat, query, bindings, query_limits)?;
-    let QueryResult::Select {
-        columns,
-        mut rows,
-    } = result
-    else {
+    let QueryResult::Select { columns, mut rows } = result else {
         return Err(Error::new("CREATE TABLE AS requires a read query"));
     };
     if columns.is_empty() {
@@ -518,7 +514,8 @@ pub(crate) fn create_table_as(
     let mut output_bytes = 0usize;
     for row in &rows {
         execution.charge_bytes(&mut output_bytes, row_bytes(row), "output")?;
-    }    let static_types = ctas_static_types(cat, query, bindings, columns.len());
+    }
+    let static_types = ctas_static_types(cat, query, bindings, columns.len());
     let mut defs = Vec::with_capacity(names.len());
     for (index, column) in names.iter().enumerate() {
         let row_type = ctas_row_type(&rows, index);
@@ -580,14 +577,10 @@ pub(crate) fn ctas_row_type(rows: &[Row], index: usize) -> Option<crate::value::
         found = Some(match found {
             None => ty,
             Some(old) if old == ty => old,
-            Some(crate::value::DataType::Integer)
-                if ty == crate::value::DataType::Real =>
-            {
+            Some(crate::value::DataType::Integer) if ty == crate::value::DataType::Real => {
                 crate::value::DataType::Real
             }
-            Some(crate::value::DataType::Real)
-                if ty == crate::value::DataType::Integer =>
-            {
+            Some(crate::value::DataType::Real) if ty == crate::value::DataType::Integer => {
                 crate::value::DataType::Real
             }
             Some(_) => return None,
@@ -697,10 +690,9 @@ pub(crate) fn ctas_static_types(
                             Some(left)
                         }
                     }
-                    BinaryOp::BitAnd
-                    | BinaryOp::BitOr
-                    | BinaryOp::Shl
-                    | BinaryOp::Shr => Some(crate::value::DataType::Integer),
+                    BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::Shl | BinaryOp::Shr => {
+                        Some(crate::value::DataType::Integer)
+                    }
                     _ => Some(crate::value::DataType::Boolean),
                 },
                 Expr::Function { name, args, .. } => match name.as_str() {
@@ -717,9 +709,7 @@ pub(crate) fn ctas_static_types(
                         .next(),
                     "lower" | "upper" | "trim" | "ltrim" | "rtrim" | "substr" | "substring"
                     | "replace" | "hex" | "quote" | "printf" | "format" | "concat"
-                    | "concat_ws" | "typeof" | "char" => {
-                        Some(crate::value::DataType::Text)
-                    }
+                    | "concat_ws" | "typeof" | "char" => Some(crate::value::DataType::Text),
                     _ => None,
                 },
                 Expr::Case {
@@ -1729,10 +1719,7 @@ fn update_rows(
                     "duplicate table alias in UPDATE FROM: {base_label}"
                 )));
             }
-            let mut seen_labels = vec![
-                label.to_ascii_lowercase(),
-                base_label.to_ascii_lowercase(),
-            ];
+            let mut seen_labels = vec![label.to_ascii_lowercase(), base_label.to_ascii_lowercase()];
             for join in &from.joins {
                 let join_label = crate::query::table_label(&join.table, &join.alias);
                 if seen_labels

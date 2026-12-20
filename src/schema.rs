@@ -256,7 +256,10 @@ pub(crate) fn drop_index(
         Some(table_name) => {
             let temporary = Catalog::temp_qualified(&table_name.to_ascii_lowercase()).is_some()
                 || (Catalog::main_qualified(&table_name.to_ascii_lowercase()).is_none()
-                    && cat.temp.tables.contains_key(&Catalog::bare_table_name(&table_name)));
+                    && cat
+                        .temp
+                        .tables
+                        .contains_key(&Catalog::bare_table_name(&table_name)));
             let table = cat.get_table(&table_name)?;
             table
                 .indexes
@@ -295,7 +298,8 @@ pub(crate) fn drop_index(
         [] => Err(Error::new(format!("no such index: {name}"))),
         [(table_name, index_name, temporary)] => {
             let mut table = if *temporary {
-                cat.temp.tables
+                cat.temp
+                    .tables
                     .get(table_name)
                     .ok_or_else(|| Error::new(format!("no such table: {table_name}")))?
                     .clone()

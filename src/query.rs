@@ -321,9 +321,7 @@ pub(crate) fn references_table(statement: &Statement, name: &str) -> bool {
         match statement {
             Statement::Derived(query)
             | Statement::InsertSelect { query, .. }
-            | Statement::CreateTableAs { query, .. } => {
-                statements.push(query)
-            }
+            | Statement::CreateTableAs { query, .. } => statements.push(query),
             Statement::With { ctes, body } | Statement::WithRecursive { ctes, body } => {
                 for cte in ctes {
                     statements.push(&cte.query);
@@ -1135,7 +1133,14 @@ fn expand_statement(
             if let Some(tr) = &mut from {
                 expand_source(cat, &mut tr.name, &mut tr.alias, state, stack, &mut ctes)?;
                 for join in &mut tr.joins {
-                    expand_source(cat, &mut join.table, &mut join.alias, state, stack, &mut ctes)?;
+                    expand_source(
+                        cat,
+                        &mut join.table,
+                        &mut join.alias,
+                        state,
+                        stack,
+                        &mut ctes,
+                    )?;
                     if let Some(on) = &mut join.on {
                         *on = expand_expr(cat, on, state, stack)?;
                     }
@@ -1146,7 +1151,9 @@ fn expand_statement(
                 alias: alias.clone(),
                 assignments: assignments
                     .iter()
-                    .map(|(column, expr)| Ok((column.clone(), expand_expr(cat, expr, state, stack)?)))
+                    .map(|(column, expr)| {
+                        Ok((column.clone(), expand_expr(cat, expr, state, stack)?))
+                    })
                     .collect::<Result<Vec<_>>>()?,
                 from,
                 where_clause: where_clause
@@ -1280,7 +1287,10 @@ fn expand_source(
         .as_deref()
         .unwrap_or(name)
         .to_ascii_lowercase();
-    if qualified_main.is_none() && Catalog::temp_qualified(name).is_none() && cat.temp.tables.contains_key(&key) {
+    if qualified_main.is_none()
+        && Catalog::temp_qualified(name).is_none()
+        && cat.temp.tables.contains_key(&key)
+    {
         return Ok(());
     }
     if Catalog::temp_qualified(name).is_some() {

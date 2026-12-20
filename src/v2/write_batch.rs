@@ -513,12 +513,9 @@ impl State {
             | Statement::Update { table, .. }
             | Statement::Delete { table, .. } => {
                 table.contains('.')
-                    && !table
-                        .split_once('.')
-                        .is_some_and(|(schema, _)| {
-                            schema.eq_ignore_ascii_case("temp")
-                                || schema.eq_ignore_ascii_case("main")
-                        })
+                    && !table.split_once('.').is_some_and(|(schema, _)| {
+                        schema.eq_ignore_ascii_case("temp") || schema.eq_ignore_ascii_case("main")
+                    })
             }
             _ => false,
         };
@@ -561,14 +558,7 @@ impl State {
                         for _ in &self.catalog.tables[&name].rows {
                             rows.push(RowId(allocate(&mut self.next_row)?));
                         }
-                        self.identities.insert(
-                            name,
-                            Identity {
-                                id,
-                                columns,
-                                rows,
-                            },
-                        );
+                        self.identities.insert(name, Identity { id, columns, rows });
                         self.bump_schema()?;
                     }
                 }

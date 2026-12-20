@@ -322,7 +322,9 @@ pub(crate) fn from_rows(
         tables: BTreeMap::new(),
         limits,
         config,
-        depth: bindings.disk_context().map_or(0, |context| context.depth + 1),
+        depth: bindings
+            .disk_context()
+            .map_or(0, |context| context.depth + 1),
     };
     let disk = Bindings::Disk {
         bindings,

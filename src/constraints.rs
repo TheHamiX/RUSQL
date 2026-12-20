@@ -1094,14 +1094,12 @@ pub(crate) fn alter_metadata(
                 }
             }
         }
-        AlterTableAction::AddConstrainedColumn { constraints: extra, .. } => constraints
-            .entry(key)
-            .or_default()
-            .extend(extra.clone()),
-        AlterTableAction::AddConstraint(constraint) => constraints
-            .entry(key)
-            .or_default()
-            .push(constraint.clone()),
+        AlterTableAction::AddConstrainedColumn {
+            constraints: extra, ..
+        } => constraints.entry(key).or_default().extend(extra.clone()),
+        AlterTableAction::AddConstraint(constraint) => {
+            constraints.entry(key).or_default().push(constraint.clone())
+        }
         AlterTableAction::DropConstraint(name) => {
             let found = constraints.entry(key).or_default();
             let old = found.len();

@@ -1744,7 +1744,8 @@ fn insert_disk_candidate(
     if algorithm == ConflictAlgorithm::Replace {
         crate::conflict::apply_replace_defaults(&definition.columns, &mut row);
     }
-    if let Err(error) = crate::conflict::check_row_in(&tx.state.catalog, definition, &row, b, false) {
+    if let Err(error) = crate::conflict::check_row_in(&tx.state.catalog, definition, &row, b, false)
+    {
         return match algorithm {
             ConflictAlgorithm::Ignore => Ok(None),
             _ => Err(crate::conflict::mark_error(algorithm, b, error)),
@@ -2289,7 +2290,10 @@ fn mutate(
                 let mut seen = vec![label.to_ascii_lowercase(), base_label.to_ascii_lowercase()];
                 for join in &from.joins {
                     let join_label = crate::query::table_label(&join.table, &join.alias);
-                    if seen.iter().any(|name| name.eq_ignore_ascii_case(&join_label)) {
+                    if seen
+                        .iter()
+                        .any(|name| name.eq_ignore_ascii_case(&join_label))
+                    {
                         return Err(sql_error(format!(
                             "duplicate table alias in UPDATE FROM: {join_label}"
                         )));
@@ -2353,8 +2357,7 @@ fn mutate(
                         let keep = where_clause
                             .as_ref()
                             .map(|e| {
-                                eval_expr_bound(e, &combined, None, b)
-                                    .and_then(|v| sql_truthy(&v))
+                                eval_expr_bound(e, &combined, None, b).and_then(|v| sql_truthy(&v))
                             })
                             .transpose()?
                             .unwrap_or(true);
@@ -2405,8 +2408,8 @@ fn mutate(
             }
             let chosen: Vec<_> = matched.into_iter().skip(offset).take(limit).collect();
             for (_, rid, old, chosen_scope) in chosen {
-                let scope = chosen_scope
-                    .unwrap_or_else(|| labeled_scope(&definition, &old, &label));
+                let scope =
+                    chosen_scope.unwrap_or_else(|| labeled_scope(&definition, &old, &label));
                 let old_row = old.clone();
                 let mut row = old;
                 for ((_, e), &i) in assignments.iter().zip(&positions) {
@@ -2641,10 +2644,11 @@ fn create_table_as_disk(
         }
         names.push(lower);
     }
-    let static_types = crate::exec::ctas_static_types(&before.state.catalog, query, b, columns.len());
-    let complete = static_types.as_ref().is_some_and(|types| {
-        types.len() == columns.len() && types.iter().all(|ty| ty.is_some())
-    });
+    let static_types =
+        crate::exec::ctas_static_types(&before.state.catalog, query, b, columns.len());
+    let complete = static_types
+        .as_ref()
+        .is_some_and(|types| types.len() == columns.len() && types.iter().all(|ty| ty.is_some()));
     let mut collected: Option<Vec<Row>> = None;
     let mut types = Vec::with_capacity(columns.len());
     if complete {
@@ -2746,8 +2750,7 @@ fn create_table_as_disk(
         .schema_version
         .checked_add(1)
         .ok_or_else(|| sql_error("schema version exhausted"))?;
-    super::write_batch::sync_views(&tx.state.catalog, &mut tx.state.metadata)
-        .map_err(sql_error)?;
+    super::write_batch::sync_views(&tx.state.catalog, &mut tx.state.metadata).map_err(sql_error)?;
     super::write_batch::sync_triggers(&tx.state.catalog, &mut tx.state.metadata)
         .map_err(sql_error)?;
     super::write_batch::sync_attached(&tx.state.catalog, &mut tx.state.metadata)

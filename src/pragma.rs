@@ -283,15 +283,13 @@ pub(crate) fn rows(
                     };
                     for (seq, column) in columns.iter().enumerate() {
                         let target = referenced_columns.get(seq).cloned().or_else(|| {
-                            cat.get_table(&referenced_table)
-                                .ok()
-                                .and_then(|table| {
-                                    table
-                                        .columns
-                                        .iter()
-                                        .find(|column| column.primary_key)
-                                        .map(|column| column.name.clone())
-                                })
+                            cat.get_table(&referenced_table).ok().and_then(|table| {
+                                table
+                                    .columns
+                                    .iter()
+                                    .find(|column| column.primary_key)
+                                    .map(|column| column.name.clone())
+                            })
                         });
                         rows.push(vec![
                             Value::Integer(id),

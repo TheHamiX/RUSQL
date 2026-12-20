@@ -39,10 +39,7 @@ pub(crate) fn unique_keys_in(
     table: &Table,
     temporary: bool,
 ) -> Result<Vec<UniqueKey>> {
-    unique_keys_for(
-        table,
-        cat.constraints_for_table_in(table, temporary),
-    )
+    unique_keys_for(table, cat.constraints_for_table_in(table, temporary))
 }
 
 fn unique_keys_for(
@@ -157,12 +154,7 @@ pub(crate) fn check_row(
     row: &Row,
     bindings: &Bindings<'_>,
 ) -> Result<()> {
-    check_row_for(
-        table,
-        row,
-        bindings,
-        cat.constraints_for_table(table),
-    )
+    check_row_for(table, row, bindings, cat.constraints_for_table(table))
 }
 
 /// Local row constraints for a cloned descriptor in an explicit namespace.

@@ -444,9 +444,7 @@ impl Catalog {
 
     /// Whether `name` resolves to a temporary table (explicit `temp.name` or
     /// an unqualified name shadowed by a temp table).
-    pub fn constraint_entries(
-        &self,
-    ) -> Result<Vec<(String, bool, &Table, &Vec<TableConstraint>)>> {
+    pub fn constraint_entries(&self) -> Result<Vec<(String, bool, &Table, &Vec<TableConstraint>)>> {
         let mut out = Vec::new();
         for (name, constraints) in &self.constraints {
             let table = self
@@ -618,9 +616,7 @@ impl Catalog {
                 .remove(key.strip_prefix("temp.").unwrap());
         }
         if key.starts_with("main.") {
-            return self
-                .constraints
-                .remove(key.strip_prefix("main.").unwrap());
+            return self.constraints.remove(key.strip_prefix("main.").unwrap());
         }
         if self.temp.tables.contains_key(&key) {
             self.temp.constraints.remove(&key)

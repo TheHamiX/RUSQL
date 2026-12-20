@@ -246,10 +246,7 @@ fn parser_accepts_ctas_temp_and_update_from_forms() {
         assert!(parse_statements(sql).is_ok(), "{sql}");
     }
     for (sql, needle) in [
-        (
-            "CREATE TEMP VIEW v AS SELECT 1",
-            "expected 'table'",
-        ),
+        ("CREATE TEMP VIEW v AS SELECT 1", "expected 'table'"),
         (
             "CREATE TABLE other.t(a INT)",
             "cannot create a table in database 'other'",
@@ -289,11 +286,7 @@ fn ctas_creates_typed_tables_rows_and_empty_results() {
              FROM src ORDER BY id",
         )
         .unwrap_or_else(|error| panic!("{engine}: {error}"));
-        assert_eq!(
-            result,
-            QueryResult::command("CREATE TABLE"),
-            "{engine}"
-        );
+        assert_eq!(result, QueryResult::command("CREATE TABLE"), "{engine}");
         assert_eq!(
             db.columns("SELECT * FROM dst ORDER BY id"),
             vec!["id", "name", "score", "doubled"],
@@ -347,11 +340,8 @@ fn ctas_creates_typed_tables_rows_and_empty_results() {
             vec![t("INTEGER"), t("TEXT"), t("REAL")],
             "{engine}"
         );
-        exec(
-            &mut *db,
-            "CREATE TABLE nulls AS SELECT NULL AS n, 1 AS one",
-        )
-        .unwrap_or_else(|error| panic!("{engine}: {error}"));
+        exec(&mut *db, "CREATE TABLE nulls AS SELECT NULL AS n, 1 AS one")
+            .unwrap_or_else(|error| panic!("{engine}: {error}"));
         assert_eq!(
             db.rows("SELECT n, one FROM nulls"),
             vec![vec![Value::Null, i(1)]],
@@ -366,16 +356,12 @@ fn ctas_rejects_duplicate_names_and_rolls_back_on_errors_and_limits() {
         db.execute_sql("CREATE TABLE src(a INT, b TEXT); INSERT INTO src VALUES (1,'x')")
             .unwrap_or_else(|error| panic!("{engine}: {error}"));
         let error = exec(&mut *db, "CREATE TABLE dup AS SELECT a, b AS a FROM src").unwrap_err();
-        assert!(
-            error.contains("duplicate column name"),
-            "{engine}: {error}"
-        );
+        assert!(error.contains("duplicate column name"), "{engine}: {error}");
         assert!(
             db.execute_sql("SELECT * FROM dup").is_err(),
             "{engine} dup should not exist"
         );
-        let error =
-            exec(&mut *db, "CREATE TABLE bad AS SELECT missing FROM src").unwrap_err();
+        let error = exec(&mut *db, "CREATE TABLE bad AS SELECT missing FROM src").unwrap_err();
         assert!(error.contains("no such column"), "{engine}: {error}");
         assert!(
             db.execute_sql("SELECT * FROM bad").is_err(),
@@ -392,8 +378,7 @@ fn ctas_rejects_duplicate_names_and_rolls_back_on_errors_and_limits() {
     for (engine, mut db) in limited_engines(row_limits) {
         db.execute_sql("CREATE TABLE src(n INT); INSERT INTO src VALUES (1),(2)")
             .unwrap_or_else(|error| panic!("{engine}: {error}"));
-        let error =
-            exec(&mut *db, "CREATE TABLE out AS SELECT n FROM src").unwrap_err();
+        let error = exec(&mut *db, "CREATE TABLE out AS SELECT n FROM src").unwrap_err();
         assert!(
             error.contains("output row limit exceeded"),
             "{engine}: {error}"
@@ -402,11 +387,7 @@ fn ctas_rejects_duplicate_names_and_rolls_back_on_errors_and_limits() {
             db.execute_sql("SELECT * FROM out").is_err(),
             "{engine} output row limit rollback"
         );
-        let error = exec(
-            &mut *db,
-            "CREATE TEMP TABLE local AS SELECT n FROM src",
-        )
-        .unwrap_err();
+        let error = exec(&mut *db, "CREATE TEMP TABLE local AS SELECT n FROM src").unwrap_err();
         assert!(
             error.contains("output row limit exceeded"),
             "{engine}: {error}"
@@ -423,10 +404,11 @@ fn ctas_rejects_duplicate_names_and_rolls_back_on_errors_and_limits() {
         ..Default::default()
     };
     for (engine, mut db) in limited_engines(byte_limits) {
-        db.execute_sql(&format!("CREATE TABLE src(s TEXT); INSERT INTO src VALUES ('{long}')"))
-            .unwrap_or_else(|error| panic!("{engine}: {error}"));
-        let error =
-            exec(&mut *db, "CREATE TABLE out AS SELECT s FROM src").unwrap_err();
+        db.execute_sql(&format!(
+            "CREATE TABLE src(s TEXT); INSERT INTO src VALUES ('{long}')"
+        ))
+        .unwrap_or_else(|error| panic!("{engine}: {error}"));
+        let error = exec(&mut *db, "CREATE TABLE out AS SELECT s FROM src").unwrap_err();
         assert!(
             error.contains("output byte limit exceeded"),
             "{engine}: {error}"
@@ -448,11 +430,7 @@ fn temporary_tables_shadow_main_and_honor_qualified_names() {
              INSERT INTO temp.shared VALUES ('temp-row');",
         )
         .unwrap_or_else(|error| panic!("{engine}: {error}"));
-        assert_eq!(
-            db.columns("SELECT * FROM shared"),
-            vec!["b"],
-            "{engine}"
-        );
+        assert_eq!(db.columns("SELECT * FROM shared"), vec!["b"], "{engine}");
         assert_eq!(
             db.rows("SELECT * FROM shared"),
             vec![vec![t("temp-row")]],
@@ -527,11 +505,7 @@ fn temporary_tables_shadow_main_and_honor_qualified_names() {
         );
         db.execute_sql("DROP TABLE shared")
             .unwrap_or_else(|error| panic!("{engine}: {error}"));
-        assert_eq!(
-            db.columns("SELECT * FROM shared"),
-            vec!["a"],
-            "{engine}"
-        );
+        assert_eq!(db.columns("SELECT * FROM shared"), vec!["a"], "{engine}");
         assert_eq!(
             db.rows("SELECT a FROM shared ORDER BY a"),
             vec![vec![i(1)], vec![i(3)]],
@@ -552,7 +526,10 @@ fn temporary_tables_are_connection_local_for_shared_engines() {
         )
         .unwrap_or_else(|error| panic!("{engine}: {error}"));
         let Some(mut other) = db.connect() else {
-            assert_eq!(engine, "memory", "shared engine {engine} must support connect");
+            assert_eq!(
+                engine, "memory",
+                "shared engine {engine} must support connect"
+            );
             continue;
         };
         assert_eq!(
@@ -597,31 +574,24 @@ fn temporary_ddl_dml_and_ctas_roll_back_with_transactions() {
             .unwrap_or_else(|error| panic!("{engine}: {error}"));
         db.execute_sql("BEGIN; CREATE TEMP TABLE local(v INT); INSERT INTO local VALUES (2)")
             .unwrap_or_else(|error| panic!("{engine}: {error}"));
-        assert_eq!(
-            db.rows("SELECT v FROM local"),
-            vec![vec![i(2)]],
-            "{engine}"
-        );
+        assert_eq!(db.rows("SELECT v FROM local"), vec![vec![i(2)]], "{engine}");
         db.execute_sql("ROLLBACK")
             .unwrap_or_else(|error| panic!("{engine}: {error}"));
         assert!(db.execute_sql("SELECT * FROM local").is_err(), "{engine}");
-        db.execute_sql("BEGIN; CREATE TEMP TABLE local(v INT); INSERT INTO local VALUES (3); COMMIT")
-            .unwrap_or_else(|error| panic!("{engine}: {error}"));
-        assert_eq!(
-            db.rows("SELECT v FROM local"),
-            vec![vec![i(3)]],
-            "{engine}"
-        );
+        db.execute_sql(
+            "BEGIN; CREATE TEMP TABLE local(v INT); INSERT INTO local VALUES (3); COMMIT",
+        )
+        .unwrap_or_else(|error| panic!("{engine}: {error}"));
+        assert_eq!(db.rows("SELECT v FROM local"), vec![vec![i(3)]], "{engine}");
         db.execute_sql("BEGIN; INSERT INTO local VALUES (4); ROLLBACK")
             .unwrap_or_else(|error| panic!("{engine}: {error}"));
-        assert_eq!(
-            db.rows("SELECT v FROM local"),
-            vec![vec![i(3)]],
-            "{engine}"
-        );
+        assert_eq!(db.rows("SELECT v FROM local"), vec![vec![i(3)]], "{engine}");
         db.execute_sql("BEGIN; CREATE TEMP TABLE rolled AS SELECT * FROM main_t; ROLLBACK")
             .unwrap_or_else(|error| panic!("{engine}: {error}"));
-        assert!(db.execute_sql("SELECT * FROM temp.rolled").is_err(), "{engine}");
+        assert!(
+            db.execute_sql("SELECT * FROM temp.rolled").is_err(),
+            "{engine}"
+        );
         db.execute_sql("SAVEPOINT s; CREATE TEMP TABLE sp(v INT); ROLLBACK TO s; RELEASE s")
             .unwrap_or_else(|error| panic!("{engine}: {error}"));
         assert!(db.execute_sql("SELECT * FROM sp").is_err(), "{engine}");
@@ -647,8 +617,14 @@ fn temporary_constraints_indexes_alter_and_autoincrement_are_isolated() {
             vec![vec![i(1), t("a")], vec![i(2), t("b")]],
             "{engine}"
         );
-        assert!(exec(&mut *db, "INSERT INTO local(n) VALUES (1)").is_err(), "{engine}");
-        assert!(exec(&mut *db, "INSERT INTO local(n) VALUES (-1)").is_err(), "{engine}");
+        assert!(
+            exec(&mut *db, "INSERT INTO local(n) VALUES (1)").is_err(),
+            "{engine}"
+        );
+        assert!(
+            exec(&mut *db, "INSERT INTO local(n) VALUES (-1)").is_err(),
+            "{engine}"
+        );
         db.execute_sql("CREATE UNIQUE INDEX local_label ON local(label)")
             .unwrap_or_else(|error| panic!("{engine}: {error}"));
         assert!(
@@ -685,18 +661,14 @@ fn temporary_constraints_indexes_alter_and_autoincrement_are_isolated() {
         );
         let list = db.rows("PRAGMA table_list");
         assert!(
-            list.iter().any(|row| row[0] == t("temp")
-                && row[1] == t("local")
-                && row[2] == t("table")),
+            list.iter()
+                .any(|row| row[0] == t("temp") && row[1] == t("local") && row[2] == t("table")),
             "{engine}: {list:?}"
         );
         let error = db
             .execute_sql("CREATE TRIGGER tr AFTER INSERT ON local BEGIN SELECT 1; END")
             .unwrap_err();
-        assert!(
-            error.contains("temporary tables"),
-            "{engine}: {error}"
-        );
+        assert!(error.contains("temporary tables"), "{engine}: {error}");
     }
 }
 
@@ -733,11 +705,8 @@ fn update_from_updates_once_with_nulls_unmatched_and_empty_sources() {
             ],
             "{engine}"
         );
-        let result = exec(
-            &mut *db,
-            "UPDATE t SET v = 99 FROM s WHERE s.id = -1",
-        )
-        .unwrap_or_else(|error| panic!("{engine}: {error}"));
+        let result = exec(&mut *db, "UPDATE t SET v = 99 FROM s WHERE s.id = -1")
+            .unwrap_or_else(|error| panic!("{engine}: {error}"));
         assert_eq!(
             result,
             QueryResult::Command {
@@ -791,11 +760,8 @@ fn update_from_updates_once_with_nulls_unmatched_and_empty_sources() {
              INSERT INTO u VALUES (1, 7), (1, 8);",
         )
         .unwrap_or_else(|error| panic!("{engine}: {error}"));
-        let result = exec(
-            &mut *db,
-            "UPDATE t SET v = u.v FROM u WHERE t.id = u.id",
-        )
-        .unwrap_or_else(|error| panic!("{engine}: {error}"));
+        let result = exec(&mut *db, "UPDATE t SET v = u.v FROM u WHERE t.id = u.id")
+            .unwrap_or_else(|error| panic!("{engine}: {error}"));
         assert_eq!(
             result,
             QueryResult::Command {
@@ -881,11 +847,7 @@ fn update_from_aliases_self_joins_returning_triggers_and_rollback() {
         )
         .unwrap_or_else(|error| panic!("{engine}: {error}"));
         assert!(
-            exec(
-                &mut *db,
-                "UPDATE limited SET v = s.v FROM s WHERE s.id = 1"
-            )
-            .is_err(),
+            exec(&mut *db, "UPDATE limited SET v = s.v FROM s WHERE s.id = 1").is_err(),
             "{engine}"
         );
         assert_eq!(
@@ -956,22 +918,12 @@ fn update_from_order_limit_parameters_and_validation() {
         );
         assert_eq!(
             db.rows("SELECT id, v FROM t ORDER BY id"),
-            vec![
-                vec![i(1), i(10)],
-                vec![i(2), i(500)],
-                vec![i(3), i(500)],
-            ],
+            vec![vec![i(1), i(10)], vec![i(2), i(500)], vec![i(3), i(500)],],
             "{engine}"
         );
-        let error = db
-            .execute_prepared(&prepared, &[i(1)])
-            .unwrap_err();
+        let error = db.execute_prepared(&prepared, &[i(1)]).unwrap_err();
         assert!(error.contains("expected 2 parameters"), "{engine}: {error}");
-        let error = exec(
-            &mut *db,
-            "UPDATE t SET note = s.missing FROM s WHERE 0",
-        )
-        .unwrap_err();
+        let error = exec(&mut *db, "UPDATE t SET note = s.missing FROM s WHERE 0").unwrap_err();
         assert!(error.contains("no such column"), "{engine}: {error}");
         let error = exec(
             &mut *db,
@@ -1040,11 +992,9 @@ fn disk_ctas_and_temp_schema_dump_restore_and_reopen() {
     let path = root.join("main.db");
     let reopen_path = path.clone();
     {
-        let mut db = rusql::v2::disk::Database::open_with_options(
-            &path,
-            rusql::v2::Options::default(),
-        )
-        .unwrap();
+        let mut db =
+            rusql::v2::disk::Database::open_with_options(&path, rusql::v2::Options::default())
+                .unwrap();
         db.execute_sql(
             "CREATE TABLE src(id INT, name TEXT);
              INSERT INTO src VALUES (1,'one'),(2,'two');
@@ -1065,7 +1015,8 @@ fn disk_ctas_and_temp_schema_dump_restore_and_reopen() {
         let schema = String::from_utf8(schema).unwrap();
         assert!(schema.contains("CREATE TABLE \"dst\""), "{schema}");
         assert!(!schema.contains("local_secret"), "{schema}");
-        db.execute_sql("INSERT INTO dst VALUES (3,'three')").unwrap();
+        db.execute_sql("INSERT INTO dst VALUES (3,'three')")
+            .unwrap();
     }
     {
         let mut reopened = rusql::v2::disk::Database::open_with_options(
