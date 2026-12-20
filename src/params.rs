@@ -1,5 +1,5 @@
 //! Per-execution bindings, separate from immutable syntax and public row scopes.
-use crate::ast::{Expr, Select, SelectItem, Statement};
+use crate::ast::{Expr, SelectItem, Select, Statement};
 use crate::{Error, Result, Value};
 use std::collections::BTreeMap;
 
@@ -304,21 +304,41 @@ fn conflict_roots<'a>(on_conflict: &'a Option<crate::ast::OnConflict>, roots: &m
     }
 }
 
+fn returning_roots<'a>(items: &'a [SelectItem], roots: &mut Vec<&'a Expr>) {
+    for item in items {
+        if let SelectItem::Expr { expr, .. } = item {
+            roots.push(expr);
+        }
+    }
+}
+
 pub(crate) fn statement_roots<'a>(stmt: &'a Statement, roots: &mut Vec<&'a Expr>) {
     match stmt {
         Statement::Insert {
-            rows, on_conflict, ..
+            rows,
+            on_conflict,
+            returning,
+            ..
         } => {
             roots.extend(rows.iter().flatten());
             conflict_roots(on_conflict, roots);
+            returning_roots(returning, roots);
         }
-        Statement::InsertSelect { on_conflict, .. } => conflict_roots(on_conflict, roots),
+        Statement::InsertSelect {
+            on_conflict,
+            returning,
+            ..
+        } => {
+            conflict_roots(on_conflict, roots);
+            returning_roots(returning, roots);
+        }
         Statement::Update {
             assignments,
             where_clause,
             order_by,
             limit,
             offset,
+            returning,
             ..
         } => {
             roots.extend(assignments.iter().map(|(_, e)| e));
@@ -326,18 +346,21 @@ pub(crate) fn statement_roots<'a>(stmt: &'a Statement, roots: &mut Vec<&'a Expr>
             roots.extend(order_by.iter().map(|o| &o.expr));
             roots.extend(limit);
             roots.extend(offset);
+            returning_roots(returning, roots);
         }
         Statement::Delete {
             where_clause,
             order_by,
             limit,
             offset,
+            returning,
             ..
         } => {
             roots.extend(where_clause);
             roots.extend(order_by.iter().map(|o| &o.expr));
             roots.extend(limit);
             roots.extend(offset);
+            returning_roots(returning, roots);
         }
         Statement::Values {
             rows,

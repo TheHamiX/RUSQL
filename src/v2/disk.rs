@@ -1361,22 +1361,30 @@ impl Database {
         let partial = control.partial_statement();
         match result {
             Ok(r) => {
-                if let QueryResult::Command { affected, .. } = &r {
-                    match s {
-                        Statement::Insert { table, .. } | Statement::InsertSelect { table, .. } => {
-                            self.changes = *affected as u64;
-                            if *affected > 0 {
-                                if let Some(tx) = &self.tx {
-                                    self.last_insert_rowid =
-                                        inserted_rowid(tx, table, tx.state.next_row);
-                                }
+                match s {
+                    Statement::Insert { table, .. } | Statement::InsertSelect { table, .. } => {
+                        let affected = match &r {
+                            QueryResult::Command { affected, .. } => *affected,
+                            QueryResult::Select { rows, .. } => rows.len(),
+                            _ => 0,
+                        };
+                        self.changes = affected as u64;
+                        if affected > 0 {
+                            if let Some(tx) = &self.tx {
+                                self.last_insert_rowid =
+                                    inserted_rowid(tx, table, tx.state.next_row);
                             }
                         }
-                        Statement::Update { .. } | Statement::Delete { .. } => {
-                            self.changes = *affected as u64;
-                        }
-                        _ => {}
                     }
+                    Statement::Update { .. } | Statement::Delete { .. } => {
+                        let affected = match &r {
+                            QueryResult::Command { affected, .. } => *affected,
+                            QueryResult::Select { rows, .. } => rows.len(),
+                            _ => 0,
+                        };
+                        self.changes = affected as u64;
+                    }
+                    _ => {}
                 }
                 if own {
                     self.commit_owned()?;
@@ -1664,7 +1672,7 @@ fn insert_disk_candidate(
     options: &Options,
     spill: Config,
     depth: usize,
-) -> crate::Result<bool> {
+) -> crate::Result<Option<Row>> {
     if let Some(ci) = auto_col {
         if row[ci].is_null() {
             let next = auto_base
@@ -1678,7 +1686,7 @@ fn insert_disk_candidate(
     }
     if let Err(error) = crate::conflict::check_row(&tx.state.catalog, definition, &row, b) {
         return match algorithm {
-            ConflictAlgorithm::Ignore => Ok(false),
+            ConflictAlgorithm::Ignore => Ok(None),
             _ => Err(crate::conflict::mark_error(algorithm, b, error)),
         };
     }
@@ -1727,7 +1735,7 @@ fn insert_disk_candidate(
             depth,
         )?;
         commit_autoincrement(&row, auto_col, auto_base);
-        return Ok(true);
+        return Ok(Some(row));
     }
     if let Some(plan) = upsert {
         let target_match = plan
@@ -1736,7 +1744,7 @@ fn insert_disk_candidate(
             .unwrap_or(!matches.is_empty());
         if target_match {
             if !plan.update {
-                return Ok(false);
+                return Ok(None);
             }
             let target = plan
                 .target
@@ -1754,7 +1762,7 @@ fn insert_disk_candidate(
                 None => true,
             };
             if !take {
-                return Ok(false);
+                return Ok(None);
             }
             let updated =
                 crate::conflict::update_row(definition, &existing, &row, &plan.assignments, b)?;
@@ -1762,7 +1770,7 @@ fn insert_disk_candidate(
                 crate::conflict::check_row(&tx.state.catalog, definition, &updated, b)
             {
                 return match algorithm {
-                    ConflictAlgorithm::Ignore => Ok(false),
+                    ConflictAlgorithm::Ignore => Ok(None),
                     _ => Err(crate::conflict::mark_error(algorithm, b, error)),
                 };
             }
@@ -1770,7 +1778,7 @@ fn insert_disk_candidate(
             if let Some((index, _, _)) = conflicts.first() {
                 let error = crate::conflict::unique_error(&keys[*index]);
                 return match algorithm {
-                    ConflictAlgorithm::Ignore => Ok(false),
+                    ConflictAlgorithm::Ignore => Ok(None),
                     _ => Err(crate::conflict::mark_error(algorithm, b, error)),
                 };
             }
@@ -1819,11 +1827,11 @@ fn insert_disk_candidate(
                 depth,
             )?;
             commit_autoincrement(&updated, auto_col, auto_base);
-            return Ok(true);
+            return Ok(Some(updated));
         }
     }
     match algorithm {
-        ConflictAlgorithm::Ignore => Ok(false),
+        ConflictAlgorithm::Ignore => Ok(None),
         ConflictAlgorithm::Replace => {
             let mut rids = Vec::new();
             for (_, rid, _) in &matches {
@@ -1873,7 +1881,7 @@ fn insert_disk_candidate(
                 depth,
             )?;
             commit_autoincrement(&row, auto_col, auto_base);
-            Ok(true)
+            Ok(Some(row))
         }
         ConflictAlgorithm::Fail | ConflictAlgorithm::Rollback | ConflictAlgorithm::Abort => {
             let error = crate::conflict::unique_error(&keys[matches[0].0]);
@@ -1916,6 +1924,7 @@ fn mutate(
             rows,
             or_conflict,
             on_conflict,
+            returning,
         } => {
             let definition = tx.state.catalog.get_table(table)?.clone();
             let tid = table_id(&tx.state, table)?;
@@ -1947,8 +1956,17 @@ fn mutate(
                 )?),
                 None => None,
             };
+            let returning_plan = if returning.is_empty() {
+                None
+            } else {
+                Some(crate::returning::ReturningPlan::compile(
+                    &definition, returning, b,
+                )?)
+            };
             let algorithm = or_conflict.unwrap_or(ConflictAlgorithm::Abort);
             let mut failure = None;
+            let mut returned_rows = Vec::new();
+            let mut output_bytes = 0usize;
             for exprs in rows {
                 b.step(1)?;
                 if exprs.len() != positions.len() {
@@ -1981,8 +1999,19 @@ fn mutate(
                     spill,
                     depth,
                 ) {
-                    Ok(true) => count += 1,
-                    Ok(false) => {}
+                    Ok(Some(inserted)) => {
+                        if let Some(plan) = &returning_plan {
+                            plan.evaluate(
+                                &definition,
+                                &inserted,
+                                b,
+                                &mut returned_rows,
+                                &mut output_bytes,
+                            )?;
+                        }
+                        count += 1;
+                    }
+                    Ok(None) => {}
                     Err(error) => {
                         failure = Some(error);
                         break;
@@ -2001,9 +2030,16 @@ fn mutate(
                 }
                 return Err(error);
             }
-            QueryResult::Command {
-                tag: "INSERT".into(),
-                affected: count,
+            if let Some(plan) = returning_plan {
+                QueryResult::Select {
+                    columns: plan.columns,
+                    rows: returned_rows,
+                }
+            } else {
+                QueryResult::Command {
+                    tag: "INSERT".into(),
+                    affected: count,
+                }
             }
         }
         Statement::InsertSelect {
@@ -2012,6 +2048,7 @@ fn mutate(
             query,
             or_conflict,
             on_conflict,
+            returning,
         } => {
             let definition = tx.state.catalog.get_table(table)?.clone();
             let tid = table_id(&tx.state, table)?;
@@ -2043,6 +2080,13 @@ fn mutate(
                 )?),
                 None => None,
             };
+            let returning_plan = if returning.is_empty() {
+                None
+            } else {
+                Some(crate::returning::ReturningPlan::compile(
+                    &definition, returning, b,
+                )?)
+            };
             let algorithm = or_conflict.unwrap_or(ConflictAlgorithm::Abort);
             let source = disk_query::relation(before, query, b, options.query_limits, spill)?;
             if source.columns.len() != positions.len() {
@@ -2051,6 +2095,8 @@ fn mutate(
                 ));
             }
             let mut failure = None;
+            let mut returned_rows = Vec::new();
+            let mut output_bytes = 0usize;
             for source in source.rows.iter()? {
                 b.step(1)?;
                 let source = source?;
@@ -2079,8 +2125,19 @@ fn mutate(
                     spill,
                     depth,
                 ) {
-                    Ok(true) => count += 1,
-                    Ok(false) => {}
+                    Ok(Some(inserted)) => {
+                        if let Some(plan) = &returning_plan {
+                            plan.evaluate(
+                                &definition,
+                                &inserted,
+                                b,
+                                &mut returned_rows,
+                                &mut output_bytes,
+                            )?;
+                        }
+                        count += 1;
+                    }
+                    Ok(None) => {}
                     Err(error) => {
                         failure = Some(error);
                         break;
@@ -2099,9 +2156,16 @@ fn mutate(
                 }
                 return Err(error);
             }
-            QueryResult::Command {
-                tag: "INSERT".into(),
-                affected: count,
+            if let Some(plan) = returning_plan {
+                QueryResult::Select {
+                    columns: plan.columns,
+                    rows: returned_rows,
+                }
+            } else {
+                QueryResult::Command {
+                    tag: "INSERT".into(),
+                    affected: count,
+                }
             }
         }
         Statement::Update {
@@ -2111,6 +2175,7 @@ fn mutate(
             order_by,
             limit,
             offset,
+            returning,
         } => {
             let definition = tx.state.catalog.get_table(table)?.clone();
             let tid = table_id(&tx.state, table)?;
@@ -2138,6 +2203,15 @@ fn mutate(
             {
                 return Err(sql_error("duplicate UPDATE column"));
             }
+            let returning_plan = if returning.is_empty() {
+                None
+            } else {
+                Some(crate::returning::ReturningPlan::compile(
+                    &definition, returning, b,
+                )?)
+            };
+            let mut returned_rows = Vec::new();
+            let mut output_bytes = 0usize;
             let mut matched = Vec::new();
             for old in mutation_rows(before, &definition, table, where_clause, b)? {
                 b.step(1)?;
@@ -2188,6 +2262,15 @@ fn mutate(
                     spill,
                     depth,
                 )?;
+                if let Some(plan) = &returning_plan {
+                    plan.evaluate(
+                        &definition,
+                        &row,
+                        b,
+                        &mut returned_rows,
+                        &mut output_bytes,
+                    )?;
+                }
                 put_row(tx, tid, RowId(rid), &row, options)?;
                 let after_trigger = crate::exec::matching_triggers(
                     &tx.state.catalog,
@@ -2209,9 +2292,16 @@ fn mutate(
                 )?;
                 count += 1;
             }
-            QueryResult::Command {
-                tag: "UPDATE".into(),
-                affected: count,
+            if let Some(plan) = returning_plan {
+                QueryResult::Select {
+                    columns: plan.columns,
+                    rows: returned_rows,
+                }
+            } else {
+                QueryResult::Command {
+                    tag: "UPDATE".into(),
+                    affected: count,
+                }
             }
         }
         Statement::Delete {
@@ -2220,6 +2310,7 @@ fn mutate(
             order_by,
             limit,
             offset,
+            returning,
         } => {
             let definition = tx.state.catalog.get_table(table)?.clone();
             let tid = table_id(&tx.state, table)?;
@@ -2231,6 +2322,15 @@ fn mutate(
                 crate::validate::expression(&order.expr, &layout, false, b)?;
             }
             let (offset, limit) = mutation_slice(limit, offset, b)?;
+            let returning_plan = if returning.is_empty() {
+                None
+            } else {
+                Some(crate::returning::ReturningPlan::compile(
+                    &definition, returning, b,
+                )?)
+            };
+            let mut returned_rows = Vec::new();
+            let mut output_bytes = 0usize;
             let mut matched = Vec::new();
             for old in mutation_rows(before, &definition, table, where_clause, b)? {
                 b.step(1)?;
@@ -2269,6 +2369,15 @@ fn mutate(
                     spill,
                     depth,
                 )?;
+                if let Some(plan) = &returning_plan {
+                    plan.evaluate(
+                        &definition,
+                        &old,
+                        b,
+                        &mut returned_rows,
+                        &mut output_bytes,
+                    )?;
+                }
                 remove_row(tx, tid, RowId(rid))?;
                 let after_trigger = crate::exec::matching_triggers(
                     &tx.state.catalog,
@@ -2290,9 +2399,16 @@ fn mutate(
                 )?;
                 count += 1;
             }
-            QueryResult::Command {
-                tag: "DELETE".into(),
-                affected: count,
+            if let Some(plan) = returning_plan {
+                QueryResult::Select {
+                    columns: plan.columns,
+                    rows: returned_rows,
+                }
+            } else {
+                QueryResult::Command {
+                    tag: "DELETE".into(),
+                    affected: count,
+                }
             }
         }
         _ => return schema_change(tx, before, s, b, options, spill),
@@ -2374,6 +2490,7 @@ fn mutate_attached(
             query,
             or_conflict,
             on_conflict,
+            returning,
             ..
         } => {
             let source = disk_query::relation(before, query, b, options.query_limits, spill)?;
@@ -2387,6 +2504,7 @@ fn mutate_attached(
                 rows,
                 or_conflict: *or_conflict,
                 on_conflict: on_conflict.clone(),
+                returning: returning.clone(),
             }
         }
         Statement::Insert {
@@ -2395,12 +2513,14 @@ fn mutate_attached(
             rows,
             or_conflict,
             on_conflict,
+            returning,
         } => Statement::Insert {
             table: name.to_string(),
             columns: columns.clone(),
             rows: rows.clone(),
             or_conflict: *or_conflict,
             on_conflict: on_conflict.clone(),
+            returning: returning.clone(),
         },
         Statement::Update {
             assignments,
@@ -2408,6 +2528,7 @@ fn mutate_attached(
             order_by,
             limit,
             offset,
+            returning,
             ..
         } => Statement::Update {
             table: name.to_string(),
@@ -2416,12 +2537,14 @@ fn mutate_attached(
             order_by: order_by.clone(),
             limit: limit.clone(),
             offset: offset.clone(),
+            returning: returning.clone(),
         },
         Statement::Delete {
             where_clause,
             order_by,
             limit,
             offset,
+            returning,
             ..
         } => Statement::Delete {
             table: name.to_string(),
@@ -2429,6 +2552,7 @@ fn mutate_attached(
             order_by: order_by.clone(),
             limit: limit.clone(),
             offset: offset.clone(),
+            returning: returning.clone(),
         },
         _ => return Err(sql_error("unsupported statement on attached table")),
     };

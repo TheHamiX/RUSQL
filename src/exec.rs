@@ -219,6 +219,7 @@ fn execute_raw(
             rows,
             or_conflict,
             on_conflict,
+            returning,
         } => insert_rows(
             cat,
             table,
@@ -229,6 +230,7 @@ fn execute_raw(
             depth,
             *or_conflict,
             on_conflict.as_ref(),
+            returning,
         ),
         Statement::InsertSelect {
             table,
@@ -236,6 +238,7 @@ fn execute_raw(
             query,
             or_conflict,
             on_conflict,
+            returning,
         } => {
             if let Some(clause) = on_conflict {
                 let target = cat.get_table(table)?;
@@ -251,10 +254,12 @@ fn execute_raw(
                 query_limits,
                 *or_conflict,
                 on_conflict.as_ref(),
+                returning,
             )?;
             let Statement::Insert {
                 rows,
                 on_conflict: expanded_conflict,
+                returning: expanded_returning,
                 ..
             } = statement
             else {
@@ -270,6 +275,7 @@ fn execute_raw(
                 depth,
                 *or_conflict,
                 expanded_conflict.as_ref(),
+                &expanded_returning,
             )
         }
         Statement::Update {
@@ -279,6 +285,7 @@ fn execute_raw(
             order_by,
             limit,
             offset,
+            returning,
         } => update_rows(
             cat,
             table,
@@ -290,6 +297,7 @@ fn execute_raw(
             bindings,
             query_limits,
             depth,
+            returning,
         ),
         Statement::Delete {
             table,
@@ -297,6 +305,7 @@ fn execute_raw(
             order_by,
             limit,
             offset,
+            returning,
         } => delete_rows(
             cat,
             table,
@@ -307,6 +316,7 @@ fn execute_raw(
             bindings,
             query_limits,
             depth,
+            returning,
         ),
         Statement::Values { .. } => crate::query::execute(cat, stmt, bindings, query_limits),
         Statement::Select(_)
@@ -553,6 +563,9 @@ fn create_trigger(
         }
     }
     let columns = target.columns.clone();
+    if def.body.iter().any(crate::returning::has_returning) {
+        return Err(Error::new("RETURNING is not supported in triggers"));
+    }
     for stmt in &def.body {
         if !matches!(
             stmt,
@@ -741,6 +754,7 @@ fn insert_rows(
     depth: usize,
     or_conflict: Option<ConflictAlgorithm>,
     on_conflict: Option<&OnConflict>,
+    returning: &[SelectItem],
 ) -> Result<QueryResult> {
     cat.ensure_writable(table)?;
     let algorithm = or_conflict.unwrap_or(ConflictAlgorithm::Abort);
@@ -797,6 +811,16 @@ fn insert_rows(
             upsert,
         )
     };
+    let returning_plan = if returning.is_empty() {
+        None
+    } else {
+        let t = cat.get_table(table)?;
+        Some(crate::returning::ReturningPlan::compile(
+            t, returning, bindings,
+        )?)
+    };
+    let mut returned_rows = Vec::new();
+    let mut output_bytes = 0usize;
 
     let empty = Scope::default();
     let mut new_rows = Vec::with_capacity(value_rows.len());
@@ -822,7 +846,7 @@ fn insert_rows(
     let mut affected = 0usize;
     let mut result: Result<()> = Ok(());
     for mut row in new_rows {
-        let outcome = (|| -> Result<bool> {
+        let outcome = (|| -> Result<Option<Row>> {
             if let Some(ci) = auto_col {
                 if row[ci].is_null() {
                     let next = auto_base
@@ -840,7 +864,7 @@ fn insert_rows(
             };
             if let Err(error) = check {
                 return match algorithm {
-                    ConflictAlgorithm::Ignore => Ok(false),
+                    ConflictAlgorithm::Ignore => Ok(None),
                     ConflictAlgorithm::Fail | ConflictAlgorithm::Rollback => {
                         Err(crate::conflict::mark_error(algorithm, bindings, error))
                     }
@@ -895,7 +919,17 @@ fn insert_rows(
                         auto_base = auto_base.max(*value);
                     }
                 }
-                return Ok(true);
+                if let Some(plan) = &returning_plan {
+                    let table_ref = cat.get_table(table)?;
+                    plan.evaluate(
+                        table_ref,
+                        &row,
+                        bindings,
+                        &mut returned_rows,
+                        &mut output_bytes,
+                    )?;
+                }
+                return Ok(Some(row));
             }
             if let Some(plan) = &upsert {
                 let target_match = plan
@@ -904,7 +938,7 @@ fn insert_rows(
                     .unwrap_or(!matches.is_empty());
                 if target_match {
                     if !plan.update {
-                        return Ok(false);
+                        return Ok(None);
                     }
                     let target = plan.target.ok_or_else(|| {
                         Error::new("ON CONFLICT DO UPDATE requires a conflict target")
@@ -924,7 +958,7 @@ fn insert_rows(
                         None => true,
                     };
                     if !take {
-                        return Ok(false);
+                        return Ok(None);
                     }
                     let updated = {
                         let table_ref = cat.get_table(table)?;
@@ -942,7 +976,7 @@ fn insert_rows(
                     };
                     if let Err(error) = check {
                         return match algorithm {
-                            ConflictAlgorithm::Ignore => Ok(false),
+                            ConflictAlgorithm::Ignore => Ok(None),
                             ConflictAlgorithm::Fail | ConflictAlgorithm::Rollback => {
                                 Err(crate::conflict::mark_error(algorithm, bindings, error))
                             }
@@ -970,7 +1004,7 @@ fn insert_rows(
                     }
                     if let Some(error) = duplicate {
                         return match algorithm {
-                            ConflictAlgorithm::Ignore => Ok(false),
+                            ConflictAlgorithm::Ignore => Ok(None),
                             ConflictAlgorithm::Fail | ConflictAlgorithm::Rollback => {
                                 Err(crate::conflict::mark_error(algorithm, bindings, error))
                             }
@@ -1024,11 +1058,21 @@ fn insert_rows(
                             auto_base = auto_base.max(*value);
                         }
                     }
-                    return Ok(true);
+                    if let Some(plan) = &returning_plan {
+                        let table_ref = cat.get_table(table)?;
+                        plan.evaluate(
+                            table_ref,
+                            &updated,
+                            bindings,
+                            &mut returned_rows,
+                            &mut output_bytes,
+                        )?;
+                    }
+                    return Ok(Some(updated));
                 }
             }
             match algorithm {
-                ConflictAlgorithm::Ignore => Ok(false),
+                ConflictAlgorithm::Ignore => Ok(None),
                 ConflictAlgorithm::Replace => {
                     let removed: HashSet<usize> =
                         matches.iter().map(|(_, position)| *position).collect();
@@ -1074,7 +1118,17 @@ fn insert_rows(
                             auto_base = auto_base.max(*value);
                         }
                     }
-                    Ok(true)
+                    if let Some(plan) = &returning_plan {
+                        let table_ref = cat.get_table(table)?;
+                        plan.evaluate(
+                            table_ref,
+                            &row,
+                            bindings,
+                            &mut returned_rows,
+                            &mut output_bytes,
+                        )?;
+                    }
+                    Ok(Some(row))
                 }
                 ConflictAlgorithm::Fail
                 | ConflictAlgorithm::Rollback
@@ -1085,8 +1139,8 @@ fn insert_rows(
             }
         })();
         match outcome {
-            Ok(true) => affected += 1,
-            Ok(false) => {}
+            Ok(Some(_)) => affected += 1,
+            Ok(None) => {}
             Err(error) => {
                 result = Err(error);
                 break;
@@ -1112,10 +1166,17 @@ fn insert_rows(
     if auto_col.is_some() {
         cat.set_autoincrement(table, auto_base);
     }
-    Ok(QueryResult::Command {
-        tag: "INSERT".to_string(),
-        affected,
-    })
+    if let Some(plan) = returning_plan {
+        Ok(QueryResult::Select {
+            columns: plan.columns,
+            rows: returned_rows,
+        })
+    } else {
+        Ok(QueryResult::Command {
+            tag: "INSERT".to_string(),
+            affected,
+        })
+    }
 }
 
 fn limit_offset(
@@ -1186,6 +1247,7 @@ fn update_rows(
     bindings: &Bindings<'_>,
     query_limits: QueryLimits,
     depth: usize,
+    returning: &[SelectItem],
 ) -> Result<QueryResult> {
     cat.ensure_writable(table)?;
     let (resolved, label, names, table_columns, data_types, updates): UpdatePlan<'_> = {
@@ -1251,6 +1313,16 @@ fn update_rows(
         (resolved, label, names, table_columns, data_types, updates)
     };
     let _ = (label, names, data_types);
+    let returning_plan = if returning.is_empty() {
+        None
+    } else {
+        let t = cat.get_table(table)?;
+        Some(crate::returning::ReturningPlan::compile(
+            t, returning, bindings,
+        )?)
+    };
+    let mut returned_rows = Vec::new();
+    let mut output_bytes = 0usize;
     let mut after_rows = Vec::with_capacity(updates.len());
     for (_, old_row, new_row) in &updates {
         let changed: Vec<String> = resolved
@@ -1275,6 +1347,16 @@ fn update_rows(
             query_limits,
             depth,
         )?;
+        if let Some(plan) = &returning_plan {
+            let table_ref = cat.get_table(table)?;
+            plan.evaluate(
+                table_ref,
+                new_row,
+                bindings,
+                &mut returned_rows,
+                &mut output_bytes,
+            )?;
+        }
         after_rows.push((old_row.clone(), new_row.clone(), changed));
     }
     let affected = updates.len();
@@ -1299,10 +1381,17 @@ fn update_rows(
             depth,
         )?;
     }
-    Ok(QueryResult::Command {
-        tag: "UPDATE".to_string(),
-        affected,
-    })
+    if let Some(plan) = returning_plan {
+        Ok(QueryResult::Select {
+            columns: plan.columns,
+            rows: returned_rows,
+        })
+    } else {
+        Ok(QueryResult::Command {
+            tag: "UPDATE".to_string(),
+            affected,
+        })
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1316,6 +1405,7 @@ fn delete_rows(
     bindings: &Bindings<'_>,
     query_limits: QueryLimits,
     depth: usize,
+    returning: &[SelectItem],
 ) -> Result<QueryResult> {
     cat.ensure_writable(table)?;
     let (removed, old_rows, table_columns): (HashSet<usize>, Vec<Row>, Vec<ColumnDef>) = {
@@ -1357,6 +1447,28 @@ fn delete_rows(
         (removed, old_rows, t.columns.clone())
     };
     let affected = removed.len();
+    let returning_plan = if returning.is_empty() {
+        None
+    } else {
+        let t = cat.get_table(table)?;
+        Some(crate::returning::ReturningPlan::compile(
+            t, returning, bindings,
+        )?)
+    };
+    let mut returned_rows = Vec::new();
+    let mut output_bytes = 0usize;
+    if let Some(plan) = &returning_plan {
+        let table_ref = cat.get_table(table)?;
+        for row in &old_rows {
+            plan.evaluate(
+                table_ref,
+                row,
+                bindings,
+                &mut returned_rows,
+                &mut output_bytes,
+            )?;
+        }
+    }
     let before = matching_triggers(
         cat,
         table,
@@ -1390,10 +1502,17 @@ fn delete_rows(
             depth,
         )?;
     }
-    Ok(QueryResult::Command {
-        tag: "DELETE".to_string(),
-        affected,
-    })
+    if let Some(plan) = returning_plan {
+        Ok(QueryResult::Select {
+            columns: plan.columns,
+            rows: returned_rows,
+        })
+    } else {
+        Ok(QueryResult::Command {
+            tag: "DELETE".to_string(),
+            affected,
+        })
+    }
 }
 
 pub(crate) fn values_schema(rows: &[Vec<Expr>], bindings: &Bindings<'_>) -> Result<Vec<String>> {
@@ -2154,7 +2273,7 @@ fn plan_projections<'a>(
     Ok(out)
 }
 
-fn expr_name(expr: &Expr) -> String {
+pub(crate) fn expr_name(expr: &Expr) -> String {
     match expr {
         Expr::Column { table: None, name } => name.clone(),
         Expr::Column {

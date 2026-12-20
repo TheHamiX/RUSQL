@@ -47,6 +47,7 @@ mod pragma;
 pub mod query;
 mod query_limits;
 mod render;
+mod returning;
 mod schema;
 pub mod statement;
 mod statement_cache;

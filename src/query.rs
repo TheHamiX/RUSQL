@@ -583,6 +583,7 @@ pub(crate) fn insert_statement(
     limits: QueryLimits,
     or_conflict: Option<ConflictAlgorithm>,
     on_conflict: Option<&OnConflict>,
+    returning: &[SelectItem],
 ) -> Result<Statement> {
     crate::params::preflight(query, bindings)?;
     let target = cat.get_table(table)?;
@@ -620,6 +621,7 @@ pub(crate) fn insert_statement(
             .collect(),
         or_conflict,
         on_conflict: on_conflict.cloned(),
+        returning: returning.to_vec(),
     })
 }
 
@@ -1055,12 +1057,14 @@ fn expand_statement(
             query,
             or_conflict,
             on_conflict,
+            returning,
         } => Statement::InsertSelect {
             table: table.clone(),
             columns: columns.clone(),
             query: Box::new(expand_statement(cat, query, state, stack)?),
             or_conflict: *or_conflict,
             on_conflict: expand_on_conflict(cat, on_conflict, state, stack)?,
+            returning: expand_returning(cat, returning, state, stack)?,
         },
         Statement::Insert {
             table,
@@ -1068,6 +1072,7 @@ fn expand_statement(
             rows,
             or_conflict,
             on_conflict,
+            returning,
         } => Statement::Insert {
             table: table.clone(),
             columns: columns.clone(),
@@ -1081,6 +1086,7 @@ fn expand_statement(
                 .collect::<Result<Vec<_>>>()?,
             or_conflict: *or_conflict,
             on_conflict: expand_on_conflict(cat, on_conflict, state, stack)?,
+            returning: expand_returning(cat, returning, state, stack)?,
         },
         Statement::Update {
             table,
@@ -1089,6 +1095,7 @@ fn expand_statement(
             order_by,
             limit,
             offset,
+            returning,
         } => Statement::Update {
             table: table.clone(),
             assignments: assignments
@@ -1116,6 +1123,7 @@ fn expand_statement(
                 .as_ref()
                 .map(|e| expand_expr(cat, e, state, stack))
                 .transpose()?,
+            returning: expand_returning(cat, returning, state, stack)?,
         },
         Statement::Delete {
             table,
@@ -1123,6 +1131,7 @@ fn expand_statement(
             order_by,
             limit,
             offset,
+            returning,
         } => Statement::Delete {
             table: table.clone(),
             where_clause: where_clause
@@ -1146,6 +1155,7 @@ fn expand_statement(
                 .as_ref()
                 .map(|e| expand_expr(cat, e, state, stack))
                 .transpose()?,
+            returning: expand_returning(cat, returning, state, stack)?,
         },
         other => other.clone(),
     })
@@ -1239,6 +1249,25 @@ fn expand_source(
     }
     *name = cte_name;
     Ok(())
+}
+
+fn expand_returning(
+    cat: &Catalog,
+    returning: &[SelectItem],
+    state: &mut ViewState,
+    stack: &mut Vec<String>,
+) -> Result<Vec<SelectItem>> {
+    returning
+        .iter()
+        .map(|item| match item {
+            SelectItem::Star => Ok(SelectItem::Star),
+            SelectItem::QualifiedStar(table) => Ok(SelectItem::QualifiedStar(table.clone())),
+            SelectItem::Expr { expr, alias } => Ok(SelectItem::Expr {
+                expr: expand_expr(cat, expr, state, stack)?,
+                alias: alias.clone(),
+            }),
+        })
+        .collect()
 }
 
 fn expand_on_conflict(

@@ -66,12 +66,31 @@ fn tail_dml_sql(
     tail_sql(order_by, limit, offset)
 }
 
+fn returning_sql(items: &[SelectItem]) -> Result<String> {
+    if items.is_empty() {
+        return Ok(String::new());
+    }
+    let rendered = items
+        .iter()
+        .map(|item| match item {
+            SelectItem::Star => Ok("*".to_string()),
+            SelectItem::QualifiedStar(table) => Ok(format!("{}.*", quote(table))),
+            SelectItem::Expr { expr, alias } => Ok(match alias {
+                Some(alias) => format!("{} AS {}", expr_sql(expr)?, quote(alias)),
+                None => expr_sql(expr)?,
+            }),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(format!(" RETURNING {}", rendered.join(", ")))
+}
+
 fn insert_sql(
     table: &str,
     columns: &[String],
     source: &str,
     or_conflict: &Option<ConflictAlgorithm>,
     on_conflict: Option<&OnConflict>,
+    returning: &[SelectItem],
 ) -> Result<String> {
     let mut out = String::from("INSERT");
     if let Some(algorithm) = or_conflict {
@@ -128,6 +147,7 @@ fn insert_sql(
             }
         }
     }
+    out.push_str(&returning_sql(returning)?);
     Ok(out)
 }
 
@@ -599,6 +619,7 @@ pub(crate) fn statement_sql(statement: &Statement) -> Result<String> {
             rows,
             or_conflict,
             on_conflict,
+            returning,
         } => {
             let rendered = rows
                 .iter()
@@ -618,6 +639,7 @@ pub(crate) fn statement_sql(statement: &Statement) -> Result<String> {
                 &format!("VALUES {}", rendered.join(", ")),
                 or_conflict,
                 on_conflict.as_ref(),
+                returning,
             )
         }
         Statement::InsertSelect {
@@ -626,12 +648,14 @@ pub(crate) fn statement_sql(statement: &Statement) -> Result<String> {
             query,
             or_conflict,
             on_conflict,
+            returning,
         } => insert_sql(
             table,
             columns,
             &statement_sql(query)?,
             or_conflict,
             on_conflict.as_ref(),
+            returning,
         ),
         Statement::Update {
             table,
@@ -640,6 +664,7 @@ pub(crate) fn statement_sql(statement: &Statement) -> Result<String> {
             order_by,
             limit,
             offset,
+            returning,
         } => {
             let rendered = assignments
                 .iter()
@@ -650,6 +675,7 @@ pub(crate) fn statement_sql(statement: &Statement) -> Result<String> {
                 out.push_str(&format!(" WHERE {}", expr_sql(where_clause)?));
             }
             out.push_str(&tail_dml_sql(order_by, limit, offset)?);
+            out.push_str(&returning_sql(returning)?);
             Ok(out)
         }
         Statement::Delete {
@@ -658,12 +684,14 @@ pub(crate) fn statement_sql(statement: &Statement) -> Result<String> {
             order_by,
             limit,
             offset,
+            returning,
         } => {
             let mut out = format!("DELETE FROM {}", quote(table));
             if let Some(where_clause) = where_clause {
                 out.push_str(&format!(" WHERE {}", expr_sql(where_clause)?));
             }
             out.push_str(&tail_dml_sql(order_by, limit, offset)?);
+            out.push_str(&returning_sql(returning)?);
             Ok(out)
         }
         _ => Err(Error::new("stored query must be a read query")),

@@ -194,6 +194,7 @@ pub(crate) fn prepare_import(cat: &Catalog, table: &str, input: &str) -> Result<
         rows,
         or_conflict: None,
         on_conflict: None,
+        returning: Vec::new(),
     }))
 }
 

@@ -76,6 +76,7 @@ pub enum Statement {
         rows: Vec<Vec<Expr>>,
         or_conflict: Option<ConflictAlgorithm>,
         on_conflict: Option<OnConflict>,
+        returning: Vec<SelectItem>,
     },
     InsertSelect {
         table: String,
@@ -83,6 +84,7 @@ pub enum Statement {
         query: Box<Statement>,
         or_conflict: Option<ConflictAlgorithm>,
         on_conflict: Option<OnConflict>,
+        returning: Vec<SelectItem>,
     },
     Select(Box<Select>),
     CompoundSelect(Box<CompoundSelect>),
@@ -109,6 +111,7 @@ pub enum Statement {
         order_by: Vec<OrderBy>,
         limit: Option<Expr>,
         offset: Option<Expr>,
+        returning: Vec<SelectItem>,
     },
     Delete {
         table: String,
@@ -116,6 +119,7 @@ pub enum Statement {
         order_by: Vec<OrderBy>,
         limit: Option<Expr>,
         offset: Option<Expr>,
+        returning: Vec<SelectItem>,
     },
     /// Standalone VALUES list, usable as a query or derived table source.
     Values {

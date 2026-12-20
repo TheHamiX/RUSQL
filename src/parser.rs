@@ -302,6 +302,9 @@ impl Parser {
         if body.is_empty() {
             return Err(Error::new("trigger body needs at least one statement"));
         }
+        if body.iter().any(crate::returning::has_returning) {
+            return Err(Error::new("RETURNING is not supported in triggers"));
+        }
         Ok(Statement::CreateTrigger {
             name,
             if_not_exists,
@@ -784,12 +787,14 @@ impl Parser {
         if self.peek_word("select") || self.peek_word("with") {
             let query = Box::new(self.parse_query()?);
             let on_conflict = self.parse_on_conflict()?;
+            let returning = self.parse_returning()?;
             return Ok(Statement::InsertSelect {
                 table,
                 columns,
                 query,
                 or_conflict,
                 on_conflict,
+                returning,
             });
         }
         self.expect_word("values")?;
@@ -807,13 +812,37 @@ impl Parser {
             }
         }
         let on_conflict = self.parse_on_conflict()?;
+        let returning = self.parse_returning()?;
         Ok(Statement::Insert {
             table,
             columns,
             rows,
             or_conflict,
             on_conflict,
+            returning,
         })
+    }
+
+    fn parse_returning(&mut self) -> Result<Vec<SelectItem>> {
+        if !self.match_word("returning") {
+            return Ok(Vec::new());
+        }
+        if self.at_end()
+            || matches!(self.peek(), Token::Symbol(Sym::Semicolon))
+            || self.peek_word("end")
+        {
+            return Err(Error::new(
+                "RETURNING requires at least one result column",
+            ));
+        }
+        let mut items = Vec::new();
+        loop {
+            items.push(self.parse_select_item()?);
+            if !self.match_symbol(Sym::Comma) {
+                break;
+            }
+        }
+        Ok(items)
     }
 
     fn parse_on_conflict(&mut self) -> Result<Option<OnConflict>> {
@@ -945,6 +974,7 @@ impl Parser {
             None
         };
         let (order_by, limit, offset) = self.parse_select_tail()?;
+        let returning = self.parse_returning()?;
         Ok(Statement::Update {
             table,
             assignments,
@@ -952,6 +982,7 @@ impl Parser {
             order_by,
             limit,
             offset,
+            returning,
         })
     }
 
@@ -964,12 +995,14 @@ impl Parser {
             None
         };
         let (order_by, limit, offset) = self.parse_select_tail()?;
+        let returning = self.parse_returning()?;
         Ok(Statement::Delete {
             table,
             where_clause,
             order_by,
             limit,
             offset,
+            returning,
         })
     }
 
@@ -2032,6 +2065,7 @@ fn is_reserved(word: &str) -> bool {
             | "asc"
             | "desc"
             | "by"
+            | "returning"
     )
 }
 
