@@ -1,3 +1,64 @@
+# CTAS, temporary tables and UPDATE FROM (2026-12-20)
+
+Commit `bf779e006f50bae8d3b128520daf6bbe3bf347b7` on `main` passed the
+complete GitHub Actions matrix
+([run 50675646105](https://github.com/TheHamiX/RUSQL/actions/runs/50675646105)):
+
+| Job | Measured result |
+| --- | --- |
+| `msrv` (`cargo +1.89.0 check --all-targets`) | passed |
+| `check (ubuntu-latest)` | passed — fmt, denied-warning Clippy, debug/release all-target tests, doc tests, examples and CLI smoke |
+| `check (macos-latest)` | passed — same steps |
+| `check (windows-latest)` | passed — same steps |
+| `optional (accelerated\|bwtree\|replication\|uring)` | all passed — locked companion clippy/check targets |
+| `disk-memory` | skipped — manual `workflow_dispatch` 512 MiB/128 MiB acceptance |
+
+SQL behavior added in this change:
+
+- `CREATE TABLE ... AS SELECT` parses with optional `IF NOT EXISTS`,
+  `TEMP/TEMPORARY` and `temp.name`/`main.name`. The read query runs first,
+  output names must be non-empty and unique, and values are coerced into types
+  inferred from source columns/expressions (TEXT fallback). Empty results keep
+  the typed columns, NULLs remain NULL, and query/coercion/output-limit errors
+  leave no partial table. CTAS tables persist in catalog storage, dumps and
+  schema export. `Statement::CreateTableAs` is new.
+- Connection-local `CREATE TEMP/TEMPORARY TABLE` stores `TempCatalog` outside
+  serialized catalog/WAL/checkpoint/dump state. Unqualified names resolve the
+  temp shadow; `temp.name` and `main.name` plus qualified columns/stars select
+  the namespace. Temp tables support DDL, DML, CTAS, indexes, AUTOINCREMENT,
+  PRIMARY KEY/UNIQUE/NOT NULL/CHECK constraints, savepoints and transaction
+  rollback; triggers on temp tables are rejected. `PRAGMA table_list` reports
+  the `temp` schema and `table_info`/`index_list` resolve the shadow.
+  `Catalog` gained a `temp` field; `CreateTable`/`CreateConstrainedTable`
+  gained `temporary`.
+- `UPDATE ... FROM` parses and executes with target aliases, joins, derived and
+  aggregate sources, `WHERE`, `ORDER BY`/`LIMIT/OFFSET`, `RETURNING`, triggers
+  and constraints. Each target row updates at most once from one arbitrary
+  matching source row; duplicate target/source aliases are rejected and a
+  self-join needs a distinct source alias. NULL assignments stay NULL, empty
+  sources/unmatched rows affect zero rows, and errors, constraint failures,
+  triggers and output limits roll back the statement or transaction.
+  `Statement::Update` gained `alias` and `from`. No disk format or metadata
+  fields changed.
+
+New deterministic tests in `tests/ctas_temp_update_from.rs` (13 tests) cover
+parser acceptance/rejection, CTAS typing/aliases/NULL/empty/duplicate names,
+`IF NOT EXISTS`, query and output row/byte rollback, temp shadowing with
+qualified names, connection isolation between `connect()` handles, temp DDL/DML/
+CTAS/savepoint rollback, temp constraints/indexes/ALTER/AUTOINCREMENT/trigger
+rejection, `PRAGMA table_list` temp reporting, UPDATE FROM joins/derived
+aggregates/NULL/empty/unmatched/arbitrary-one matching, target aliases/self-
+joins/duplicate aliases, RETURNING/triggers/constraints/transaction rollback,
+ORDER BY/LIMIT, prepared parameters and validation errors, and UPDATE FROM
+output-limit rollback. Disk reopen, dump/restore and schema export plus legacy
+schema_text/dump temp exclusion are also covered; disk persistence cases are
+`cfg(unix)` and ran on Linux and macOS. Existing suites passed unchanged.
+
+SQLite differences kept explicit: UPDATE FROM chooses the first matching source
+row here, and triggers remain unsupported on temporary tables.
+
+---
+
 # DML RETURNING (2026-12-20)
 
 Commit `b2ab7345743e57d65fd7d668c273b358b1468769` on `main` passed the
