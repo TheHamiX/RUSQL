@@ -699,14 +699,25 @@ impl Database {
             std::process::id(),
             NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
-        let _ = std::fs::remove_file(&temporary);
+        let remove_temporary = || {
+            for suffix in [
+                "",
+                ".lock",
+                ".checkpoint",
+                ".pages",
+                ".pages.root",
+                ".pages.lock",
+            ] {
+                let _ = std::fs::remove_file(crate::storage::wal::sidecar(&temporary, suffix));
+            }
+        };
+        remove_temporary();
         let result = (|| {
             migration::export(&snapshot, &temporary)?;
             migration::migrate(&temporary, destination, self.options.clone())?;
             Ok(())
         })();
-        let _ = std::fs::remove_file(&temporary);
-        let _ = std::fs::remove_file(crate::storage::wal::sidecar(&temporary, ".lock"));
+        remove_temporary();
         result
     }
     pub fn is_persistent(&self) -> bool {

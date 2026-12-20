@@ -66,9 +66,15 @@ Recovery streams journal records and retains the last valid root descriptor.
 Checkpoint rotates descriptors without serializing all rows. Old roots retain
 the page-file lease; pages reachable from a live snapshot are never overwritten.
 Commits reuse pages orphaned by the transaction in place only after the root
-descriptor is durable and when no snapshot reader is alive; while any reader is
-open those pages stay on disk and are not reused. The free list lives in memory,
-so a reopened file keeps its garbage pages until `vacuum` copies only live ones.
+descriptor is durable and when no snapshot reader is alive. While any reader is
+open, pages freed by a commit stay on disk and are not reused; every live
+snapshot clone, range cursor and pinned snapshot keeps that retention active.
+Reuse overwrites only pages unreachable from every committed root and live
+snapshot. Rewriting a leaf drops its deleted-key tombstones whenever at least
+one live entry remains; a fully deleted leaf keeps its tombstones until another
+live entry reuses it or `vacuum` drops all deletions. The free list lives in
+memory, so a reopened file keeps its garbage pages until `vacuum` copies only
+live rows, schema, indexes and metadata with preserved identities and REAL bits.
 Root page ids may therefore decrease after reuse; the journal still enforces one
 file identity, increasing generations and nondecreasing LSN, and a checkpoint
 root must name a valid checksummed page. Row-only commits skip rewriting an
@@ -106,15 +112,31 @@ fail closed on corrupt or reused pages. Unknown commit outcomes require
 drop/reopen; recovery preserves either the complete old or complete new root,
 and a fresh commit can then continue with the next monotonic sequence.
 
+Each page-file header and every 4096-byte page carries a CRC-32 checksum. Page
+magic, type, reserved bytes, payload length and identity are validated on every
+read, and page generation/LSN must not exceed the snapshot or checkpoint
+frontier. Checkpoint roots are validated for page identity, checksum and page
+layout; reused pages keep their id and checksummed header. Truncated headers,
+truncated page files, corrupt manifests and corrupt or stale pages fail closed
+as corruption. Temporary manifest files are removed on publish failure, and stale
+`.next` files from process death are ignored. `Database::vacuum` writes its
+temporary exact snapshot and sidecars in the configured scratch directory and
+removes them on success, cancellation or error; destination paths that already
+exist or alias the source or its reserved sidecars are rejected before creating
+output. These checks preserve existing 0.4 file readability.
+
 Deterministic observer and I/O fault-injection tests cover every WAL
 write/header/payload/marker/sync boundary, every replacement barrier of
 checkpoint publication and WAL rotation, page write/data-sync/root-publication
 barriers, recovery tail-truncation and manifest-republish barriers, injected
 short writes, disk-full errors, outcome-unknown retries and process kills
-before, during and repeatedly within recovery. See `tests/wal_crash.rs`,
-`tests/wal_recovery.rs`, `tests/disk_store.rs` and `tests/pager.rs`. Failures
-are injected through per-instance callbacks; production code reads no
-environment-controlled fault switches.
+before, during and repeatedly within recovery. They also cover page-layout,
+identity, generation and frontier corruption, reader-pinned reuse and snapshot
+retention, indexed delete/reinsert tombstone churn, reopen and vacuum
+compaction with temporary-file cleanup. See `tests/wal_crash.rs`,
+`tests/wal_recovery.rs`, `tests/disk_store.rs`, `tests/disk_reclaim.rs` and
+`tests/pager.rs`. Failures are injected through per-instance callbacks;
+production code reads no environment-controlled fault switches.
 
 ## Migration and export
 
@@ -170,11 +192,16 @@ iterator leases clean scratch on normal completion/error/drop; abrupt process
 exit can leave scratch directories for offline cleanup. The permanent page file
 is append-only and can grow after rolled-back/updated/deleted data.
 `Database::vacuum(DEST)` (CLI `--vacuum DEST`) streams a compacted fresh
-database that holds only live rows, schema and metadata, with bounded RAM and
-without changing the open source. Export/import to a fresh destination provides
-the same offline copy; the old database and its pinned snapshots stay intact. Disk space, I/O cost and one-writer contention remain
-real resource constraints. Joins and FK probes can use repeated scans and have
-high work cost even though memory stays bounded.
+database that holds only live rows, schema and metadata, with bounded RAM,
+preserved identities, indexes and REAL bits, and without changing the open
+source or its pinned snapshots. Export/import to a fresh destination provides
+the same offline copy; the old database and its pinned snapshots stay intact.
+`DEST` must be fresh and must not alias the source or its reserved sidecars;
+the temporary exact snapshot and its sidecars are removed on success,
+cancellation or error. A failed destination migration retains its documented
+incomplete marker for recovery/diagnosis. Disk space, I/O cost and one-writer
+contention remain real resource constraints. Joins and FK probes can use
+repeated scans and have high work cost even though memory stays bounded.
 
 On Unix, durable storage also syncs the parent directory. Windows builds
 compile for the same disk engine, but the standard library cannot sync a

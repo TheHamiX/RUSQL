@@ -126,11 +126,22 @@ versioned and checksummed; recovery validates them before publication, treats
 only an incomplete final frame as a torn tail, rejects corrupt complete frames,
 duplicate or gapped commit sequences and corrupt/oversized checkpoints, and
 truncates the tail with a synced, repeatable recovery. A durable WAL root is
-authoritative over the
-redundant `.pages.root` manifest: a manifest failure after WAL sync preserves
-the acknowledged receipt and forces reopen, where the manifest is repinned from
-the WAL root. Unknown commit outcomes require drop/reopen and may then be
-retried with a new monotonic commit sequence.
+authoritative over the redundant `.pages.root` manifest: a manifest failure
+after WAL sync preserves the acknowledged receipt and forces reopen, where the
+manifest is repinned from the WAL root. Unknown commit outcomes require
+drop/reopen and may then be retried with a new monotonic commit sequence.
+
+Page-file headers and 4096-byte pages carry CRC-32 checksums; magic, page
+type, reserved bytes, payload length, identity and generation/snapshot-frontier
+checks fail closed on corruption or stale reuse. Freed pages enter an in-memory
+free list only after a commit receipt when no snapshot reader is alive; live
+snapshots and their clones keep old pages on disk and suppress reuse. Rewriting
+a leaf drops deleted-key tombstones when a live entry remains, while a fully
+deleted leaf keeps tombstones until reuse or vacuum. Reopen discards the free
+list. `Database::vacuum` streams live rows, schema, indexes and metadata into a
+fresh destination with preserved identities while the source and its snapshots
+stay unchanged, and removes its temporary snapshot and sidecars on success,
+cancellation or error. See `tests/pager.rs` and `tests/disk_reclaim.rs`.
 
 Observer callbacks and injected I/O faults deterministically exercise every
 write, sync, rename and directory-sync publication boundary, short writes,

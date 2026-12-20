@@ -2,6 +2,7 @@
 #![cfg(unix)]
 
 use rusql::storage::pager::{PagedMap, PagerOptions};
+use rusql::storage::wal::{sidecar, ReplaceBarrier, StorageErrorKind};
 use rusql::Value;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -28,6 +29,12 @@ impl Drop for Temp {
 }
 fn key(n: i64) -> Vec<Value> {
     vec![Value::Integer(n)]
+}
+fn open_error(t: &Temp) -> StorageErrorKind {
+    match PagedMap::open(&t.file(), PagerOptions::default()) {
+        Ok(_) => panic!("accepted corrupt pager"),
+        Err(error) => error.kind,
+    }
 }
 #[test]
 fn splits_overflow_delete_and_snapshot_survive_reopen() {
@@ -336,4 +343,122 @@ fn overflow_pages_cannot_claim_a_future_generation_or_lsn() {
         db.snapshot().get(&key(0)).unwrap_err().kind,
         StorageErrorKind::Corruption
     );
+}
+
+#[test]
+fn page_header_layout_identity_generation_and_frontier_fail_closed() {
+    let t = Temp::new();
+    let mut db = PagedMap::open(&t.file(), PagerOptions::default()).unwrap();
+    db.put(key(1), vec![7; 32], 1, 1).unwrap();
+    drop(db);
+    let manifest_path = sidecar(&t.file(), ".root");
+    let manifest = std::fs::read(&manifest_path).unwrap();
+    let root = u64::from_le_bytes(manifest[24..32].try_into().unwrap()) as usize;
+    let original = std::fs::read(t.file()).unwrap();
+
+    let mut bytes = original.clone();
+    bytes[36] ^= 1;
+    std::fs::write(t.file(), &bytes).unwrap();
+    assert_eq!(open_error(&t), StorageErrorKind::Corruption);
+
+    for (offset, value) in [(5usize, 1u8), (32, 1), (44, 1), (4, 0), (4, 4)] {
+        let mut bytes = original.clone();
+        bytes[root * 4096 + offset] = value;
+        reseal_page(&mut bytes, root as u64);
+        std::fs::write(t.file(), &bytes).unwrap();
+        assert_eq!(
+            open_error(&t),
+            StorageErrorKind::Corruption,
+            "offset {offset} value {value}"
+        );
+    }
+
+    let mut bytes = original.clone();
+    bytes[root * 4096 + 8] ^= 1;
+    reseal_page(&mut bytes, root as u64);
+    std::fs::write(t.file(), &bytes).unwrap();
+    assert_eq!(open_error(&t), StorageErrorKind::Corruption);
+
+    let mut bytes = original.clone();
+    bytes[root * 4096 + 16..root * 4096 + 24].copy_from_slice(&u64::MAX.to_le_bytes());
+    reseal_page(&mut bytes, root as u64);
+    std::fs::write(t.file(), &bytes).unwrap();
+    assert_eq!(open_error(&t), StorageErrorKind::Corruption);
+
+    let mut bytes = original.clone();
+    bytes[root * 4096 + 24..root * 4096 + 32].copy_from_slice(&u64::MAX.to_le_bytes());
+    reseal_page(&mut bytes, root as u64);
+    std::fs::write(t.file(), &bytes).unwrap();
+    assert_eq!(open_error(&t), StorageErrorKind::Corruption);
+
+    let mut bytes = original.clone();
+    bytes[root * 4096 + 40] ^= 1;
+    std::fs::write(t.file(), &bytes).unwrap();
+    assert_eq!(open_error(&t), StorageErrorKind::Corruption);
+
+    for changed in [
+        manifest[..51].to_vec(),
+        {
+            let mut copy = manifest.clone();
+            copy.push(0);
+            copy
+        },
+        {
+            let mut copy = manifest.clone();
+            copy[8] ^= 1;
+            copy
+        },
+        {
+            let mut copy = manifest.clone();
+            copy[48] ^= 1;
+            copy
+        },
+    ] {
+        std::fs::write(&manifest_path, changed).unwrap();
+        assert_eq!(open_error(&t), StorageErrorKind::Corruption);
+    }
+
+    std::fs::write(&manifest_path, &manifest).unwrap();
+    std::fs::write(t.file(), &original[..100]).unwrap();
+    assert_eq!(open_error(&t), StorageErrorKind::Corruption);
+}
+
+#[test]
+fn failed_manifest_publication_cleans_temporary_files() {
+    use std::sync::Arc;
+    for barrier in [ReplaceBarrier::BeforeWrite, ReplaceBarrier::AfterRename] {
+        let t = Temp::new();
+        let mut db = PagedMap::open(&t.file(), PagerOptions::default()).unwrap();
+        db.put(key(1), b"old".to_vec(), 1, 1).unwrap();
+        db.set_observer(Some(Arc::new(move |observed| {
+            if observed == PagerBarrier::Root(barrier) {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::StorageFull,
+                    "injected manifest failure",
+                ))
+            } else {
+                Ok(())
+            }
+        })))
+        .unwrap();
+        assert_eq!(
+            db.put(key(1), b"new".to_vec(), 2, 2).unwrap_err().kind,
+            StorageErrorKind::OutcomeUnknown
+        );
+        drop(db);
+        for entry in std::fs::read_dir(&t.0).unwrap() {
+            let name = entry.unwrap().file_name();
+            assert!(
+                !name.to_string_lossy().ends_with(".next"),
+                "left temporary file {name:?}"
+            );
+        }
+        let db = PagedMap::open(&t.file(), PagerOptions::default()).unwrap();
+        let value = db.snapshot().get(&key(1)).unwrap().unwrap();
+        if barrier == ReplaceBarrier::BeforeWrite {
+            assert_eq!(value, b"old");
+        } else {
+            assert_eq!(value, b"new");
+        }
+    }
 }

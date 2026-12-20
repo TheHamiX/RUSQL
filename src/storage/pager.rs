@@ -273,6 +273,10 @@ impl PagedMap {
                 Err(e) => return Err(e.into()),
             };
             reject_file_alias(&file)?;
+            let length = file.metadata()?.len();
+            if length < PAGE as u64 {
+                return Err(corrupt("truncated page file"));
+            }
             file.seek(SeekFrom::Start(0))?;
             let mut h = [0u8; PAGE];
             file.read_exact(&mut h)?;
@@ -280,15 +284,12 @@ impl PagedMap {
                 || u32at(&h, 8) != 1
                 || u32at(&h, 12) != PAGE as u32
                 || u32at(&h, 32) != checksum(&h[..32])
+                || h[36..].iter().any(|&byte| byte != 0)
             {
                 return Err(corrupt("invalid page file header"));
             }
             let mut id = [0; 16];
             id.copy_from_slice(&h[16..32]);
-            let length = file.metadata()?.len();
-            if length < PAGE as u64 {
-                return Err(corrupt("truncated page file"));
-            }
             let (root, seq, lsn) = if shadow {
                 match authoritative {
                     Some(root) => {
@@ -452,18 +453,23 @@ impl PagedMap {
             lsn: self.lsn,
         })
     }
-    /// Check that a checkpoint root points at a checksummed page in this file.
-    /// Reused pages keep their id and checksummed header, so this stays valid
-    /// after in-place reuse without requiring monotonic root page ids.
-    pub(crate) fn validate_root_page(&mut self, id: PageId) -> StorageResult<()> {
-        if id == 0 {
+    /// Check that a checkpoint root names a checksummed page in this file with a
+    /// valid page layout and identity. Reused pages keep their id and checksummed
+    /// header, so this stays valid after in-place reuse (including when the old
+    /// checkpoint root page becomes an overflow page) without requiring
+    /// monotonic root page ids or its original generation.
+    pub(crate) fn validate_root_page(&mut self, root: PagerRoot) -> StorageResult<()> {
+        if root.root == 0 {
             return Ok(());
         }
         let mut inner = self
             .inner
             .lock()
             .map_err(|_| corrupt("pager lock poisoned"))?;
-        inner.read(id).map(|_| ())
+        if root.id != inner.id {
+            return Err(corrupt("root belongs to another page file"));
+        }
+        inner.read(root.root).map(|_| ())
     }
     pub(crate) fn begin_shadow(&self) -> StorageResult<PagerWrite> {
         if self.is_poisoned() {
@@ -715,9 +721,13 @@ impl Inner {
         let mut bytes = [0u8; PAGE];
         read_exact_at(self.backend.as_mut(), offset, &mut bytes)?;
         if &bytes[..4] != b"PGV2"
+            || !matches!(bytes[4], 1..=3)
+            || bytes[5..8].iter().any(|&byte| byte != 0)
             || u64at(&bytes, 8) != id
+            || bytes[32..36].iter().any(|&byte| byte != 0)
             || u32at(&bytes, 36) as usize > PAYLOAD
             || u32at(&bytes, 40) != page_checksum(&bytes)
+            || bytes[44..48].iter().any(|&byte| byte != 0)
         {
             return Err(corrupt("page identity/checksum mismatch"));
         }
@@ -1169,6 +1179,9 @@ fn insert(
                         garbage.insert(id);
                     }
                 }
+            }
+            if reuse && entries.iter().any(|(_, value)| !value.deleted) {
+                entries.retain(|(_, value)| !value.deleted);
             }
             Node::Leaf(entries)
         }

@@ -158,7 +158,7 @@ impl DiskStore {
         };
         let root = root.unwrap_or(pages.root_descriptor()?);
         if let Some(checkpoint) = checkpoint {
-            pages.validate_root_page(checkpoint.root)?;
+            pages.validate_root_page(checkpoint)?;
         }
         if root.generation != log.last_commit_seq() {
             return Err(error(
