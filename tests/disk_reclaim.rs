@@ -57,9 +57,7 @@ fn snapshot_rows(snapshot: &rusql::v2::Snapshot, sql: &str) -> Vec<Vec<Value>> {
 }
 
 fn page_len(path: &Path) -> u64 {
-    std::fs::metadata(sidecar(path, ".pages"))
-        .unwrap()
-        .len()
+    std::fs::metadata(sidecar(path, ".pages")).unwrap().len()
 }
 
 fn text(value: impl Into<String>) -> Value {
@@ -136,7 +134,10 @@ fn reader_pinned_reuse_preserves_snapshots_and_reuses_after_release() {
         pinned > early,
         "a pinned snapshot must prevent page reuse: early={early}, pinned={pinned}"
     );
-    assert_eq!(snapshot_rows(&clone, "SELECT id, v FROM r ORDER BY id"), old_rows);
+    assert_eq!(
+        snapshot_rows(&clone, "SELECT id, v FROM r ORDER BY id"),
+        old_rows
+    );
     assert_eq!(clone.row_ids("r").unwrap(), old_ids);
     assert_eq!(
         snapshot_rows(&clone, "SELECT id FROM r WHERE n = 7"),
@@ -144,16 +145,15 @@ fn reader_pinned_reuse_preserves_snapshots_and_reuses_after_release() {
     );
 
     drop(db);
-    assert_eq!(snapshot_rows(&clone, "SELECT id, v FROM r ORDER BY id"), old_rows);
+    assert_eq!(
+        snapshot_rows(&clone, "SELECT id, v FROM r ORDER BY id"),
+        old_rows
+    );
     assert!(Database::open(&path).is_err());
     drop(clone);
     let mut db = Database::open(&path).unwrap();
     assert_eq!(
-        query_params(
-            &db,
-            "SELECT v FROM r WHERE id = 1",
-            &[Value::Integer(1)]
-        ),
+        query_params(&db, "SELECT v FROM r WHERE id = 1", &[Value::Integer(1)]),
         vec![vec![text(format!("v-79-{}", "y".repeat(200)))]]
     );
     let after_open = page_len(&path);
@@ -179,11 +179,7 @@ fn reader_pinned_reuse_preserves_snapshots_and_reuses_after_release() {
     drop(db);
     let db = Database::open(&path).unwrap();
     assert_eq!(
-        query_params(
-            &db,
-            "SELECT v FROM r WHERE id = 1",
-            &[Value::Integer(1)]
-        ),
+        query_params(&db, "SELECT v FROM r WHERE id = 1", &[Value::Integer(1)]),
         vec![vec![text(format!("v-199-{}", "y".repeat(200)))]]
     );
 }
@@ -253,11 +249,8 @@ fn indexed_delete_reinsert_churn_prunes_tombstones_and_reuses_pages() {
             ],
         )
         .is_err());
-    db.execute_params(
-        "DELETE FROM t WHERE id = ?",
-        &[Value::Integer(last_id)],
-    )
-    .unwrap();
+    db.execute_params("DELETE FROM t WHERE id = ?", &[Value::Integer(last_id)])
+        .unwrap();
     db.execute_params(
         "INSERT INTO t VALUES (?, ?, ?)",
         &[
@@ -278,11 +271,7 @@ fn indexed_delete_reinsert_churn_prunes_tombstones_and_reuses_pages() {
     drop(db);
     let db = Database::open(&path).unwrap();
     assert_eq!(
-        query_params(
-            &db,
-            "SELECT id FROM t WHERE k = ?",
-            &[text(last_key)]
-        ),
+        query_params(&db, "SELECT id FROM t WHERE k = ?", &[text(last_key)]),
         vec![vec![Value::Integer(last_id + 1)]]
     );
 }
@@ -353,14 +342,17 @@ fn vacuum_compacts_live_pages_preserves_snapshots_and_cleans_temporary_files() {
     );
     assert!(page_len(&destination) < source_pages);
     let mut dest = Database::open(&destination).unwrap();
-    assert_eq!(query_rows(&dest, "SELECT id, k FROM t ORDER BY id"), expected);
     assert_eq!(
-        dest.metadata("vacuum-meta").unwrap(),
-        Some(vec![4, 5, 6])
+        query_rows(&dest, "SELECT id, k FROM t ORDER BY id"),
+        expected
     );
+    assert_eq!(dest.metadata("vacuum-meta").unwrap(), Some(vec![4, 5, 6]));
     let dest_snapshot = dest.snapshot().unwrap();
     assert_eq!(dest_snapshot.row_ids("t").unwrap(), live_ids);
-    assert_eq!(dest_snapshot.commit_seq(), db.snapshot().unwrap().commit_seq());
+    assert_eq!(
+        dest_snapshot.commit_seq(),
+        db.snapshot().unwrap().commit_seq()
+    );
     drop(dest_snapshot);
     assert!(dest
         .execute_sql("INSERT INTO t VALUES (999, 'key-001', 'duplicate')")
@@ -371,7 +363,10 @@ fn vacuum_compacts_live_pages_preserves_snapshots_and_cleans_temporary_files() {
         query_params(&dest, "SELECT k FROM t WHERE id = 999", &[]),
         vec![vec![text("fresh-key")]]
     );
-    assert_eq!(snapshot_rows(&old, "SELECT id, k FROM t ORDER BY id"), old_rows);
+    assert_eq!(
+        snapshot_rows(&old, "SELECT id, k FROM t ORDER BY id"),
+        old_rows
+    );
     assert_eq!(old.row_ids("t").unwrap(), old_ids);
 
     assert!(db.vacuum(&destination).is_err());
@@ -401,10 +396,7 @@ fn vacuum_compacts_live_pages_preserves_snapshots_and_cleans_temporary_files() {
 
 #[test]
 fn disk_full_during_reused_page_overwrite_fences_and_recovers() {
-    for barrier in [
-        PagerBarrier::BeforePageWrite,
-        PagerBarrier::AfterPageWrite,
-    ] {
+    for barrier in [PagerBarrier::BeforePageWrite, PagerBarrier::AfterPageWrite] {
         let temp = Temp::new();
         let path = temp.db();
         let mut store = DiskStore::open(&path, PagerOptions::default()).unwrap();
@@ -430,11 +422,7 @@ fn disk_full_during_reused_page_overwrite_fences_and_recovers() {
             .unwrap();
         let mut tx = store.begin().unwrap();
         let error = tx.put(key(1), vec![3; 600]).unwrap_err();
-        assert_eq!(
-            error.kind,
-            StorageErrorKind::NotCommitted,
-            "{barrier:?}"
-        );
+        assert_eq!(error.kind, StorageErrorKind::NotCommitted, "{barrier:?}");
         drop(tx);
         assert!(store.is_poisoned(), "{barrier:?}");
         let snapshot = store.snapshot();
