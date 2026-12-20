@@ -57,7 +57,15 @@ fn regular(path: &Path) -> Result<()> {
     crate::storage::wal::reject_file_alias(&File::open(path).map_err(ioerr)?)?;
     Ok(())
 }
-fn lock_source(path: &Path) -> Result<File> {
+struct SourceLock(File);
+impl Drop for SourceLock {
+    fn drop(&mut self) {
+        // Unlock explicitly so an inherited descriptor in a concurrently spawned
+        // process does not keep the source locked after migration returns.
+        let _ = self.0.unlock();
+    }
+}
+fn lock_source(path: &Path) -> Result<SourceLock> {
     regular(path)?;
     let p = side(path, ".lock");
     if std::fs::symlink_metadata(&p).is_ok_and(|m| !m.is_file()) {
@@ -74,7 +82,7 @@ fn lock_source(path: &Path) -> Result<File> {
     crate::storage::wal::reject_file_alias(&f)?;
     f.try_lock()
         .map_err(|e| Error::new(ErrorKind::Busy, e.to_string()))?;
-    Ok(f)
+    Ok(SourceLock(f))
 }
 fn create_private(path: &Path) -> Result<File> {
     let mut o = OpenOptions::new();
