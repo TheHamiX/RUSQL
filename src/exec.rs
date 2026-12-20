@@ -3087,7 +3087,8 @@ fn build_initial_source(
 fn index_prefix_positions(
     index: &crate::catalog::IndexDef,
     key: &[Value],
-    bounds: Option<&(Option<(Value, bool)>, Option<(Value, bool)>)>,
+    lower: Option<&(Value, bool)>,
+    upper: Option<&(Value, bool)>,
 ) -> Vec<usize> {
     let mut positions = Vec::new();
     let range = (Bound::Included(key.to_vec()), Bound::Unbounded);
@@ -3095,7 +3096,7 @@ fn index_prefix_positions(
         if stored.len() < key.len() || &stored[..key.len()] != key {
             break;
         }
-        if let Some((lower, upper)) = bounds {
+        if lower.is_some() || upper.is_some() {
             let component = &stored[key.len()];
             if let Some((bound, inclusive)) = lower {
                 let order = component.cmp(bound);
@@ -3147,7 +3148,7 @@ pub(crate) fn lookup_index(
                         .all(|(left, right)| left.eq_ignore_ascii_case(right))
                     && safe(index)
                 {
-                    let mut positions = index_prefix_positions(index, &key, None);
+                    let mut positions = index_prefix_positions(index, &key, None, None);
                     positions.sort_unstable();
                     positions.dedup();
                     return Some(positions);
@@ -3162,7 +3163,6 @@ pub(crate) fn lookup_index(
             lower,
             upper,
         } => {
-            let bounds = (lower, upper);
             for index in table.indexes.values() {
                 if index.columns.len() > columns.len()
                     && index.columns[..columns.len()]
@@ -3172,7 +3172,8 @@ pub(crate) fn lookup_index(
                     && index.columns[columns.len()].eq_ignore_ascii_case(&range_column)
                     && safe(index)
                 {
-                    let mut positions = index_prefix_positions(index, &key, Some(&bounds));
+                    let mut positions =
+                        index_prefix_positions(index, &key, lower.as_ref(), upper.as_ref());
                     positions.sort_unstable();
                     positions.dedup();
                     return Some(positions);
