@@ -1106,8 +1106,7 @@ fn migrate_with_hook(
     hook(MigrationStep::BeforeMarkerRemove)?;
     std::fs::remove_file(&marker).map_err(ioerr)?;
     hook(MigrationStep::AfterMarkerRemove)?;
-    directory_sync(&marker)
-        .map_err(|e| Error::new(ErrorKind::OutcomeUnknown, e.to_string()))?;
+    directory_sync(&marker).map_err(|e| Error::new(ErrorKind::OutcomeUnknown, e.to_string()))?;
     hook(MigrationStep::MarkerRemovedSynced)?;
     Ok(db)
 }
@@ -1231,15 +1230,16 @@ pub(crate) fn export_legacy_with_observer(
     let path = normalize_leaf(destination.as_ref())?;
     snapshot.validate_export_path(&path)?;
     let mut stream_error = None;
-    let result = crate::storage::wal::atomic_create_with(&path, observer, |file| {
-        match write_legacy(snapshot, file) {
-            Ok(()) => Ok(()),
-            Err(error) => {
-                stream_error = Some(error);
-                Err(io::Error::other("legacy export write failed"))
+    let result =
+        crate::storage::wal::atomic_create_with(&path, observer, |file| {
+            match write_legacy(snapshot, file) {
+                Ok(()) => Ok(()),
+                Err(error) => {
+                    stream_error = Some(error);
+                    Err(io::Error::other("legacy export write failed"))
+                }
             }
-        }
-    });
+        });
     match result {
         Ok(()) => Ok(()),
         Err(error) => match stream_error {
@@ -1330,7 +1330,6 @@ impl Export<'_> {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1394,11 +1393,7 @@ mod tests {
             .env("RUSQL_MIGRATION_UNIT_STEP", step)
             .output()
             .unwrap();
-        assert_eq!(
-            output.status.code(),
-            Some(86),
-            "{kind} {step}: {output:?}"
-        );
+        assert_eq!(output.status.code(), Some(86), "{kind} {step}: {output:?}");
     }
 
     #[test]
@@ -1674,12 +1669,7 @@ mod tests {
         legacy_source(&source);
         let before = std::fs::read(&source).unwrap();
         let overlap = side(&source, ".journal");
-        assert!(migrate(
-            &source,
-            &overlap,
-            Database::default_options()
-        )
-        .is_err());
+        assert!(migrate(&source, &overlap, Database::default_options()).is_err());
         assert!(!overlap.exists());
         assert_eq!(std::fs::read(&source).unwrap(), before);
 
@@ -1691,12 +1681,7 @@ mod tests {
         }
         let v2_before = std::fs::read(&v2_source).unwrap();
         let v2_overlap = side(&v2_source, ".checkpoint");
-        assert!(migrate(
-            &v2_source,
-            &v2_overlap,
-            Database::default_options()
-        )
-        .is_err());
+        assert!(migrate(&v2_source, &v2_overlap, Database::default_options()).is_err());
         assert!(!v2_overlap.exists());
         assert_eq!(std::fs::read(&v2_source).unwrap(), v2_before);
         let v2_copy = dir.path("v2-copy");
@@ -1707,23 +1692,13 @@ mod tests {
         std::fs::write(&keep, b"keep").unwrap();
         let destination = dir.path("symlink-destination");
         symlink(&keep, &destination).unwrap();
-        assert!(migrate(
-            &source,
-            &destination,
-            Database::default_options()
-        )
-        .is_err());
+        assert!(migrate(&source, &destination, Database::default_options()).is_err());
         assert_eq!(std::fs::read(&keep).unwrap(), b"keep");
 
         let sidecar_destination = dir.path("symlink-sidecar");
         let lock = side(&sidecar_destination, ".lock");
         symlink(&keep, &lock).unwrap();
-        assert!(migrate(
-            &source,
-            &sidecar_destination,
-            Database::default_options()
-        )
-        .is_err());
+        assert!(migrate(&source, &sidecar_destination, Database::default_options()).is_err());
         assert_eq!(std::fs::read(&keep).unwrap(), b"keep");
         assert!(!sidecar_destination.exists());
 

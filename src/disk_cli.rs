@@ -1082,14 +1082,12 @@ fn write_file(
     }
     let mut write = Some(write);
     let mut failure = None;
-    let result = crate::storage::wal::atomic_create_with(
-        std::path::Path::new(path),
-        None,
-        |file| {
+    let result =
+        crate::storage::wal::atomic_create_with(std::path::Path::new(path), None, |file| {
             let write = write.take().expect("write callback is called once");
             let mut output = BufWriter::new(file);
-            let result = write(&mut output)
-                .and_then(|()| output.flush().map_err(|error| error.to_string()));
+            let result =
+                write(&mut output).and_then(|()| output.flush().map_err(|error| error.to_string()));
             match result {
                 Ok(()) => Ok(()),
                 Err(error) => {
@@ -1097,8 +1095,7 @@ fn write_file(
                     Err(io::Error::other("export write failed"))
                 }
             }
-        },
-    );
+        });
     match result {
         Ok(()) => Ok(()),
         Err(error) => match failure {

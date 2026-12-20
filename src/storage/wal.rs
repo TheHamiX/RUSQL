@@ -786,10 +786,7 @@ pub(crate) enum CreateBarrier {
     AfterDirectorySync,
 }
 type CreateObserver<'a> = &'a dyn Fn(CreateBarrier) -> io::Result<()>;
-fn observe_create(
-    observer: Option<CreateObserver<'_>>,
-    barrier: CreateBarrier,
-) -> io::Result<()> {
+fn observe_create(observer: Option<CreateObserver<'_>>, barrier: CreateBarrier) -> io::Result<()> {
     if let Some(observe) = observer {
         observe(barrier)?;
     }
@@ -807,9 +804,9 @@ where
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let file_name = path.file_name().ok_or_else(|| {
-        StorageError::new(StorageErrorKind::NotCommitted, "missing filename")
-    })?;
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| StorageError::new(StorageErrorKind::NotCommitted, "missing filename"))?;
     let (temp, file) = loop {
         let mut name = std::ffi::OsString::from(".");
         name.push(file_name);
