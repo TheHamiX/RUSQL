@@ -834,7 +834,11 @@ fn insert_rows(
             if algorithm == ConflictAlgorithm::Replace {
                 crate::conflict::apply_replace_defaults(&table_columns, &mut row);
             }
-            if let Err(error) = crate::conflict::check_row(cat, table, &row, bindings) {
+            let check = {
+                let table_ref = cat.get_table(table)?;
+                crate::conflict::check_row(cat, table_ref, &row, bindings)
+            };
+            if let Err(error) = check {
                 return match algorithm {
                     ConflictAlgorithm::Ignore => Ok(false),
                     ConflictAlgorithm::Fail | ConflictAlgorithm::Rollback => {
@@ -932,7 +936,11 @@ fn insert_rows(
                             bindings,
                         )?
                     };
-                    if let Err(error) = crate::conflict::check_row(cat, table, &updated, bindings) {
+                    let check = {
+                        let table_ref = cat.get_table(table)?;
+                        crate::conflict::check_row(cat, table_ref, &updated, bindings)
+                    };
+                    if let Err(error) = check {
                         return match algorithm {
                             ConflictAlgorithm::Ignore => Ok(false),
                             ConflictAlgorithm::Fail | ConflictAlgorithm::Rollback => {
