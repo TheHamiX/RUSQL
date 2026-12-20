@@ -864,7 +864,16 @@ where
 /// Publish a new export without replacing a destination created concurrently.
 /// A sibling temporary file is synced before its inode is linked into place.
 pub fn atomic_create(path: &Path, data: &[u8]) -> StorageResult<()> {
-    atomic_create_with(path, None, |file| file.write_all(data))
+    atomic_create_streaming(path, |file| file.write_all(data))
+}
+
+/// Stream a new file through the same create-only publication protocol as
+/// [`atomic_create`], so large exports do not need to be buffered in memory.
+pub fn atomic_create_streaming<F>(path: &Path, write: F) -> StorageResult<()>
+where
+    F: FnOnce(&mut File) -> io::Result<()>,
+{
+    atomic_create_with(path, None, write)
 }
 
 /// Path sidecars coordinate owners, so Unix hard-link aliases are unsupported.

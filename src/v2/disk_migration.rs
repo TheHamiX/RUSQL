@@ -1423,7 +1423,7 @@ mod tests {
                 .unwrap();
             }
             "export" | "export_legacy" => {
-                let db = Database::open(&root.join("db")).unwrap();
+                let db = Database::open(root.join("db")).unwrap();
                 let snapshot = db.snapshot().unwrap();
                 let observer = |observed: CreateBarrier| -> std::io::Result<()> {
                     if format!("{observed:?}") == step {
