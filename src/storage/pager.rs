@@ -5,7 +5,7 @@
 //! and only then replace a checksummed root manifest. Deletes are tombstones.
 use super::io::{read_exact_at, write_all_at, FileIo, IoBackend};
 use super::wal::{
-    atomic_replace, atomic_replace_with, checksum, reject_file_alias, sidecar, sync_directory,
+    atomic_replace_with, checksum, reject_file_alias, sidecar, sync_directory,
     IoFactory, ReplaceBarrier, StorageError, StorageErrorKind, StorageResult,
 };
 use crate::Value;
@@ -30,6 +30,9 @@ pub enum PagerBarrier {
     BeforeRootPublish,
     Root(ReplaceBarrier),
     AfterRootPublish,
+    RecoveryBeforeTruncate,
+    RecoveryAfterTruncate,
+    RecoveryAfterTruncateSync,
 }
 pub type PagerObserver = Arc<dyn Fn(PagerBarrier) -> io::Result<()> + Send + Sync>;
 #[derive(Debug, Clone, Copy)]
@@ -152,16 +155,30 @@ fn err(kind: StorageErrorKind, text: impl Into<String>) -> StorageError {
 fn corrupt(text: &str) -> StorageError {
     err(StorageErrorKind::Corruption, text)
 }
+fn observe_recovery(observer: Option<&PagerObserver>, barrier: PagerBarrier) -> StorageResult<()> {
+    match observer {
+        Some(observe) => observe(barrier).map_err(|e| err(StorageErrorKind::Io, e.to_string())),
+        None => Ok(()),
+    }
+}
 impl PagedMap {
     pub fn open(path: &Path, options: PagerOptions) -> StorageResult<Self> {
         Self::open_mode(path, options, false)
+    }
+    /// Open with a per-instance observer that also sees recovery boundaries.
+    pub fn open_with_observer(
+        path: &Path,
+        options: PagerOptions,
+        observer: Option<PagerObserver>,
+    ) -> StorageResult<Self> {
+        Self::open_mode_root(path, options, false, false, None, observer)
     }
     /// Exclusively create a store while holding the destination owner lock.
     pub fn create_new(path: &Path, options: PagerOptions) -> StorageResult<Self> {
         Self::open_mode(path, options, true)
     }
     fn open_mode(path: &Path, options: PagerOptions, exclusive: bool) -> StorageResult<Self> {
-        Self::open_mode_root(path, options, exclusive, false, None)
+        Self::open_mode_root(path, options, exclusive, false, None, None)
     }
     pub(crate) fn open_shadow(
         path: &Path,
@@ -169,7 +186,16 @@ impl PagedMap {
         exclusive: bool,
         root: Option<PagerRoot>,
     ) -> StorageResult<Self> {
-        Self::open_mode_root(path, options, exclusive, true, root)
+        Self::open_mode_root(path, options, exclusive, true, root, None)
+    }
+    pub(crate) fn open_shadow_with_observer(
+        path: &Path,
+        options: PagerOptions,
+        exclusive: bool,
+        root: Option<PagerRoot>,
+        observer: Option<PagerObserver>,
+    ) -> StorageResult<Self> {
+        Self::open_mode_root(path, options, exclusive, true, root, observer)
     }
     fn open_mode_root(
         path: &Path,
@@ -177,6 +203,7 @@ impl PagedMap {
         exclusive: bool,
         shadow: bool,
         authoritative: Option<PagerRoot>,
+        observer: Option<PagerObserver>,
     ) -> StorageResult<Self> {
         ensure_persistent_platform()?;
         if options.cache_pages == 0 || options.max_value_bytes == 0 {
@@ -287,7 +314,19 @@ impl PagedMap {
                         (u64at(&m, 24), u64at(&m, 32), u64at(&m, 40))
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound && length == PAGE as u64 => {
-                        atomic_replace(&sidecar(&path, ".root"), &manifest_bytes(id, 0, 0, 0))?;
+                        let factory: IoFactory =
+                            Arc::new(|file| Ok(Box::new(FileIo::new(file))));
+                        atomic_replace_with(
+                            &sidecar(&path, ".root"),
+                            &manifest_bytes(id, 0, 0, 0),
+                            &factory,
+                            &|barrier| {
+                                if let Some(observe) = observer.as_ref() {
+                                    observe(PagerBarrier::Root(barrier))?;
+                                }
+                                Ok(())
+                            },
+                        )?;
                         (0, 0, 0)
                     }
                     Err(e) => return Err(e.into()),
@@ -302,8 +341,11 @@ impl PagedMap {
                 return Err(corrupt("root page outside file"));
             }
             if length % PAGE as u64 != 0 {
+                observe_recovery(observer.as_ref(), PagerBarrier::RecoveryBeforeTruncate)?;
                 file.set_len(length / PAGE as u64 * PAGE as u64)?;
+                observe_recovery(observer.as_ref(), PagerBarrier::RecoveryAfterTruncate)?;
                 file.sync_all()?;
+                observe_recovery(observer.as_ref(), PagerBarrier::RecoveryAfterTruncateSync)?;
             }
             Ok((file, id, root, seq, lsn))
         })();
@@ -315,7 +357,7 @@ impl PagedMap {
                     file,
                     backend,
                     factory,
-                    observer: None,
+                    observer,
                     lock,
                     cache: BTreeMap::new(),
                     tick: 0,

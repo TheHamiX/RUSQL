@@ -2,7 +2,7 @@
 
 use rusql::storage::{
     pager::{PagerBarrier, PagerOptions},
-    wal::{sidecar, StorageErrorKind, WalBarrier},
+    wal::{sidecar, ReplaceBarrier, StorageErrorKind, WalBarrier},
 };
 use rusql::v2::disk_store::DiskStore;
 use rusql::Value;
@@ -441,5 +441,296 @@ fn process_exit_at_each_storage_phase_recovers_one_complete_root() {
             vec![b"old-one".to_vec(), b"old-two".to_vec()]
         };
         assert_eq!(values, expected, "stage={stage}");
+    }
+}
+
+fn store_with_torn_tails(path: &Path) {
+    use std::io::Write;
+    {
+        let mut store = DiskStore::open(path, options()).unwrap();
+        let mut tx = store.begin().unwrap();
+        tx.put(key(1), b"one".to_vec()).unwrap();
+        store.commit(tx).unwrap();
+    }
+    let mut wal = std::fs::OpenOptions::new()
+        .append(true)
+        .open(path)
+        .unwrap();
+    wal.write_all(&[0xAA; 17]).unwrap();
+    wal.sync_all().unwrap();
+    let pages = sidecar(path, ".pages");
+    let mut page_file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(pages)
+        .unwrap();
+    page_file.write_all(&[0x55; 123]).unwrap();
+    page_file.sync_all().unwrap();
+}
+
+#[test]
+fn disk_store_recovery_child() {
+    let Ok(path) = std::env::var("RUSQL_DISK_STORE_RECOVERY_PATH") else {
+        return;
+    };
+    let boundary = std::env::var("RUSQL_DISK_STORE_RECOVERY_BOUNDARY").unwrap();
+    let wal_boundary = boundary.clone();
+    let wal_observer: rusql::storage::wal::Observer = Arc::new(move |barrier| {
+        if format!("{barrier:?}") == wal_boundary {
+            std::process::exit(71);
+        }
+        Ok(())
+    });
+    let page_boundary = boundary.clone();
+    let page_observer: rusql::storage::pager::PagerObserver = Arc::new(move |barrier| {
+        if format!("{barrier:?}") == page_boundary {
+            std::process::exit(71);
+        }
+        Ok(())
+    });
+    DiskStore::open_with_observers(
+        Path::new(&path),
+        options(),
+        Some(wal_observer),
+        Some(page_observer),
+    )
+    .unwrap();
+    panic!("recovery boundary was not reached: {boundary}");
+}
+
+fn crash_during_recovery(path: &Path, boundary: &str) {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "disk_store_recovery_child", "--nocapture"])
+        .env("RUSQL_DISK_STORE_RECOVERY_PATH", path)
+        .env("RUSQL_DISK_STORE_RECOVERY_BOUNDARY", boundary)
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(71),
+        "boundary={boundary}, {output:?}"
+    );
+}
+
+#[test]
+fn crashes_at_every_disk_store_recovery_boundary_recover_and_retry() {
+    let mut boundaries = vec![
+        format!("{:?}", WalBarrier::RecoveryBeforeTruncate),
+        format!("{:?}", WalBarrier::RecoveryAfterTruncate),
+        format!("{:?}", WalBarrier::RecoveryAfterTruncateSync),
+        format!("{:?}", PagerBarrier::RecoveryBeforeTruncate),
+        format!("{:?}", PagerBarrier::RecoveryAfterTruncate),
+        format!("{:?}", PagerBarrier::RecoveryAfterTruncateSync),
+        format!("{:?}", PagerBarrier::BeforeRootPublish),
+        format!("{:?}", PagerBarrier::AfterRootPublish),
+    ];
+    for barrier in [
+        ReplaceBarrier::BeforeWrite,
+        ReplaceBarrier::AfterWrite,
+        ReplaceBarrier::BeforeSync,
+        ReplaceBarrier::AfterSync,
+        ReplaceBarrier::BeforeRename,
+        ReplaceBarrier::AfterRename,
+        ReplaceBarrier::BeforeDirectorySync,
+        ReplaceBarrier::AfterDirectorySync,
+    ] {
+        boundaries.push(format!("{:?}", PagerBarrier::Root(barrier)));
+    }
+    for boundary in boundaries {
+        let temp = Temp::new();
+        let path = temp.file();
+        store_with_torn_tails(&path);
+        crash_during_recovery(&path, &boundary);
+        for _ in 0..2 {
+            let store = DiskStore::open(&path, options()).unwrap();
+            assert_eq!(store.snapshot().get(&key(1)).unwrap().unwrap(), b"one");
+        }
+        let mut store = DiskStore::open(&path, options()).unwrap();
+        let mut tx = store.begin().unwrap();
+        tx.put(key(2), b"two".to_vec()).unwrap();
+        let receipt = store.commit(tx).unwrap();
+        assert!(receipt.commit_seq > 1, "{boundary}");
+        drop(store);
+        let store = DiskStore::open(&path, options()).unwrap();
+        assert_eq!(store.snapshot().get(&key(2)).unwrap().unwrap(), b"two");
+    }
+}
+
+#[test]
+fn repeated_crashes_during_recovery_converge_to_the_durable_root() {
+    let temp = Temp::new();
+    let path = temp.file();
+    store_with_torn_tails(&path);
+    let before = format!("{:?}", WalBarrier::RecoveryBeforeTruncate);
+    crash_during_recovery(&path, &before);
+    crash_during_recovery(&path, &before);
+    let manifest = format!("{:?}", PagerBarrier::Root(ReplaceBarrier::AfterRename));
+    crash_during_recovery(&path, &manifest);
+    crash_during_recovery(&path, &manifest);
+    let mut store = DiskStore::open(&path, options()).unwrap();
+    assert_eq!(store.snapshot().get(&key(1)).unwrap().unwrap(), b"one");
+    let mut tx = store.begin().unwrap();
+    tx.put(key(2), b"after repeated crashes".to_vec())
+        .unwrap();
+    assert_eq!(store.commit(tx).unwrap().commit_seq, 2);
+}
+
+#[test]
+fn commit_wal_boundary_disk_full_faults_recover_and_retry() {
+    use std::io;
+    for (barrier, new_visible) in [
+        (WalBarrier::AfterHeader, false),
+        (WalBarrier::AfterPayload, false),
+        (WalBarrier::AfterMarker, false),
+        (WalBarrier::BeforeSync, true),
+        (WalBarrier::AfterSync, true),
+    ] {
+        let temp = Temp::new();
+        let path = temp.file();
+        {
+            let mut store = DiskStore::open(&path, options()).unwrap();
+            let mut tx = store.begin().unwrap();
+            tx.put(key(1), b"old".to_vec()).unwrap();
+            store.commit(tx).unwrap();
+        }
+        {
+            let mut store = DiskStore::open(&path, options()).unwrap();
+            store.set_observer(Some(Arc::new(move |observed| {
+                if observed == barrier {
+                    Err(io::Error::new(
+                        io::ErrorKind::StorageFull,
+                        "injected disk full",
+                    ))
+                } else {
+                    Ok(())
+                }
+            })));
+            let mut tx = store.begin().unwrap();
+            tx.put(key(1), b"new".to_vec()).unwrap();
+            tx.put(key(2), b"extra".to_vec()).unwrap();
+            let error = store.commit(tx).unwrap_err();
+            assert_eq!(error.kind, StorageErrorKind::OutcomeUnknown);
+            assert!(store.is_poisoned());
+            assert!(store.begin().is_err());
+        }
+        let mut store = DiskStore::open(&path, options()).unwrap();
+        let snapshot = store.snapshot();
+        if new_visible {
+            assert_eq!(snapshot.get(&key(1)).unwrap().unwrap(), b"new");
+            assert_eq!(snapshot.get(&key(2)).unwrap().unwrap(), b"extra");
+        } else {
+            assert_eq!(snapshot.get(&key(1)).unwrap().unwrap(), b"old");
+            assert!(snapshot.get(&key(2)).unwrap().is_none());
+        }
+        drop(snapshot);
+        let mut tx = store.begin().unwrap();
+        tx.put(key(3), b"retried".to_vec()).unwrap();
+        let receipt = store.commit(tx).unwrap();
+        assert!(receipt.commit_seq > 1);
+        drop(store);
+        let store = DiskStore::open(&path, options()).unwrap();
+        assert_eq!(store.snapshot().get(&key(3)).unwrap().unwrap(), b"retried");
+    }
+}
+
+#[test]
+fn after_data_sync_failure_publishes_nothing_and_retries_cleanly() {
+    let temp = Temp::new();
+    let path = temp.file();
+    let mut store = DiskStore::open(&path, options()).unwrap();
+    let mut tx = store.begin().unwrap();
+    tx.put(key(1), b"private".to_vec()).unwrap();
+    store
+        .set_page_observer(Some(Arc::new(|barrier| {
+            if barrier == PagerBarrier::AfterDataSync {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::StorageFull,
+                    "injected private sync failure",
+                ))
+            } else {
+                Ok(())
+            }
+        })))
+        .unwrap();
+    assert_eq!(
+        store.commit(tx).unwrap_err().kind,
+        StorageErrorKind::NotCommitted
+    );
+    assert!(store.snapshot().get(&key(1)).unwrap().is_none());
+    assert!(!store.is_poisoned());
+    store.set_page_observer(None).unwrap();
+    let mut tx = store.begin().unwrap();
+    tx.put(key(1), b"committed".to_vec()).unwrap();
+    store.commit(tx).unwrap();
+    drop(store);
+    let store = DiskStore::open(&path, options()).unwrap();
+    assert_eq!(
+        store.snapshot().get(&key(1)).unwrap().unwrap(),
+        b"committed"
+    );
+}
+
+#[test]
+fn manifest_swap_faults_preserve_wal_receipt_and_repin_on_reopen() {
+    use std::io;
+    let mut boundaries = vec![
+        PagerBarrier::BeforeRootPublish,
+        PagerBarrier::AfterRootPublish,
+    ];
+    for barrier in [
+        ReplaceBarrier::BeforeWrite,
+        ReplaceBarrier::AfterWrite,
+        ReplaceBarrier::BeforeSync,
+        ReplaceBarrier::AfterSync,
+        ReplaceBarrier::BeforeRename,
+        ReplaceBarrier::AfterRename,
+        ReplaceBarrier::BeforeDirectorySync,
+        ReplaceBarrier::AfterDirectorySync,
+    ] {
+        boundaries.push(PagerBarrier::Root(barrier));
+    }
+    for boundary in boundaries {
+        let temp = Temp::new();
+        let path = temp.file();
+        {
+            let mut store = DiskStore::open(&path, options()).unwrap();
+            let mut tx = store.begin().unwrap();
+            tx.put(key(1), b"old".to_vec()).unwrap();
+            store.commit(tx).unwrap();
+        }
+        let mut store = DiskStore::open(&path, options()).unwrap();
+        store
+            .set_page_observer(Some(Arc::new(move |observed| {
+                if observed == boundary {
+                    Err(io::Error::new(
+                        io::ErrorKind::StorageFull,
+                        "injected manifest failure",
+                    ))
+                } else {
+                    Ok(())
+                }
+            })))
+            .unwrap();
+        let mut tx = store.begin().unwrap();
+        tx.put(key(1), b"new".to_vec()).unwrap();
+        let receipt = store.commit(tx).unwrap();
+        assert_eq!(receipt.commit_seq, 2, "{boundary:?}");
+        assert!(store.is_poisoned(), "{boundary:?}");
+        assert!(store.manifest_error().is_some(), "{boundary:?}");
+        assert!(store.begin().is_err(), "{boundary:?}");
+        assert_eq!(
+            store.snapshot().get(&key(1)).unwrap().unwrap(),
+            b"new",
+            "{boundary:?}"
+        );
+        drop(store);
+        let mut store = DiskStore::open(&path, options()).unwrap();
+        assert_eq!(
+            store.snapshot().get(&key(1)).unwrap().unwrap(),
+            b"new",
+            "{boundary:?}"
+        );
+        let mut tx = store.begin().unwrap();
+        tx.put(key(2), b"after".to_vec()).unwrap();
+        assert_eq!(store.commit(tx).unwrap().commit_seq, 3);
     }
 }

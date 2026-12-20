@@ -241,3 +241,242 @@ fn hard_link_alias_cannot_bypass_the_owner_lock() {
     std::fs::remove_file(alias).unwrap();
     assert!(DurableLog::open(&t.file(), 1024).is_ok());
 }
+
+fn frame_starts(bytes: &[u8]) -> Vec<usize> {
+    bytes
+        .windows(4)
+        .enumerate()
+        .filter_map(|(at, magic)| (magic == b"TXN2").then_some(at))
+        .collect()
+}
+
+#[test]
+fn duplicate_gap_trailing_and_corrupt_frames_fail_closed() {
+    let t = Temp::new();
+    let (mut log, _) = DurableLog::open(&t.file(), 1024).unwrap();
+    log.append(1, b"one").unwrap();
+    log.append(2, b"two").unwrap();
+    drop(log);
+    let complete = std::fs::read(t.file()).unwrap();
+    let starts = frame_starts(&complete);
+    assert_eq!(starts.len(), 2);
+
+    // Repeating a complete commit sequence is rejected.
+    let mut duplicate = complete.clone();
+    duplicate.extend_from_slice(&complete[starts[1]..]);
+    std::fs::write(t.file(), &duplicate).unwrap();
+    assert_eq!(
+        DurableLog::open(&t.file(), 1024).unwrap_err().kind,
+        StorageErrorKind::Corruption
+    );
+
+    // A sequence gap is rejected even with valid header and commit checksums.
+    let mut gap = complete.clone();
+    let frame = &mut gap[starts[1]..];
+    frame[24..32].copy_from_slice(&3u64.to_le_bytes());
+    let header_crc = rusql::storage::wal::checksum(&frame[..32]);
+    frame[32..36].copy_from_slice(&header_crc.to_le_bytes());
+    frame[55..63].copy_from_slice(&3u64.to_le_bytes());
+    let commit_crc = rusql::storage::wal::checksum(&frame[..43]);
+    frame[63..67].copy_from_slice(&commit_crc.to_le_bytes());
+    std::fs::write(t.file(), &gap).unwrap();
+    assert_eq!(
+        DurableLog::open(&t.file(), 1024).unwrap_err().kind,
+        StorageErrorKind::Corruption
+    );
+
+    // A frame length above the configured limit is a limit error, not truncation.
+    let mut oversized = complete.clone();
+    let frame = &mut oversized[starts[1]..];
+    frame[8..16].copy_from_slice(&1025u64.to_le_bytes());
+    let header_crc = rusql::storage::wal::checksum(&frame[..32]);
+    frame[32..36].copy_from_slice(&header_crc.to_le_bytes());
+    std::fs::write(t.file(), &oversized).unwrap();
+    assert_eq!(
+        DurableLog::open(&t.file(), 1024).unwrap_err().kind,
+        StorageErrorKind::Limit
+    );
+
+    // Every single-byte mutation of a committed frame fails closed.
+    for at in 64..complete.len() {
+        let mut changed = complete.clone();
+        changed[at] ^= 1;
+        std::fs::write(t.file(), &changed).unwrap();
+        assert_eq!(
+            DurableLog::open(&t.file(), 1024).unwrap_err().kind,
+            StorageErrorKind::Corruption,
+            "byte {at}"
+        );
+    }
+
+    // A sub-frame torn tail is discarded and truncated repeatedly.
+    let mut torn = complete.clone();
+    torn.extend_from_slice(&[0xAA; 13]);
+    std::fs::write(t.file(), &torn).unwrap();
+    for _ in 0..2 {
+        let (_, recovery) = DurableLog::open(&t.file(), 1024).unwrap();
+        assert_eq!(recovery.commits.len(), 2);
+        assert_eq!(
+            std::fs::metadata(t.file()).unwrap().len() as usize,
+            complete.len()
+        );
+    }
+
+    // A complete garbage frame is corruption, not a torn tail.
+    let mut garbage = complete.clone();
+    garbage.extend_from_slice(&[0xAA; 40]);
+    std::fs::write(t.file(), &garbage).unwrap();
+    assert_eq!(
+        DurableLog::open(&t.file(), 1024).unwrap_err().kind,
+        StorageErrorKind::Corruption
+    );
+
+    // Any truncation inside the final frame recovers the first commit only.
+    let mut cut = complete.clone();
+    cut.truncate(starts[1] + 9);
+    std::fs::write(t.file(), &cut).unwrap();
+    for _ in 0..2 {
+        let (_, recovery) = DurableLog::open(&t.file(), 1024).unwrap();
+        assert_eq!(recovery.commits.len(), 1);
+        assert_eq!(recovery.commits[0].payload, b"one");
+        assert_eq!(
+            std::fs::metadata(t.file()).unwrap().len() as usize,
+            starts[1]
+        );
+    }
+}
+
+#[test]
+fn corrupt_truncated_oversized_and_missing_checkpoints_fail_closed() {
+    use rusql::storage::wal::sidecar;
+    let t = Temp::new();
+    let (mut log, _) = DurableLog::open(&t.file(), 1024).unwrap();
+    log.append(1, b"one").unwrap();
+    log.checkpoint(b"snap").unwrap();
+    drop(log);
+    let checkpoint = sidecar(&t.file(), ".checkpoint");
+    let data = std::fs::read(&checkpoint).unwrap();
+
+    for at in 0..data.len() {
+        let mut changed = data.clone();
+        changed[at] ^= 1;
+        std::fs::write(&checkpoint, &changed).unwrap();
+        assert_eq!(
+            DurableLog::open(&t.file(), 1024).unwrap_err().kind,
+            StorageErrorKind::Corruption,
+            "byte {at}"
+        );
+    }
+    for end in 0..data.len() {
+        std::fs::write(&checkpoint, &data[..end]).unwrap();
+        assert_eq!(
+            DurableLog::open(&t.file(), 1024).unwrap_err().kind,
+            StorageErrorKind::Corruption,
+            "length {end}"
+        );
+    }
+    let mut longer = data.clone();
+    longer.push(0);
+    std::fs::write(&checkpoint, &longer).unwrap();
+    assert_eq!(
+        DurableLog::open(&t.file(), 1024).unwrap_err().kind,
+        StorageErrorKind::Corruption
+    );
+
+    std::fs::write(&checkpoint, &data).unwrap();
+    assert_eq!(
+        DurableLog::open(&t.file(), 3).unwrap_err().kind,
+        StorageErrorKind::Limit
+    );
+    std::fs::write(&checkpoint, &data).unwrap();
+    std::fs::remove_file(&checkpoint).unwrap();
+    assert_eq!(
+        DurableLog::open(&t.file(), 1024).unwrap_err().kind,
+        StorageErrorKind::Corruption
+    );
+}
+
+#[test]
+fn prewrite_failures_are_retryable_and_unknown_outcomes_retry_after_reopen() {
+    use rusql::storage::wal::{ReplaceBarrier, WalBarrier};
+    use std::sync::Arc;
+    let t = Temp::new();
+    let (mut log, _) = DurableLog::open(&t.file(), 1024).unwrap();
+    log.set_observer(Some(Arc::new(|barrier| {
+        if barrier == WalBarrier::BeforeWrite {
+            Err(std::io::Error::other("prewrite"))
+        } else {
+            Ok(())
+        }
+    })));
+    let error = log.append(1, b"retry").unwrap_err();
+    assert_eq!(error.kind, StorageErrorKind::NotCommitted);
+    assert!(!log.is_poisoned());
+    log.set_observer(None);
+    assert_eq!(log.append(1, b"retry").unwrap().commit_seq, 1);
+
+    let first = log.append(2, b"committed").unwrap();
+    log.set_observer(Some(Arc::new(|barrier| {
+        if barrier == WalBarrier::AfterSync {
+            Err(std::io::Error::other("lost acknowledgement"))
+        } else {
+            Ok(())
+        }
+    })));
+    let error = log.append(3, b"lost").unwrap_err();
+    assert_eq!(error.kind, StorageErrorKind::OutcomeUnknown);
+    assert!(log.is_poisoned());
+    assert_eq!(
+        log.append(4, b"blocked").unwrap_err().kind,
+        StorageErrorKind::OutcomeUnknown
+    );
+    drop(log);
+
+    let (mut log, recovery) = DurableLog::open(&t.file(), 1024).unwrap();
+    assert_eq!(
+        recovery
+            .commits
+            .iter()
+            .map(|commit| commit.payload.as_slice())
+            .collect::<Vec<_>>(),
+        vec![
+            b"retry".as_slice(),
+            b"committed".as_slice(),
+            b"lost".as_slice(),
+        ]
+    );
+    let next = log.append(4, b"continued").unwrap();
+    assert_eq!(next.commit_seq, 4);
+    assert!(next.durable_lsn > first.durable_lsn);
+    drop(log);
+    let (_, recovery) = DurableLog::open(&t.file(), 1024).unwrap();
+    assert_eq!(recovery.commits.len(), 4);
+
+    let t = Temp::new();
+    let (mut log, _) = DurableLog::open(&t.file(), 1024).unwrap();
+    log.append(1, b"one").unwrap();
+    log.append(2, b"two").unwrap();
+    log.set_observer(Some(Arc::new(|barrier| {
+        if barrier == WalBarrier::Checkpoint(ReplaceBarrier::AfterRename) {
+            Err(std::io::Error::other("lost checkpoint acknowledgement"))
+        } else {
+            Ok(())
+        }
+    })));
+    let error = log.checkpoint(b"snap").unwrap_err();
+    assert_eq!(error.kind, StorageErrorKind::OutcomeUnknown);
+    assert!(log.is_poisoned());
+    drop(log);
+
+    let (mut log, recovery) = DurableLog::open(&t.file(), 1024).unwrap();
+    assert_eq!(recovery.checkpoint.as_deref(), Some(b"snap".as_slice()));
+    assert_eq!(recovery.checkpoint_seq, 2);
+    assert!(recovery.commits.is_empty());
+    let next = log.append(3, b"three").unwrap();
+    assert_eq!(next.commit_seq, 3);
+    drop(log);
+    let (_, recovery) = DurableLog::open(&t.file(), 1024).unwrap();
+    assert_eq!(recovery.checkpoint.as_deref(), Some(b"snap".as_slice()));
+    assert_eq!(recovery.commits.len(), 1);
+    assert_eq!(recovery.commits[0].payload, b"three");
+}

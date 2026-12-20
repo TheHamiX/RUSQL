@@ -4,7 +4,9 @@
 
 use rusql::storage::io::{FileIo, IoBackend};
 use rusql::storage::pager::{PagedMap, PagerBarrier, PagerOptions};
-use rusql::storage::wal::{DurableLog, IoFactory, ReplaceBarrier, StorageErrorKind, WalBarrier};
+use rusql::storage::wal::{
+    DurableLog, IoFactory, Observer, ReplaceBarrier, StorageErrorKind, WalBarrier,
+};
 use rusql::Value;
 use std::fs::File;
 use std::io;
@@ -142,6 +144,14 @@ fn crash_child() {
         .unwrap();
         db.put(vec![Value::Integer(1)], vec![9; 12000], 2, 2)
             .unwrap();
+    } else if kind == "wal-recovery" {
+        let observer: Observer = Arc::new(move |b| {
+            if format!("{b:?}") == target {
+                pause_for_kill();
+            }
+            Ok(())
+        });
+        DurableLog::open_with_observer(Path::new("store"), 32768, Some(observer)).unwrap();
     } else {
         let (mut log, _) = DurableLog::open(Path::new("store"), 32768).unwrap();
         log.set_observer(Some(Arc::new(move |b| {
@@ -234,6 +244,8 @@ enum Fault {
     Short,
     Write(usize),
     Sync(usize),
+    FullWrite(usize),
+    FullSync(usize),
 }
 struct FaultIo {
     file: FileIo,
@@ -249,6 +261,12 @@ impl IoBackend for FaultIo {
         if matches!(s.0, Fault::Write(n) if s.1 == n) {
             return Err(io::Error::other("injected write failure"));
         }
+        if matches!(s.0, Fault::FullWrite(n) if s.1 == n) {
+            return Err(io::Error::new(
+                io::ErrorKind::StorageFull,
+                "injected disk full",
+            ));
+        }
         // Every successful call is short, including the writes before a fault.
         self.file.write_at(offset, &buf[..buf.len().min(7)])
     }
@@ -257,6 +275,12 @@ impl IoBackend for FaultIo {
         s.2 += 1;
         if matches!(s.0, Fault::Sync(n) if s.2 == n) {
             return Err(io::Error::other("injected sync failure"));
+        }
+        if matches!(s.0, Fault::FullSync(n) if s.2 == n) {
+            return Err(io::Error::new(
+                io::ErrorKind::StorageFull,
+                "injected disk full",
+            ));
         }
         self.file.sync_all()
     }
@@ -281,7 +305,14 @@ fn factory(fault: Fault) -> IoFactory {
 }
 #[test]
 fn wal_retries_physical_short_writes_and_fences_write_or_sync_failures() {
-    for fault in [Fault::Short, Fault::Write(2), Fault::Sync(1)] {
+    for fault in [
+        Fault::Short,
+        Fault::Write(2),
+        Fault::Sync(1),
+        Fault::FullWrite(1),
+        Fault::FullWrite(2),
+        Fault::FullSync(1),
+    ] {
         let t = Temp::new();
         let (mut log, _) = DurableLog::open(&t.file(), 32768).unwrap();
         log.append(1, b"old").unwrap();
@@ -297,11 +328,15 @@ fn wal_retries_physical_short_writes_and_fences_write_or_sync_failures() {
             assert!(log.set_backend_factory(factory(Fault::Short)).is_err());
         }
         drop(log);
-        let (_, recovery) = DurableLog::open(&t.file(), 32768).unwrap();
+        let (mut log, recovery) = DurableLog::open(&t.file(), 32768).unwrap();
         assert_eq!(recovery.commits[0].payload, b"old");
-        if matches!(fault, Fault::Short) {
+        if matches!(fault, Fault::Short | Fault::FullSync(1)) {
             assert_eq!(recovery.commits[1].payload, b"new");
+        } else {
+            assert_eq!(recovery.commits.len(), 1);
         }
+        let next = log.append(3, b"after recovery").unwrap();
+        assert!(next.commit_seq >= 2);
     }
 }
 #[test]
@@ -315,6 +350,12 @@ fn checkpoint_physical_file_and_directory_sync_failures_are_recoverable() {
         Fault::Sync(2),
         Fault::Sync(3),
         Fault::Sync(4),
+        Fault::FullWrite(1),
+        Fault::FullWrite(2),
+        Fault::FullSync(1),
+        Fault::FullSync(2),
+        Fault::FullSync(3),
+        Fault::FullSync(4),
     ] {
         let t = Temp::new();
         let (mut log, _) = DurableLog::open(&t.file(), 32768).unwrap();
@@ -351,6 +392,11 @@ fn pager_physical_short_write_and_sync_failures_keep_old_snapshots_readable() {
         Fault::Sync(1),
         Fault::Sync(2),
         Fault::Sync(3),
+        Fault::FullWrite(1),
+        Fault::FullWrite(2),
+        Fault::FullSync(1),
+        Fault::FullSync(2),
+        Fault::FullSync(3),
     ] {
         let t = Temp::new();
         let mut db = PagedMap::open(
@@ -384,4 +430,51 @@ fn pager_physical_short_write_and_sync_failures_keep_old_snapshots_readable() {
         let recovered = db.snapshot().get(&[Value::Integer(1)]).unwrap().unwrap();
         assert!(recovered == b"old" || recovered == vec![7; 9000]);
     }
+}
+
+#[test]
+fn kills_at_every_wal_recovery_truncation_boundary_and_repeatedly_recover() {
+    use rusql::storage::wal::WalBarrier::*;
+    for barrier in [
+        RecoveryBeforeTruncate,
+        RecoveryAfterTruncate,
+        RecoveryAfterTruncateSync,
+    ] {
+        let t = Temp::new();
+        let (mut log, _) = DurableLog::open(&t.file(), 32768).unwrap();
+        log.append(1, b"retained").unwrap();
+        log.append(2, b"torn").unwrap();
+        drop(log);
+        let mut complete = std::fs::read(t.file()).unwrap();
+        complete.truncate(complete.len() - 5);
+        std::fs::write(t.file(), complete).unwrap();
+        kill_at_barrier(&t, &format!("wal-recovery|{barrier:?}"));
+        let (mut log, recovery) = DurableLog::open(&t.file(), 32768).unwrap();
+        assert_eq!(recovery.commits.len(), 1, "{barrier:?}");
+        assert_eq!(recovery.commits[0].payload, b"retained");
+        drop(log);
+        let (mut log, recovery) = DurableLog::open(&t.file(), 32768).unwrap();
+        assert_eq!(recovery.commits.len(), 1, "{barrier:?}");
+        assert_eq!(log.append(3, b"continued").unwrap().commit_seq, 2);
+        drop(log);
+        let (_, recovery) = DurableLog::open(&t.file(), 32768).unwrap();
+        assert_eq!(recovery.commits.len(), 2);
+        assert_eq!(recovery.commits[1].payload, b"continued");
+    }
+
+    let t = Temp::new();
+    let (mut log, _) = DurableLog::open(&t.file(), 32768).unwrap();
+    log.append(1, b"retained").unwrap();
+    log.append(2, b"torn").unwrap();
+    drop(log);
+    let mut complete = std::fs::read(t.file()).unwrap();
+    complete.truncate(complete.len() - 5);
+    std::fs::write(t.file(), complete).unwrap();
+    kill_at_barrier(&t, "wal-recovery|RecoveryBeforeTruncate");
+    kill_at_barrier(&t, "wal-recovery|RecoveryBeforeTruncate");
+    kill_at_barrier(&t, "wal-recovery|RecoveryAfterTruncate");
+    let (mut log, recovery) = DurableLog::open(&t.file(), 32768).unwrap();
+    assert_eq!(recovery.commits.len(), 1);
+    assert_eq!(recovery.commits[0].payload, b"retained");
+    assert_eq!(log.append(3, b"after crashes").unwrap().commit_seq, 2);
 }

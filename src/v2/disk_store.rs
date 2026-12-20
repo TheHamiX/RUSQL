@@ -74,12 +74,27 @@ pub struct DiskSavepoint(PagerSavepoint);
 
 impl DiskStore {
     pub fn open(path: &Path, options: PagerOptions) -> StorageResult<Self> {
-        Self::open_mode(path, options, false)
+        Self::open_mode(path, options, false, None, None)
+    }
+    /// Open with per-instance observers that also see recovery boundaries.
+    pub fn open_with_observers(
+        path: &Path,
+        options: PagerOptions,
+        wal_observer: Option<Observer>,
+        page_observer: Option<PagerObserver>,
+    ) -> StorageResult<Self> {
+        Self::open_mode(path, options, false, wal_observer, page_observer)
     }
     pub fn create_new(path: &Path, options: PagerOptions) -> StorageResult<Self> {
-        Self::open_mode(path, options, true)
+        Self::open_mode(path, options, true, None, None)
     }
-    fn open_mode(path: &Path, options: PagerOptions, exclusive: bool) -> StorageResult<Self> {
+    fn open_mode(
+        path: &Path,
+        options: PagerOptions,
+        exclusive: bool,
+        wal_observer: Option<Observer>,
+        page_observer: Option<PagerObserver>,
+    ) -> StorageResult<Self> {
         let mut latest: Option<PagerRoot> = None;
         let mut replay = |_tx, seq, _lsn, payload: &[u8]| {
             let root = decode(payload)?;
@@ -103,7 +118,7 @@ impl DiskStore {
         let (log, recovery) = if exclusive {
             DurableLog::create_new(path, RECORD_BYTES)?
         } else {
-            DurableLog::open_replay(path, RECORD_BYTES, &mut replay)?
+            DurableLog::open_replay_with_observer(path, RECORD_BYTES, &mut replay, wal_observer)?
         };
         let checkpoint = recovery
             .checkpoint
@@ -128,7 +143,13 @@ impl DiskStore {
         }
         let root = latest.or(checkpoint);
         let page_path = sidecar(path, ".pages");
-        let mut pages = PagedMap::open_shadow(&page_path, options, exclusive, root)?;
+        let mut pages = PagedMap::open_shadow_with_observer(
+            &page_path,
+            options,
+            exclusive,
+            root,
+            page_observer,
+        )?;
         let root = root.unwrap_or(pages.root_descriptor()?);
         if let Some(checkpoint) = checkpoint {
             pages.validate_root_page(checkpoint.root)?;

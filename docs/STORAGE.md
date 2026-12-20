@@ -118,6 +118,28 @@ error paths remove their own temporary files and preserve unrelated files.
 and loading directly does not run recovery. Independent users of those APIs
 must coordinate access and recovery themselves.
 
+## Disk WAL and page recovery (0.4)
+
+The primary disk engine's storage layer (`storage::wal` and `storage::pager`)
+is specified in [DISK.md](DISK.md). WAL frames and checkpoint descriptors are
+versioned and checksummed; recovery validates them before publication, treats
+only an incomplete final frame as a torn tail, rejects corrupt complete frames,
+duplicate or gapped commit sequences and corrupt/oversized checkpoints, and
+truncates the tail with a synced, repeatable recovery. A durable WAL root is
+authoritative over the
+redundant `.pages.root` manifest: a manifest failure after WAL sync preserves
+the acknowledged receipt and forces reopen, where the manifest is repinned from
+the WAL root. Unknown commit outcomes require drop/reopen and may then be
+retried with a new monotonic commit sequence.
+
+Observer callbacks and injected I/O faults deterministically exercise every
+write, sync, rename and directory-sync publication boundary, short writes,
+disk-full failures, outcome-unknown retries, corrupt/duplicate/torn decoding and
+process kills at each recovery step, including repeated crashes during
+recovery. On Unix durability uses directory sync; Windows uses file flushes and
+NTFS metadata journaling. The whole-file legacy journal protocol below remains
+the resident catalog format and keeps its own repeated-recovery tests.
+
 ## Evidence and limits
 
 `src/storage.rs` tests inject I/O failures before each commit boundary, including

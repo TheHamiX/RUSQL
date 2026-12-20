@@ -81,6 +81,41 @@ components over 32 encoded bytes are indexed as fixed-size digests; range
 probes on an index that holds a digest fall back to a full scan. Files with the
 older hashed index layout remain readable and upgrade on first write.
 
+### Commit, checkpoint and recovery protocol
+
+WAL frame headers and commit markers carry versioned magic, lengths, transaction
+and commit sequence numbers and CRC-32 checksums. Recovery validates the header,
+checkpoint frontier and every complete frame; it rejects duplicate or gapped
+commit sequences, corrupt headers/markers and frames above the configured limit.
+Only an incomplete final frame is treated as a torn tail: it is truncated and
+synced, the operation is repeatable, and committed bytes are never replaced.
+Checkpoint descriptors carry the page-file identity, sequence, payload length,
+completion marker and checksum; truncated, trailing, mismatched or oversized
+checkpoint files fail closed, and the WAL header sequence may not be ahead of or
+behind its checkpoint frontier.
+
+Checkpoint publication syncs and replaces `.checkpoint` before rotating the WAL
+header. Any failure after a rename is reported as `OutcomeUnknown` and fences
+further writes until reopen, while recovery selects the newest complete
+checksummed root descriptor (old or new). The page manifest `.pages.root` is
+redundant once the WAL descriptor is durable: a manifest write, rename or
+directory-sync failure keeps the acknowledged receipt, and reopen repins the
+manifest from the authoritative WAL root. Page data is synced before any root
+publication; page checksum, identity, generation and snapshot-frontier checks
+fail closed on corrupt or reused pages. Unknown commit outcomes require
+drop/reopen; recovery preserves either the complete old or complete new root,
+and a fresh commit can then continue with the next monotonic sequence.
+
+Deterministic observer and I/O fault-injection tests cover every WAL
+write/header/payload/marker/sync boundary, every replacement barrier of
+checkpoint publication and WAL rotation, page write/data-sync/root-publication
+barriers, recovery tail-truncation and manifest-republish barriers, injected
+short writes, disk-full errors, outcome-unknown retries and process kills
+before, during and repeatedly within recovery. See `tests/wal_crash.rs`,
+`tests/wal_recovery.rs`, `tests/disk_store.rs` and `tests/pager.rs`. Failures
+are injected through per-instance callbacks; production code reads no
+environment-controlled fault switches.
+
 ## Migration and export
 
 Formats are explicitly selected by their headers; legacy and old v2 files are

@@ -87,6 +87,9 @@ pub enum WalBarrier {
     BeforeWalRotation,
     Rotation(ReplaceBarrier),
     AfterWalRotation,
+    RecoveryBeforeTruncate,
+    RecoveryAfterTruncate,
+    RecoveryAfterTruncateSync,
 }
 /// Every physical boundary in an atomic sidecar replacement. Observers are
 /// local to the owning store; a callback error fences further mutation.
@@ -138,6 +141,14 @@ impl DurableLog {
     pub fn open(path: &Path, max_payload_bytes: usize) -> StorageResult<(Self, Recovery)> {
         Self::open_mode(path, max_payload_bytes, false)
     }
+    /// Open with a per-instance observer that also sees recovery boundaries.
+    pub fn open_with_observer(
+        path: &Path,
+        max_payload_bytes: usize,
+        observer: Option<Observer>,
+    ) -> StorageResult<(Self, Recovery)> {
+        Self::open_mode_replay(path, max_payload_bytes, false, None, observer)
+    }
     /// Replay records one at a time without retaining the log in memory. The
     /// checkpoint remains bounded by `max_payload_bytes`; disk-root journals use
     /// a constant-size descriptor for both it and every transaction record.
@@ -146,7 +157,15 @@ impl DurableLog {
         max_payload_bytes: usize,
         replay: &mut ReplayVisitor<'_>,
     ) -> StorageResult<(Self, Recovery)> {
-        Self::open_mode_replay(path, max_payload_bytes, false, Some(replay))
+        Self::open_mode_replay(path, max_payload_bytes, false, Some(replay), None)
+    }
+    pub(crate) fn open_replay_with_observer(
+        path: &Path,
+        max_payload_bytes: usize,
+        replay: &mut ReplayVisitor<'_>,
+        observer: Option<Observer>,
+    ) -> StorageResult<(Self, Recovery)> {
+        Self::open_mode_replay(path, max_payload_bytes, false, Some(replay), observer)
     }
     /// Create under the ownership lock without ever adopting an existing file.
     pub fn create_new(path: &Path, max_payload_bytes: usize) -> StorageResult<(Self, Recovery)> {
@@ -157,13 +176,14 @@ impl DurableLog {
         max_payload_bytes: usize,
         exclusive: bool,
     ) -> StorageResult<(Self, Recovery)> {
-        Self::open_mode_replay(path, max_payload_bytes, exclusive, None)
+        Self::open_mode_replay(path, max_payload_bytes, exclusive, None, None)
     }
     fn open_mode_replay(
         path: &Path,
         max_payload_bytes: usize,
         exclusive: bool,
         mut replay: Option<&mut ReplayVisitor<'_>>,
+        observer: Option<Observer>,
     ) -> StorageResult<(Self, Recovery)> {
         ensure_persistent_platform()?;
         if max_payload_bytes == 0 {
@@ -323,8 +343,11 @@ impl DurableLog {
                 return Err(corrupt("incomplete WAL before checkpoint frontier"));
             }
             if offset < length {
+                observe_recovery(observer.as_ref(), WalBarrier::RecoveryBeforeTruncate)?;
                 file.set_len(offset)?;
+                observe_recovery(observer.as_ref(), WalBarrier::RecoveryAfterTruncate)?;
                 file.sync_all()?;
+                observe_recovery(observer.as_ref(), WalBarrier::RecoveryAfterTruncateSync)?;
             }
             file.seek(SeekFrom::Start(offset))?;
             Ok((
@@ -355,7 +378,7 @@ impl DurableLog {
                         recovery_bytes,
                         max_payload: max_payload_bytes,
                         poisoned: false,
-                        observer: None,
+                        observer,
                     },
                     recovery,
                 ))
@@ -620,6 +643,12 @@ fn u64_at(b: &[u8], at: usize) -> u64 {
 }
 fn corrupt(message: &str) -> StorageError {
     StorageError::new(StorageErrorKind::Corruption, message)
+}
+fn observe_recovery(observer: Option<&Observer>, barrier: WalBarrier) -> StorageResult<()> {
+    match observer {
+        Some(observe) => observe(barrier).map_err(StorageError::from),
+        None => Ok(()),
+    }
 }
 pub fn checksum(bytes: &[u8]) -> u32 {
     checksum_parts(&[bytes])
