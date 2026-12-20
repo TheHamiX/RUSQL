@@ -93,10 +93,13 @@ pub(crate) fn execute_stmt_depth(
         }
     }
     if !cat.constraints.is_empty()
+        || !cat.temp.constraints.is_empty()
         || !cat.triggers.is_empty()
         || matches!(
             stmt,
-            Statement::CreateConstrainedTable { .. } | Statement::AlterTable { .. }
+            Statement::CreateConstrainedTable { .. }
+                | Statement::AlterTable { .. }
+                | Statement::CreateTableAs { .. }
         )
         || crate::query::contains_subquery(stmt)
     {
@@ -153,12 +156,41 @@ fn execute_raw(
             if_not_exists,
             columns,
             constraints,
-        } => crate::constraints::create_table(cat, name, *if_not_exists, columns, constraints),
+            temporary,
+        } => crate::constraints::create_table(
+            cat,
+            name,
+            *if_not_exists,
+            columns,
+            constraints,
+            *temporary,
+        ),
         Statement::CreateTable {
             name,
             if_not_exists,
             columns,
-        } => create_table(cat, name.clone(), *if_not_exists, columns.clone()),
+            temporary,
+        } => create_table_into(
+            cat,
+            name.clone(),
+            *if_not_exists,
+            columns.clone(),
+            *temporary,
+        ),
+        Statement::CreateTableAs {
+            name,
+            if_not_exists,
+            temporary,
+            query,
+        } => create_table_as(
+            cat,
+            name.clone(),
+            *if_not_exists,
+            *temporary,
+            query,
+            bindings,
+            query_limits,
+        ),
         Statement::DropTable { name, if_exists } => drop_table(cat, name.clone(), *if_exists),
         Statement::CreateView {
             name,
@@ -280,7 +312,9 @@ fn execute_raw(
         }
         Statement::Update {
             table,
+            alias,
             assignments,
+            from,
             where_clause,
             order_by,
             limit,
@@ -289,7 +323,9 @@ fn execute_raw(
         } => update_rows(
             cat,
             table,
+            alias,
             assignments,
+            from,
             where_clause,
             order_by,
             limit,
@@ -335,24 +371,35 @@ fn execute_raw(
     }
 }
 
-pub(crate) fn create_table(
+pub(crate) fn create_table_into(
     cat: &mut Catalog,
     name: String,
     if_not_exists: bool,
     mut columns: Vec<ColumnDef>,
+    temporary: bool,
 ) -> Result<QueryResult> {
     let key = name.to_ascii_lowercase();
-    if key.is_empty() {
+    let label = key.trim_start_matches("temp.").trim_start_matches("main.");
+    if label.is_empty() {
         return Err(Error::new("table name cannot be empty"));
     }
-    if cat.views.contains_key(&key) {
-        return Err(Error::new(format!("view '{name}' already exists")));
-    }
-    if cat.tables.contains_key(&key) {
-        if if_not_exists {
-            return Ok(QueryResult::command("CREATE TABLE"));
+    if temporary {
+        if cat.temp.tables.contains_key(label) {
+            if if_not_exists {
+                return Ok(QueryResult::command("CREATE TABLE"));
+            }
+            return Err(Error::new(format!("table '{name}' already exists")));
         }
-        return Err(Error::new(format!("table '{name}' already exists")));
+    } else {
+        if cat.views.contains_key(label) {
+            return Err(Error::new(format!("view '{name}' already exists")));
+        }
+        if cat.tables.contains_key(label) {
+            if if_not_exists {
+                return Ok(QueryResult::command("CREATE TABLE"));
+            }
+            return Err(Error::new(format!("table '{name}' already exists")));
+        }
     }
     if columns.is_empty() {
         return Err(Error::new("a table needs at least one column"));
@@ -384,13 +431,13 @@ pub(crate) fn create_table(
         return Err(Error::new("only one PRIMARY KEY column is supported"));
     }
     let mut table = Table {
-        name: key.clone(),
+        name: label.to_string(),
         columns: columns.clone(),
         rows: Vec::new(),
         indexes: BTreeMap::new(),
     };
     for c in columns.iter().filter(|c| c.unique || c.primary_key) {
-        let iname = format!("{key}_{}_uniq", c.name);
+        let iname = format!("{label}_{}_uniq", c.name);
         table.indexes.insert(
             iname.clone(),
             IndexDef {
@@ -401,8 +448,378 @@ pub(crate) fn create_table(
             },
         );
     }
-    cat.tables.insert(key, table);
+    if temporary {
+        cat.temp.tables.insert(label.to_string(), table);
+    } else {
+        cat.tables.insert(label.to_string(), table);
+    }
     Ok(QueryResult::command("CREATE TABLE"))
+}
+
+pub(crate) fn create_table_as(
+    cat: &mut Catalog,
+    name: String,
+    if_not_exists: bool,
+    temporary: bool,
+    query: &Statement,
+    bindings: &Bindings<'_>,
+    query_limits: QueryLimits,
+) -> Result<QueryResult> {
+    let label = name
+        .to_ascii_lowercase()
+        .trim_start_matches("temp.")
+        .trim_start_matches("main.")
+        .to_string();
+    if label.is_empty() {
+        return Err(Error::new("table name cannot be empty"));
+    }
+    if temporary {
+        if cat.temp.tables.contains_key(&label) {
+            if if_not_exists {
+                return Ok(QueryResult::command("CREATE TABLE"));
+            }
+            return Err(Error::new(format!("table '{name}' already exists")));
+        }
+    } else {
+        if cat.views.contains_key(&label) {
+            return Err(Error::new(format!("view '{name}' already exists")));
+        }
+        if cat.tables.contains_key(&label) {
+            if if_not_exists {
+                return Ok(QueryResult::command("CREATE TABLE"));
+            }
+            return Err(Error::new(format!("table '{name}' already exists")));
+        }
+    }
+    if !crate::query::is_read(query) {
+        return Err(Error::new("CREATE TABLE AS requires a read query"));
+    }
+    let result = crate::query::execute(cat, query, bindings, query_limits)?;
+    let QueryResult::Select {
+        columns,
+        mut rows,
+    } = result
+    else {
+        return Err(Error::new("CREATE TABLE AS requires a read query"));
+    };
+    if columns.is_empty() {
+        return Err(Error::new("CREATE TABLE AS needs at least one column"));
+    }
+    let mut seen = HashSet::new();
+    let mut names = Vec::with_capacity(columns.len());
+    for column in &columns {
+        let key = column.to_ascii_lowercase();
+        if key.is_empty() {
+            return Err(Error::new("column name cannot be empty"));
+        }
+        if !seen.insert(key.clone()) {
+            return Err(Error::new(format!("duplicate column name: {column}")));
+        }
+        names.push(key);
+    }
+    let static_types = ctas_static_types(cat, query, bindings, columns.len());
+    let mut defs = Vec::with_capacity(names.len());
+    for (index, column) in names.iter().enumerate() {
+        let row_type = ctas_row_type(&rows, index);
+        let data_type = static_types
+            .as_ref()
+            .and_then(|types| types.get(index).copied().flatten())
+            .or(row_type)
+            .unwrap_or(crate::value::DataType::Text);
+        for row in &mut rows {
+            if let Some(value) = row.get_mut(index) {
+                *value = value.coerce_to(data_type)?;
+            }
+        }
+        defs.push(ColumnDef {
+            name: column.clone(),
+            data_type,
+            not_null: false,
+            primary_key: false,
+            unique: false,
+            default: None,
+            autoincrement: false,
+        });
+    }
+    let mut table = Table {
+        name: label.clone(),
+        columns: defs,
+        rows,
+        indexes: BTreeMap::new(),
+    };
+    table.rebuild_indexes()?;
+    if temporary {
+        cat.temp.tables.insert(label, table);
+    } else {
+        cat.tables.insert(label, table);
+    }
+    Ok(QueryResult::command("CREATE TABLE"))
+}
+
+fn value_data_type(value: &Value) -> Option<crate::value::DataType> {
+    Some(match value {
+        Value::Null => return None,
+        Value::Boolean(_) => crate::value::DataType::Boolean,
+        Value::Integer(_) => crate::value::DataType::Integer,
+        Value::Real(_) => crate::value::DataType::Real,
+        Value::Text(_) => crate::value::DataType::Text,
+        Value::Blob(_) => crate::value::DataType::Blob,
+    })
+}
+
+pub(crate) fn ctas_row_type(rows: &[Row], index: usize) -> Option<crate::value::DataType> {
+    let mut found: Option<crate::value::DataType> = None;
+    for row in rows {
+        let Some(value) = row.get(index) else {
+            continue;
+        };
+        let Some(ty) = value_data_type(value) else {
+            continue;
+        };
+        found = Some(match found {
+            None => ty,
+            Some(old) if old == ty => old,
+            Some(crate::value::DataType::Integer)
+                if ty == crate::value::DataType::Real =>
+            {
+                crate::value::DataType::Real
+            }
+            Some(crate::value::DataType::Real)
+                if ty == crate::value::DataType::Integer =>
+            {
+                crate::value::DataType::Real
+            }
+            Some(_) => return None,
+        });
+    }
+    found
+}
+
+pub(crate) fn ctas_static_types(
+    cat: &Catalog,
+    query: &Statement,
+    bindings: &Bindings<'_>,
+    width: usize,
+) -> Option<Vec<Option<crate::value::DataType>>> {
+    fn table_label(name: &str, alias: &Option<String>) -> String {
+        crate::query::table_label(name, alias)
+    }
+    struct Source {
+        label: String,
+        columns: Vec<ColumnDef>,
+    }
+    fn source_columns(
+        cat: &Catalog,
+        bindings: &Bindings<'_>,
+        name: &str,
+    ) -> Option<Vec<ColumnDef>> {
+        crate::query::table(cat, bindings, name)
+            .ok()
+            .map(|table| table.columns.clone())
+    }
+    fn select_types(
+        cat: &Catalog,
+        bindings: &Bindings<'_>,
+        select: &Select,
+        sources: &mut Vec<Source>,
+    ) -> Option<Vec<Option<crate::value::DataType>>> {
+        if let Some(from) = &select.from {
+            let base = source_columns(cat, bindings, &from.name)?;
+            sources.push(Source {
+                label: table_label(&from.name, &from.alias),
+                columns: base,
+            });
+            for join in &from.joins {
+                let columns = source_columns(cat, bindings, &join.table)?;
+                sources.push(Source {
+                    label: table_label(&join.table, &join.alias),
+                    columns,
+                });
+            }
+        }
+        fn column_type(
+            expr: &Expr,
+            sources: &[Source],
+            bindings: &Bindings<'_>,
+        ) -> Option<crate::value::DataType> {
+            match expr {
+                Expr::Literal(value) => value_data_type(value),
+                Expr::Parameter(parameter) => value_data_type(bindings.get(parameter.slot).ok()?),
+                Expr::Column { table, name } => {
+                    let mut found = None;
+                    for source in sources {
+                        if table.as_ref().is_some_and(|wanted| {
+                            !crate::eval::table_label_matches(&source.label, wanted)
+                        }) {
+                            continue;
+                        }
+                        let Some(column) = source
+                            .columns
+                            .iter()
+                            .find(|column| column.name.eq_ignore_ascii_case(name))
+                        else {
+                            continue;
+                        };
+                        if found.replace(column.data_type).is_some() && table.is_none() {
+                            return None;
+                        }
+                    }
+                    found
+                }
+                Expr::Cast { to, .. } => Some(*to),
+                Expr::Unary { op, expr } => match op {
+                    UnaryOp::Not => Some(crate::value::DataType::Boolean),
+                    UnaryOp::Neg | UnaryOp::BitNot => column_type(expr, sources, bindings),
+                },
+                Expr::IsNull { .. }
+                | Expr::Between { .. }
+                | Expr::InList { .. }
+                | Expr::Like { .. }
+                | Expr::Glob { .. }
+                | Expr::Is { .. }
+                | Expr::Exists(_)
+                | Expr::InSubquery { .. } => Some(crate::value::DataType::Boolean),
+                Expr::Binary { left, op, right } => match op {
+                    BinaryOp::Concat => Some(crate::value::DataType::Text),
+                    BinaryOp::Add
+                    | BinaryOp::Sub
+                    | BinaryOp::Mul
+                    | BinaryOp::Div
+                    | BinaryOp::Mod => {
+                        let left = column_type(left, sources, bindings)?;
+                        let right = column_type(right, sources, bindings)?;
+                        if left == crate::value::DataType::Real
+                            || right == crate::value::DataType::Real
+                        {
+                            Some(crate::value::DataType::Real)
+                        } else {
+                            Some(left)
+                        }
+                    }
+                    BinaryOp::BitAnd
+                    | BinaryOp::BitOr
+                    | BinaryOp::Shl
+                    | BinaryOp::Shr => Some(crate::value::DataType::Integer),
+                    _ => Some(crate::value::DataType::Boolean),
+                },
+                Expr::Function { name, args, .. } => match name.as_str() {
+                    "count" | "length" | "instr" | "unicode" => {
+                        Some(crate::value::DataType::Integer)
+                    }
+                    "avg" | "round" | "sqrt" | "power" | "sign" => {
+                        Some(crate::value::DataType::Real)
+                    }
+                    "sum" | "min" | "max" | "abs" | "mod" | "coalesce" | "ifnull" | "nullif"
+                    | "iif" | "if" => args
+                        .iter()
+                        .filter_map(|arg| column_type(arg, sources, bindings))
+                        .next(),
+                    "lower" | "upper" | "trim" | "ltrim" | "rtrim" | "substr" | "substring"
+                    | "replace" | "hex" | "quote" | "printf" | "format" | "concat"
+                    | "concat_ws" | "typeof" | "char" => {
+                        Some(crate::value::DataType::Text)
+                    }
+                    _ => None,
+                },
+                Expr::Case {
+                    branches,
+                    else_expr,
+                    ..
+                } => {
+                    let mut found = None;
+                    for (_, value) in branches {
+                        let ty = column_type(value, sources, bindings);
+                        if let Some(ty) = ty {
+                            match found {
+                                None => found = Some(ty),
+                                Some(old) if old == ty => {}
+                                Some(_) => return None,
+                            }
+                        }
+                    }
+                    if let Some(value) = else_expr {
+                        let ty = column_type(value, sources, bindings);
+                        if let Some(ty) = ty {
+                            match found {
+                                None => found = Some(ty),
+                                Some(old) if old == ty => {}
+                                Some(_) => return None,
+                            }
+                        }
+                    }
+                    found
+                }
+                Expr::ScalarSubquery(_) => None,
+                Expr::Window(_) => None,
+                Expr::Star => None,
+            }
+        }
+        let mut out = Vec::new();
+        for item in &select.projections {
+            match item {
+                SelectItem::Star => {
+                    if sources.is_empty() {
+                        return None;
+                    }
+                    for source in sources.iter() {
+                        for column in &source.columns {
+                            out.push(Some(column.data_type));
+                        }
+                    }
+                }
+                SelectItem::QualifiedStar(qualifier) => {
+                    let mut found = false;
+                    for source in sources.iter() {
+                        if crate::eval::table_label_matches(&source.label, qualifier) {
+                            found = true;
+                            for column in &source.columns {
+                                out.push(Some(column.data_type));
+                            }
+                        }
+                    }
+                    if !found {
+                        return None;
+                    }
+                }
+                SelectItem::Expr { expr, .. } => {
+                    out.push(column_type(expr, sources, bindings));
+                }
+            }
+        }
+        Some(out)
+    }
+    let types = match query {
+        Statement::Derived(inner) => return ctas_static_types(cat, inner, bindings, width),
+        Statement::Select(select) => {
+            let mut sources = Vec::new();
+            select_types(cat, bindings, select, &mut sources)?
+        }
+        Statement::CompoundSelect(compound) => {
+            let first = compound.operands.first()?;
+            let mut sources = Vec::new();
+            select_types(cat, bindings, first, &mut sources)?
+        }
+        Statement::Values { rows, .. } => {
+            let first = rows.first()?;
+            let sources = Vec::new();
+            first
+                .iter()
+                .map(|expr| match expr {
+                    Expr::Literal(value) => value_data_type(value),
+                    Expr::Parameter(parameter) => {
+                        value_data_type(bindings.get(parameter.slot).ok()?)
+                    }
+                    Expr::Cast { to, .. } => Some(*to),
+                    _ => None,
+                })
+                .collect()
+        }
+        _ => return None,
+    };
+    if types.len() != width {
+        return None;
+    }
+    Some(types)
 }
 
 fn create_view(
@@ -463,18 +880,36 @@ fn drop_view(cat: &mut Catalog, name: &str, if_exists: bool) -> Result<QueryResu
 
 fn drop_table(cat: &mut Catalog, name: String, if_exists: bool) -> Result<QueryResult> {
     let key = name.to_ascii_lowercase();
-    if cat.tables.contains_key(&key) {
-        crate::constraints::guard_drop_table(cat, &key)?;
+    let temporary = Catalog::temp_qualified(&key).is_some()
+        || (Catalog::main_qualified(&key).is_none() && cat.temp.tables.contains_key(&key));
+    if temporary {
+        let label = Catalog::bare_table_name(&key);
+        if cat.temp.tables.contains_key(&label) {
+            crate::constraints::guard_drop_table(cat, &label)?;
+        }
+        if cat.temp.tables.remove(&label).is_none() {
+            if if_exists {
+                return Ok(QueryResult::command("DROP TABLE"));
+            }
+            return Err(Error::new(format!("no such table: {name}")));
+        }
+        cat.temp.constraints.remove(&label);
+        cat.temp.autoincrement.remove(&label);
+        return Ok(QueryResult::command("DROP TABLE"));
     }
-    if cat.tables.remove(&key).is_none() {
+    let label = Catalog::bare_table_name(&key);
+    if cat.tables.contains_key(&label) {
+        crate::constraints::guard_drop_table(cat, &label)?;
+    }
+    if cat.tables.remove(&label).is_none() {
         if if_exists {
             return Ok(QueryResult::command("DROP TABLE"));
         }
         return Err(Error::new(format!("no such table: {name}")));
     }
-    cat.constraints.remove(&key);
-    cat.autoincrement.remove(&key);
-    cat.triggers.retain(|_, trigger| trigger.table != key);
+    cat.constraints.remove(&label);
+    cat.autoincrement.remove(&label);
+    cat.triggers.retain(|_, trigger| trigger.table != label);
     Ok(QueryResult::command("DROP TABLE"))
 }
 
@@ -555,6 +990,9 @@ fn create_trigger(
         return Err(Error::new(format!("trigger '{}' already exists", name)));
     }
     let target = cat.get_table(&def.table)?;
+    if cat.table_is_temp(&def.table) {
+        return Err(Error::new("triggers on temporary tables are not supported"));
+    }
     if let TriggerEvent::Update(columns) = &def.event {
         for column in columns {
             if target.column_index(column).is_none() {
@@ -670,10 +1108,14 @@ pub(crate) fn matching_triggers(
     event: TriggerEvent,
     changed: Option<&[String]>,
 ) -> Vec<crate::catalog::TriggerDef> {
+    if cat.table_is_temp(table) {
+        return Vec::new();
+    }
+    let table = Catalog::bare_table_name(table);
     cat.triggers
         .values()
         .filter(|trigger| {
-            if trigger.timing != timing || !trigger.table.eq_ignore_ascii_case(table) {
+            if trigger.timing != timing || !trigger.table.eq_ignore_ascii_case(&table) {
                 return false;
             }
             match (&trigger.event, &event) {
@@ -1239,7 +1681,9 @@ type UpdatePlan<'a> = (
 fn update_rows(
     cat: &mut Catalog,
     table: &str,
+    alias: &Option<String>,
     assignments: &[(String, Expr)],
+    from: &Option<TableRef>,
     where_clause: &Option<Expr>,
     order_by: &[OrderBy],
     limit: &Option<Expr>,
@@ -1252,13 +1696,7 @@ fn update_rows(
     cat.ensure_writable(table)?;
     let (resolved, label, names, table_columns, data_types, updates): UpdatePlan<'_> = {
         let t = cat.get_table(table)?;
-        let binding = validate::table_scope(t, &t.name);
-        if let Some(expr) = &where_clause {
-            validate::expression(expr, &binding, false, bindings)?;
-        }
-        for order in order_by {
-            validate::expression(&order.expr, &binding, false, bindings)?;
-        }
+        let label = alias.clone().unwrap_or_else(|| t.name.clone());
         let (offset, limit) = limit_offset(limit, offset, bindings)?;
         let mut resolved: Vec<(usize, &Expr)> = Vec::with_capacity(assignments.len());
         let mut assigned = HashSet::new();
@@ -1269,45 +1707,145 @@ fn update_rows(
             if !assigned.insert(ci) {
                 return Err(Error::new(format!("duplicate assignment: {col}")));
             }
-            validate::expression(expr, &binding, false, bindings)?;
             resolved.push((ci, expr));
         }
-        let label = t.name.clone();
         let names = column_names(&label, &t.columns);
-        let positions: Vec<usize> = match lookup_index(t, &label, where_clause, bindings) {
-            Some(p) => p.into_iter().filter(|&i| i < t.rows.len()).collect(),
-            None => (0..t.rows.len()).collect(),
-        };
-        let mut matched = Vec::new();
-        for ri in positions {
-            bindings.step(1)?;
-            let row = &t.rows[ri];
-            let scope = scope_from_row(&names, row);
-            let keep = match &where_clause {
-                Some(e) => sql_truthy(&eval_expr_bound(e, &scope, None, bindings)?)?,
-                None => true,
-            };
-            if !keep {
-                continue;
+        let updates = if let Some(from) = from {
+            let source = validate::source_scope(cat, &Some(from.clone()), bindings)?;
+            let mut validation = validate::table_scope(t, &label);
+            validation.entries.extend(source.entries);
+            if let Some(expr) = where_clause {
+                validate::expression(expr, &validation, false, bindings)?;
             }
-            let mut keys = Vec::with_capacity(order_by.len());
             for order in order_by {
-                keys.push(eval_expr_bound(&order.expr, &scope, None, bindings)?);
+                validate::expression(&order.expr, &validation, false, bindings)?;
             }
-            matched.push((ri, keys));
-        }
-        let chosen = ordered_matches(matched, order_by, offset, limit);
-        let mut updates = Vec::with_capacity(chosen.len());
-        for ri in chosen {
-            let row = &t.rows[ri];
-            let scope = scope_from_row(&names, row);
-            let mut new_row = row.clone();
-            for (ci, expr) in &resolved {
-                let v = eval_expr_bound(expr, &scope, None, bindings)?;
-                new_row[*ci] = v.coerce_to(t.columns[*ci].data_type)?;
+            for (_, expr) in &resolved {
+                validate::expression(expr, &validation, false, bindings)?;
             }
-            updates.push((ri, row.clone(), new_row));
-        }
+            let base_label = crate::query::table_label(&from.name, &from.alias);
+            if base_label.eq_ignore_ascii_case(&label) {
+                return Err(Error::new(format!(
+                    "duplicate table alias in UPDATE FROM: {base_label}"
+                )));
+            }
+            let mut seen_labels = vec![
+                label.to_ascii_lowercase(),
+                base_label.to_ascii_lowercase(),
+            ];
+            for join in &from.joins {
+                let join_label = crate::query::table_label(&join.table, &join.alias);
+                if seen_labels
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(&join_label))
+                {
+                    return Err(Error::new(format!(
+                        "duplicate table alias in UPDATE FROM: {join_label}"
+                    )));
+                }
+                seen_labels.push(join_label.to_ascii_lowercase());
+            }
+            let mut budget = QueryBudget::new(query_limits);
+            let (scopes, _layout) =
+                build_source(cat, &Some(from.clone()), None, bindings, &mut budget)?;
+            let mut matched: Vec<(usize, Vec<Value>, Row)> = Vec::new();
+            for ri in 0..t.rows.len() {
+                bindings.step(1)?;
+                let old = &t.rows[ri];
+                let target_scope = scope_from_row(&names, old);
+                let mut chosen = None;
+                for source in &scopes {
+                    let mut combined = target_scope.clone();
+                    combined.entries.extend(source.entries.iter().cloned());
+                    let keep = match where_clause {
+                        Some(expr) => {
+                            sql_truthy(&eval_expr_bound(expr, &combined, None, bindings)?)?
+                        }
+                        None => true,
+                    };
+                    if keep {
+                        chosen = Some(combined);
+                        break;
+                    }
+                }
+                let Some(scope) = chosen else {
+                    continue;
+                };
+                let mut new_row = old.clone();
+                for (ci, expr) in &resolved {
+                    let value = eval_expr_bound(expr, &scope, None, bindings)?;
+                    new_row[*ci] = value.coerce_to(t.columns[*ci].data_type)?;
+                }
+                let mut keys = Vec::with_capacity(order_by.len());
+                for order in order_by {
+                    keys.push(eval_expr_bound(&order.expr, &scope, None, bindings)?);
+                }
+                matched.push((ri, keys, new_row));
+            }
+            if !order_by.is_empty() {
+                matched.sort_by(|a, b| {
+                    for (index, order) in order_by.iter().enumerate() {
+                        let cmp = a.1[index].cmp(&b.1[index]);
+                        if cmp != Ordering::Equal {
+                            return if order.desc { cmp.reverse() } else { cmp };
+                        }
+                    }
+                    Ordering::Equal
+                });
+            }
+            matched
+                .into_iter()
+                .skip(offset)
+                .take(limit)
+                .map(|(ri, _, new_row)| (ri, t.rows[ri].clone(), new_row))
+                .collect()
+        } else {
+            let binding = validate::table_scope(t, &label);
+            if let Some(expr) = where_clause {
+                validate::expression(expr, &binding, false, bindings)?;
+            }
+            for order in order_by {
+                validate::expression(&order.expr, &binding, false, bindings)?;
+            }
+            for (_, expr) in &resolved {
+                validate::expression(expr, &binding, false, bindings)?;
+            }
+            let positions: Vec<usize> = match lookup_index(t, &label, where_clause, bindings) {
+                Some(p) => p.into_iter().filter(|&i| i < t.rows.len()).collect(),
+                None => (0..t.rows.len()).collect(),
+            };
+            let mut matched = Vec::new();
+            for ri in positions {
+                bindings.step(1)?;
+                let row = &t.rows[ri];
+                let scope = scope_from_row(&names, row);
+                let keep = match where_clause {
+                    Some(e) => sql_truthy(&eval_expr_bound(e, &scope, None, bindings)?)?,
+                    None => true,
+                };
+                if !keep {
+                    continue;
+                }
+                let mut keys = Vec::with_capacity(order_by.len());
+                for order in order_by {
+                    keys.push(eval_expr_bound(&order.expr, &scope, None, bindings)?);
+                }
+                matched.push((ri, keys));
+            }
+            let chosen = ordered_matches(matched, order_by, offset, limit);
+            let mut updates = Vec::with_capacity(chosen.len());
+            for ri in chosen {
+                let row = &t.rows[ri];
+                let scope = scope_from_row(&names, row);
+                let mut new_row = row.clone();
+                for (ci, expr) in &resolved {
+                    let v = eval_expr_bound(expr, &scope, None, bindings)?;
+                    new_row[*ci] = v.coerce_to(t.columns[*ci].data_type)?;
+                }
+                updates.push((ri, row.clone(), new_row));
+            }
+            updates
+        };
         let table_columns = t.columns.clone();
         let data_types = t.columns.iter().map(|c| c.data_type).collect();
         (resolved, label, names, table_columns, data_types, updates)
@@ -2243,7 +2781,7 @@ fn plan_projections<'a>(
             SelectItem::QualifiedStar(t) => {
                 let mut found = false;
                 for (lt, c) in layout {
-                    if lt.eq_ignore_ascii_case(t) {
+                    if crate::eval::table_label_matches(lt, t) {
                         found = true;
                         out.push(Proj {
                             expr: Cow::Owned(Expr::Column {
@@ -2497,7 +3035,7 @@ fn build_initial_source(
     if let Some(tr) = from {
         if tr.joins.is_empty() {
             let table = crate::query::table(cat, bindings, &tr.name)?;
-            let label = tr.alias.clone().unwrap_or_else(|| tr.name.clone());
+            let label = crate::query::table_label(&tr.name, &tr.alias);
             if let Some(positions) = lookup_index(table, &label, where_clause, bindings) {
                 return build_source(cat, from, Some(&positions), bindings, budget);
             }
@@ -2711,7 +3249,7 @@ fn build_source(
         positions.iter().filter(|&&i| i < base.rows.len()).count()
     });
     budget.check_rows(candidate_count)?;
-    let base_label = tr.alias.clone().unwrap_or_else(|| tr.name.clone());
+    let base_label = crate::query::table_label(&tr.name, &tr.alias);
     let mut layout: Vec<(String, String)> = base
         .columns
         .iter()
@@ -2750,7 +3288,7 @@ fn build_source(
 
     for join in &tr.joins {
         let right = crate::query::table(cat, bindings, &join.table)?;
-        let rlabel = join.alias.clone().unwrap_or_else(|| join.table.clone());
+        let rlabel = crate::query::table_label(&join.table, &join.alias);
         let left_scope = Scope {
             entries: layout
                 .iter()
@@ -2771,7 +3309,7 @@ fn build_source(
             .map(|c| Rc::from(c.name.as_str()))
             .collect();
         let right_bytes: Vec<usize> = right.rows.iter().map(row_bytes).collect();
-        let left_label = tr.alias.clone().unwrap_or_else(|| tr.name.clone());
+        let left_label = crate::query::table_label(&tr.name, &tr.alias);
         let equi = equi_join_keys(
             on.as_ref(),
             &left_label,

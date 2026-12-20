@@ -428,6 +428,50 @@ impl State {
         }
         bytes
     }
+    fn temporary_target(catalog: &Catalog, statement: &Statement) -> bool {
+        let mut statement = statement;
+        while let Statement::With { body, .. } | Statement::WithRecursive { body, .. } = statement {
+            statement = body;
+        }
+        match statement {
+            Statement::CreateTable {
+                name, temporary, ..
+            }
+            | Statement::CreateConstrainedTable {
+                name, temporary, ..
+            }
+            | Statement::CreateTableAs {
+                name, temporary, ..
+            } => *temporary || Catalog::temp_qualified(name).is_some(),
+            Statement::DropTable { name, .. } | Statement::AlterTable { name, .. } => {
+                catalog.table_is_temp(name) || Catalog::temp_qualified(name).is_some()
+            }
+            Statement::CreateIndex { table, .. } => {
+                catalog.table_is_temp(table) || Catalog::temp_qualified(table).is_some()
+            }
+            Statement::DropIndex { name, table, .. } => {
+                if let Some(table) = table {
+                    catalog.table_is_temp(table) || Catalog::temp_qualified(table).is_some()
+                } else {
+                    let key = name.to_ascii_lowercase();
+                    catalog.temp.tables.values().any(|table| {
+                        table
+                            .indexes
+                            .keys()
+                            .any(|index| index.eq_ignore_ascii_case(&key))
+                    })
+                }
+            }
+            Statement::Insert { table, .. }
+            | Statement::InsertSelect { table, .. }
+            | Statement::Update { table, .. }
+            | Statement::Delete { table, .. } => {
+                catalog.table_is_temp(table) || Catalog::temp_qualified(table).is_some()
+            }
+            _ => false,
+        }
+    }
+
     pub fn execute(
         &mut self,
         stmt: &Statement,
@@ -441,6 +485,7 @@ impl State {
         while let Statement::With { body, .. } = mutation {
             mutation = body;
         }
+        let temporary = temporary_target(&self.catalog, stmt);
         let dropped_column = if let Statement::AlterTable {
             name,
             action: AlterTableAction::DropColumn(column),
@@ -466,7 +511,15 @@ impl State {
             Statement::Insert { table, .. }
             | Statement::InsertSelect { table, .. }
             | Statement::Update { table, .. }
-            | Statement::Delete { table, .. } => table.contains('.'),
+            | Statement::Delete { table, .. } => {
+                table.contains('.')
+                    && !table
+                        .split_once('.')
+                        .is_some_and(|(schema, _)| {
+                            schema.eq_ignore_ascii_case("temp")
+                                || schema.eq_ignore_ascii_case("main")
+                        })
+            }
             _ => false,
         };
         if attached_target {
@@ -475,88 +528,97 @@ impl State {
             sync_attached(&self.catalog, &mut self.metadata)?;
             return result;
         }
-        for (table, removed) in removals {
-            let ids = self.identities.get_mut(&table).ok_or_else(|| {
-                Error::new(ErrorKind::Corruption, "missing table identity for removal")
-            })?;
-            if removed.iter().any(|&position| position >= ids.rows.len()) {
-                return Err(Error::new(
-                    ErrorKind::Corruption,
-                    "invalid row identity removal",
-                ));
+        if !temporary {
+            for (table, removed) in removals {
+                let ids = self.identities.get_mut(&table).ok_or_else(|| {
+                    Error::new(ErrorKind::Corruption, "missing table identity for removal")
+                })?;
+                if removed.iter().any(|&position| position >= ids.rows.len()) {
+                    return Err(Error::new(
+                        ErrorKind::Corruption,
+                        "invalid row identity removal",
+                    ));
+                }
+                let mut position = 0;
+                ids.rows.retain(|_| {
+                    let keep = !removed.contains(&position);
+                    position += 1;
+                    keep
+                });
             }
-            let mut position = 0;
-            ids.rows.retain(|_| {
-                let keep = !removed.contains(&position);
-                position += 1;
-                keep
-            });
-        }
-        match mutation {
-            Statement::CreateTable { name, .. }
-            | Statement::CreateConstrainedTable { name, .. } => {
-                let name = name.to_ascii_lowercase();
-                if !self.identities.contains_key(&name) {
-                    let id = TableId(allocate(&mut self.next_table)?);
-                    let mut columns = Vec::new();
-                    for _ in &self.catalog.tables[&name].columns {
-                        columns.push(ColumnId(allocate(&mut self.next_column)?));
+            match mutation {
+                Statement::CreateTable { name, .. }
+                | Statement::CreateConstrainedTable { name, .. }
+                | Statement::CreateTableAs { name, .. } => {
+                    let name = name.to_ascii_lowercase();
+                    if !self.identities.contains_key(&name) {
+                        let id = TableId(allocate(&mut self.next_table)?);
+                        let mut columns = Vec::new();
+                        for _ in &self.catalog.tables[&name].columns {
+                            columns.push(ColumnId(allocate(&mut self.next_column)?));
+                        }
+                        let mut rows = Vec::new();
+                        for _ in &self.catalog.tables[&name].rows {
+                            rows.push(RowId(allocate(&mut self.next_row)?));
+                        }
+                        self.identities.insert(
+                            name,
+                            Identity {
+                                id,
+                                columns,
+                                rows,
+                            },
+                        );
+                        self.bump_schema()?;
                     }
-                    self.identities.insert(
-                        name,
-                        Identity {
-                            id,
-                            columns,
-                            rows: Vec::new(),
-                        },
-                    );
+                }
+                Statement::DropTable { name, .. } => {
+                    if self.identities.remove(&name.to_ascii_lowercase()).is_some() {
+                        self.bump_schema()?;
+                    }
+                }
+                Statement::Insert { table, .. } | Statement::InsertSelect { table, .. } => {
+                    let key = table.to_ascii_lowercase();
+                    let ids = self.identities.get_mut(&key).expect("table identity");
+                    while ids.rows.len() < self.catalog.tables[&key].rows.len() {
+                        ids.rows.push(RowId(allocate(&mut self.next_row)?));
+                    }
+                }
+                Statement::AlterTable { name, action } => {
+                    let key = name.to_ascii_lowercase();
+                    match action {
+                        AlterTableAction::RenameTo(new) => {
+                            let ids = self.identities.remove(&key).expect("table identity");
+                            self.identities.insert(new.to_ascii_lowercase(), ids);
+                        }
+                        AlterTableAction::AddColumn(_)
+                        | AlterTableAction::AddConstrainedColumn { .. } => {
+                            let id = ColumnId(allocate(&mut self.next_column)?);
+                            self.identities
+                                .get_mut(&key)
+                                .expect("table identity")
+                                .columns
+                                .push(id);
+                        }
+                        AlterTableAction::DropColumn(_) => {
+                            self.identities
+                                .get_mut(&key)
+                                .expect("table identity")
+                                .columns
+                                .remove(dropped_column.expect("column offset"));
+                        }
+                        AlterTableAction::RenameColumn { .. }
+                        | AlterTableAction::AddConstraint(_)
+                        | AlterTableAction::DropConstraint(_) => {}
+                    }
                     self.bump_schema()?;
                 }
-            }
-            Statement::DropTable { name, .. } => {
-                if self.identities.remove(&name.to_ascii_lowercase()).is_some() {
-                    self.bump_schema()?;
+                Statement::CreateIndex { .. } | Statement::DropIndex { .. } => {
+                    self.bump_schema()?
                 }
+                Statement::CreateView { .. } | Statement::DropView { .. } => self.bump_schema()?,
+                _ => {}
             }
-            Statement::Insert { table, .. } | Statement::InsertSelect { table, .. } => {
-                let key = table.to_ascii_lowercase();
-                let ids = self.identities.get_mut(&key).expect("table identity");
-                while ids.rows.len() < self.catalog.tables[&key].rows.len() {
-                    ids.rows.push(RowId(allocate(&mut self.next_row)?));
-                }
-            }
-            Statement::AlterTable { name, action } => {
-                let key = name.to_ascii_lowercase();
-                match action {
-                    AlterTableAction::RenameTo(new) => {
-                        let ids = self.identities.remove(&key).expect("table identity");
-                        self.identities.insert(new.to_ascii_lowercase(), ids);
-                    }
-                    AlterTableAction::AddColumn(_)
-                    | AlterTableAction::AddConstrainedColumn { .. } => {
-                        let id = ColumnId(allocate(&mut self.next_column)?);
-                        self.identities
-                            .get_mut(&key)
-                            .expect("table identity")
-                            .columns
-                            .push(id);
-                    }
-                    AlterTableAction::DropColumn(_) => {
-                        self.identities
-                            .get_mut(&key)
-                            .expect("table identity")
-                            .columns
-                            .remove(dropped_column.expect("column offset"));
-                    }
-                    AlterTableAction::RenameColumn { .. }
-                    | AlterTableAction::AddConstraint(_)
-                    | AlterTableAction::DropConstraint(_) => {}
-                }
-                self.bump_schema()?;
-            }
-            Statement::CreateIndex { .. } | Statement::DropIndex { .. } => self.bump_schema()?,
-            Statement::CreateView { .. } | Statement::DropView { .. } => self.bump_schema()?,
-            _ => {}
         }
         // Persist AUTOINCREMENT counters as metadata so recovery restores them.
         let desired: BTreeMap<String, Vec<u8>> = self

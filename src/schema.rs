@@ -184,13 +184,21 @@ pub(crate) fn alter_table(
         crate::constraints::guard_drop_column(cat, &name, column)?;
     }
     let metadata_action = action.clone();
-    let old_key = identifier(&name, "table")?;
-    let mut table = cat.get_table(&old_key)?.clone();
+    let old_key = Catalog::bare_table_name(&name);
+    let temporary = Catalog::temp_qualified(&name.to_ascii_lowercase()).is_some()
+        || (Catalog::main_qualified(&name.to_ascii_lowercase()).is_none()
+            && cat.temp.tables.contains_key(&old_key));
+    let mut table = cat.get_table(&name)?.clone();
     let mut new_key = old_key.clone();
     match action {
         AlterTableAction::RenameTo(name) => {
             new_key = identifier(&name, "table")?;
-            if new_key != old_key && cat.tables.contains_key(&new_key) {
+            let exists = if temporary {
+                cat.temp.tables.contains_key(&new_key)
+            } else {
+                cat.tables.contains_key(&new_key)
+            };
+            if new_key != old_key && exists {
                 return Err(Error::new(format!("table '{new_key}' already exists")));
             }
             let renames = table
@@ -213,14 +221,25 @@ pub(crate) fn alter_table(
         AlterTableAction::AddConstraint(_) | AlterTableAction::DropConstraint(_) => {}
     }
     table.rebuild_indexes()?;
-    if new_key != old_key {
-        cat.tables.remove(&old_key);
-        if let Some(counter) = cat.autoincrement.remove(&old_key) {
-            cat.autoincrement.insert(new_key.clone(), counter);
+    if temporary {
+        if new_key != old_key {
+            cat.temp.tables.remove(&old_key);
+            if let Some(counter) = cat.temp.autoincrement.remove(&old_key) {
+                cat.temp.autoincrement.insert(new_key.clone(), counter);
+            }
         }
+        cat.temp.tables.insert(new_key, table);
+        crate::constraints::alter_metadata(cat, &old_key, &metadata_action, true)?;
+    } else {
+        if new_key != old_key {
+            cat.tables.remove(&old_key);
+            if let Some(counter) = cat.autoincrement.remove(&old_key) {
+                cat.autoincrement.insert(new_key.clone(), counter);
+            }
+        }
+        cat.tables.insert(new_key, table);
+        crate::constraints::alter_metadata(cat, &old_key, &metadata_action, false)?;
     }
-    cat.tables.insert(new_key, table);
-    crate::constraints::alter_metadata(cat, &old_key, &metadata_action)?;
     *target = staged;
     Ok(QueryResult::command("ALTER TABLE"))
 }
@@ -235,35 +254,64 @@ pub(crate) fn drop_index(
     let name = identifier(&name, "index")?;
     let candidates = match table {
         Some(table_name) => {
-            let table_name = identifier(&table_name, "table")?;
+            let temporary = Catalog::temp_qualified(&table_name.to_ascii_lowercase()).is_some()
+                || (Catalog::main_qualified(&table_name.to_ascii_lowercase()).is_none()
+                    && cat.temp.tables.contains_key(&Catalog::bare_table_name(&table_name)));
             let table = cat.get_table(&table_name)?;
             table
                 .indexes
                 .keys()
                 .find(|index_name| index_name.eq_ignore_ascii_case(&name))
-                .map(|index_name| vec![(table_name, index_name.clone())])
+                .map(|index_name| {
+                    vec![(
+                        Catalog::bare_table_name(&table_name),
+                        index_name.clone(),
+                        temporary,
+                    )]
+                })
                 .unwrap_or_default()
         }
-        None => cat
-            .tables
-            .iter()
-            .flat_map(|(table_name, table)| {
-                table
-                    .indexes
-                    .keys()
-                    .filter(|index_name| index_name.eq_ignore_ascii_case(&name))
-                    .map(|index_name| (table_name.clone(), index_name.clone()))
-            })
-            .collect::<Vec<_>>(),
+        None => {
+            let mut out = Vec::new();
+            for (table_name, table) in &cat.tables {
+                for index_name in table.indexes.keys() {
+                    if index_name.eq_ignore_ascii_case(&name) {
+                        out.push((table_name.clone(), index_name.clone(), false));
+                    }
+                }
+            }
+            for (table_name, table) in &cat.temp.tables {
+                for index_name in table.indexes.keys() {
+                    if index_name.eq_ignore_ascii_case(&name) {
+                        out.push((table_name.clone(), index_name.clone(), true));
+                    }
+                }
+            }
+            out
+        }
     };
     match candidates.as_slice() {
         [] if if_exists => Ok(QueryResult::command("DROP INDEX")),
         [] => Err(Error::new(format!("no such index: {name}"))),
-        [(table_name, index_name)] => {
-            let mut table = cat.get_table(table_name)?.clone();
+        [(table_name, index_name, temporary)] => {
+            let mut table = if *temporary {
+                cat.temp.tables
+                    .get(table_name)
+                    .ok_or_else(|| Error::new(format!("no such table: {table_name}")))?
+                    .clone()
+            } else {
+                cat.tables
+                    .get(table_name)
+                    .ok_or_else(|| Error::new(format!("no such table: {table_name}")))?
+                    .clone()
+            };
             table.indexes.remove(index_name);
             table.rebuild_indexes()?;
-            cat.tables.insert(table_name.clone(), table);
+            if *temporary {
+                cat.temp.tables.insert(table_name.clone(), table);
+            } else {
+                cat.tables.insert(table_name.clone(), table);
+            }
             Ok(QueryResult::command("DROP INDEX"))
         }
         _ => Err(Error::new(format!(

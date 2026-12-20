@@ -153,6 +153,9 @@ impl<'a> Context<'a> {
             None => self.source.catalog().get_table(name),
         }
     }
+    pub(crate) fn local_table(&self, name: &str) -> Result<Option<&Table>> {
+        Ok(self.local(name)?.map(|local| &local.table))
+    }
     fn scan(&self, name: &str) -> Result<RowScan<'_>> {
         if let Some(local) = self.local(name)? {
             let rows = local
@@ -301,6 +304,49 @@ pub(crate) fn execute(
     Ok(QueryResult::Select {
         columns: output.columns,
         rows,
+    })
+}
+
+/// Build the joined source rows of an UPDATE ... FROM clause against one
+/// statement snapshot, returning column labels and a spilled relation.
+pub(crate) fn from_rows(
+    read: &dyn DiskRead,
+    from: &crate::ast::TableRef,
+    bindings: &Bindings<'_>,
+    limits: QueryLimits,
+    config: Config,
+) -> Result<(Vec<(String, String)>, Relation)> {
+    let context = Context {
+        source: read,
+        parent: bindings.disk_context(),
+        tables: BTreeMap::new(),
+        limits,
+        config,
+        depth: bindings.disk_context().map_or(0, |context| context.depth + 1),
+    };
+    let disk = Bindings::Disk {
+        bindings,
+        context: &context,
+    };
+    crate::query::with_catalog(read.catalog(), &disk, limits, |bound| {
+        let select = Select {
+            distinct: false,
+            projections: vec![crate::ast::SelectItem::Star],
+            from: Some(from.clone()),
+            where_clause: None,
+            group_by: Vec::new(),
+            having: None,
+            order_by: Vec::new(),
+            limit: None,
+            offset: None,
+        };
+        crate::query::schema(&Statement::Select(Box::new(select.clone())), bound)?;
+        let (rows, names) = source(&context, &select, bound)?;
+        let layout = names
+            .iter()
+            .map(|(table, column)| (table.to_string(), column.to_string()))
+            .collect();
+        Ok((layout, rows))
     })
 }
 
@@ -769,8 +815,8 @@ fn source(
         return Ok((out.finish()?, Vec::new()));
     };
     let table = context.table(&from.name)?;
-    let mut names =
-        crate::exec::column_names(from.alias.as_deref().unwrap_or(&from.name), &table.columns);
+    let label = crate::query::table_label(&from.name, &from.alias);
+    let mut names = crate::exec::column_names(&label, &table.columns);
     let mut out = builder(context.config, bindings)?;
     let mut budget = crate::query_limits::QueryBudget::new(context.limits);
     let mut count = 0usize;
@@ -779,7 +825,7 @@ fn source(
         context.scan(&from.name)?
     } else {
         let table = context.table(&from.name)?;
-        let label = from.alias.as_deref().unwrap_or(&from.name);
+        let label = &label;
         let access = plan::plan_access(
             context.source.catalog(),
             table,
@@ -801,7 +847,7 @@ fn source(
     let mut rows = out.finish()?;
     for join in &from.joins {
         let right = context.table(&join.table)?;
-        let right_label = join.alias.as_deref().unwrap_or(&join.table);
+        let right_label = crate::query::table_label(&join.table, &join.alias);
         let left_names = names.clone();
         let left_scope = Scope {
             entries: left_names
@@ -809,8 +855,8 @@ fn source(
                 .map(|(t, c)| (t.clone(), c.clone(), Value::Null))
                 .collect(),
         };
-        let on = crate::validate::join_condition(join, &left_scope, right, right_label)?;
-        names.extend(crate::exec::column_names(right_label, &right.columns));
+        let on = crate::validate::join_condition(join, &left_scope, right, &right_label)?;
+        names.extend(crate::exec::column_names(&right_label, &right.columns));
         // Planner join probe: equalities between left expressions and leading
         // indexed right columns choose an index prefix. The complete ON
         // predicate still decides every match, so candidates may be a superset.

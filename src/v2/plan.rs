@@ -71,12 +71,7 @@ pub(crate) fn index_definitions(catalog: &Catalog, table: &Table) -> Vec<IndexIn
             unique: index.unique,
         })
         .collect();
-    for constraint in catalog
-        .constraints
-        .get(&table.name.to_ascii_lowercase())
-        .into_iter()
-        .flatten()
-    {
+    for constraint in catalog.constraints_for_table(table).into_iter().flatten() {
         if let TableConstraint::PrimaryKey { columns } | TableConstraint::Unique { columns } =
             unwrap_constraint(constraint)
         {

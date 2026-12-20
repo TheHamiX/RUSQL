@@ -435,7 +435,7 @@ fn install_schema(tx: &mut Transaction, mut state: State, options: &Options) -> 
     let new_ids: HashSet<_> = state.identities.values().map(|i| i.id).collect();
     for (name, identity) in &tx.state.identities {
         if !new_ids.contains(&identity.id) {
-            for item in existing.scan(name)? {
+            for item in existing.scan_main(name)? {
                 let (rid, _) = item?;
                 tx.rows.remove(row_key(identity.id, RowId(rid)))?;
                 tx.rows.remove(vec![Value::Integer(8), number(rid)])?;
@@ -1179,7 +1179,7 @@ fn write_portable(snapshot: &Snapshot, file: &mut File) -> Result<()> {
     out.raw(&encoded[..encoded.len() - 16])?;
     let mut count = 0u64;
     for name in snapshot.state.catalog.tables.keys() {
-        for item in snapshot.scan(name)? {
+        for item in snapshot.scan_main(name)? {
             control.step(1)?;
             item?;
             count = count
@@ -1189,7 +1189,7 @@ fn write_portable(snapshot: &Snapshot, file: &mut File) -> Result<()> {
     }
     out.number(count)?;
     for (name, identity) in &snapshot.state.identities {
-        for item in snapshot.scan(name)? {
+        for item in snapshot.scan_main(name)? {
             control.step(1)?;
             let (rid, row) = item?;
             out.number(identity.id.0)?;
@@ -1277,7 +1277,7 @@ fn write_legacy(snapshot: &Snapshot, file: &mut File) -> Result<()> {
             let name = table
                 .take()
                 .ok_or_else(|| corrupt("invalid schema table"))?;
-            for item in snapshot.scan(&name)? {
+            for item in snapshot.scan_main(&name)? {
                 control.step(1)?;
                 let (_, row) = item?;
                 file.write_all(b"ROW").map_err(ioerr)?;

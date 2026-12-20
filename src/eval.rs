@@ -19,12 +19,33 @@ pub struct Scope {
     pub entries: Vec<(Rc<str>, Rc<str>, Value)>,
 }
 
+pub(crate) fn table_label_matches(label: &str, wanted: &str) -> bool {
+    if label.eq_ignore_ascii_case(wanted) {
+        return true;
+    }
+    if let Some((schema, table)) = wanted.split_once('.') {
+        if (schema.eq_ignore_ascii_case("temp") || schema.eq_ignore_ascii_case("main"))
+            && label.eq_ignore_ascii_case(table)
+        {
+            return true;
+        }
+    }
+    if let Some((schema, table)) = label.split_once('.') {
+        if (schema.eq_ignore_ascii_case("temp") || schema.eq_ignore_ascii_case("main"))
+            && table.eq_ignore_ascii_case(wanted)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 impl Scope {
     pub fn get(&self, table: Option<&str>, column: &str) -> Result<Value> {
         let mut found: Option<&Value> = None;
         for (label, name, value) in &self.entries {
             if name.eq_ignore_ascii_case(column)
-                && table.is_none_or(|wanted| label.eq_ignore_ascii_case(wanted))
+                && table.is_none_or(|wanted| table_label_matches(label, wanted))
                 && (table.is_some() || !label.eq_ignore_ascii_case("excluded"))
             {
                 if found.is_some() && table.is_none() {

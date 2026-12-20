@@ -317,6 +317,11 @@ impl Parser {
     }
 
     fn parse_create(&mut self) -> Result<Statement> {
+        let temporary = self.match_word("temp") || self.match_word("temporary");
+        if temporary {
+            self.expect_word("table")?;
+            return self.parse_create_table(true);
+        }
         if self.match_word("trigger") {
             return self.parse_create_trigger();
         }
@@ -351,57 +356,90 @@ impl Parser {
             });
         }
         if self.match_word("table") {
-            let if_not_exists = self.parse_if_not_exists()?;
-            let name = self.parse_ident()?;
-            self.expect_symbol(Sym::LParen)?;
-            let mut columns = Vec::new();
-            let mut constraints = Vec::new();
-            loop {
-                if self.starts_table_constraint() {
-                    constraints.push(self.parse_table_constraint()?);
-                } else {
-                    let (column, extra) = self.parse_constrained_column()?;
-                    columns.push(column);
-                    constraints.extend(extra);
-                }
-                if !self.match_symbol(Sym::Comma) {
-                    break;
-                }
+            return self.parse_create_table(false);
+        }
+        let unique = self.match_word("unique");
+        self.expect_word("index")?;
+        let if_not_exists = self.parse_if_not_exists()?;
+        let name = self.parse_ident()?;
+        self.expect_word("on")?;
+        let table = self.parse_table_name()?;
+        self.expect_symbol(Sym::LParen)?;
+        let mut columns = vec![self.parse_ident()?];
+        while self.match_symbol(Sym::Comma) {
+            columns.push(self.parse_ident()?);
+        }
+        self.expect_symbol(Sym::RParen)?;
+        Ok(Statement::CreateIndex {
+            name,
+            table,
+            columns,
+            unique,
+            if_not_exists,
+        })
+    }
+
+    fn create_table_name(&self, name: String, temporary: bool) -> Result<(String, bool)> {
+        let Some((schema, table)) = name.split_once('.') else {
+            return Ok((name, temporary));
+        };
+        if schema.eq_ignore_ascii_case("temp") {
+            return Ok((table.to_string(), true));
+        }
+        if schema.eq_ignore_ascii_case("main") {
+            if temporary {
+                return Err(Error::new("TEMP table cannot be created in main"));
             }
-            self.expect_symbol(Sym::RParen)?;
-            if constraints.is_empty() {
-                Ok(Statement::CreateTable {
-                    name,
-                    if_not_exists,
-                    columns,
-                })
-            } else {
-                Ok(Statement::CreateConstrainedTable {
-                    name,
-                    if_not_exists,
-                    columns,
-                    constraints,
-                })
-            }
-        } else {
-            let unique = self.match_word("unique");
-            self.expect_word("index")?;
-            let if_not_exists = self.parse_if_not_exists()?;
-            let name = self.parse_ident()?;
-            self.expect_word("on")?;
-            let table = self.parse_table_name()?;
-            self.expect_symbol(Sym::LParen)?;
-            let mut columns = vec![self.parse_ident()?];
-            while self.match_symbol(Sym::Comma) {
-                columns.push(self.parse_ident()?);
-            }
-            self.expect_symbol(Sym::RParen)?;
-            Ok(Statement::CreateIndex {
+            return Ok((table.to_string(), false));
+        }
+        Err(Error::new(format!(
+            "cannot create a table in database '{schema}'"
+        )))
+    }
+
+    fn parse_create_table(&mut self, temporary: bool) -> Result<Statement> {
+        let if_not_exists = self.parse_if_not_exists()?;
+        let raw_name = self.parse_table_name()?;
+        let (name, temporary) = self.create_table_name(raw_name, temporary)?;
+        if self.match_word("as") {
+            let query = Box::new(self.nested(Self::parse_query)?);
+            return Ok(Statement::CreateTableAs {
                 name,
-                table,
-                columns,
-                unique,
                 if_not_exists,
+                temporary,
+                query,
+            });
+        }
+        self.expect_symbol(Sym::LParen)?;
+        let mut columns = Vec::new();
+        let mut constraints = Vec::new();
+        loop {
+            if self.starts_table_constraint() {
+                constraints.push(self.parse_table_constraint()?);
+            } else {
+                let (column, extra) = self.parse_constrained_column()?;
+                columns.push(column);
+                constraints.extend(extra);
+            }
+            if !self.match_symbol(Sym::Comma) {
+                break;
+            }
+        }
+        self.expect_symbol(Sym::RParen)?;
+        if constraints.is_empty() {
+            Ok(Statement::CreateTable {
+                name,
+                if_not_exists,
+                columns,
+                temporary,
+            })
+        } else {
+            Ok(Statement::CreateConstrainedTable {
+                name,
+                if_not_exists,
+                columns,
+                constraints,
+                temporary,
             })
         }
     }
@@ -683,14 +721,18 @@ impl Parser {
         } else {
             false
         };
-        let name = self.parse_ident()?;
+        let name = if trigger || view {
+            self.parse_ident()?
+        } else {
+            self.parse_table_name()?
+        };
         if trigger {
             Ok(Statement::DropTrigger { name, if_exists })
         } else if view {
             Ok(Statement::DropView { name, if_exists })
         } else if index {
             let table = if self.match_word("on") {
-                Some(self.parse_ident()?)
+                Some(self.parse_table_name()?)
             } else {
                 None
             };
@@ -706,7 +748,7 @@ impl Parser {
 
     fn parse_alter(&mut self) -> Result<Statement> {
         self.expect_word("table")?;
-        let name = self.parse_ident()?;
+        let name = self.parse_table_name()?;
         let action = if self.match_word("rename") {
             if self.match_word("to") {
                 AlterTableAction::RenameTo(self.parse_ident()?)
@@ -952,6 +994,7 @@ impl Parser {
 
     fn parse_update(&mut self) -> Result<Statement> {
         let table = self.parse_table_name()?;
+        let alias = self.parse_optional_alias()?;
         self.expect_word("set")?;
         let mut assignments: Vec<(String, Expr)> = Vec::new();
         loop {
@@ -966,6 +1009,16 @@ impl Parser {
                 break;
             }
         }
+        let mut from = None;
+        let mut derived = Vec::new();
+        if self.match_word("from") {
+            self.derived.push(Vec::new());
+            let parsed = self.parse_table_ref();
+            let ctes = self.derived.pop().expect("UPDATE derived frame exists");
+            let parsed = parsed?;
+            from = Some(parsed);
+            derived = ctes;
+        }
         let where_clause = if self.match_word("where") {
             Some(self.parse_expr()?)
         } else {
@@ -973,14 +1026,24 @@ impl Parser {
         };
         let (order_by, limit, offset) = self.parse_select_tail()?;
         let returning = self.parse_returning()?;
-        Ok(Statement::Update {
+        let update = Statement::Update {
             table,
+            alias,
             assignments,
+            from,
             where_clause,
             order_by,
             limit,
             offset,
             returning,
+        };
+        Ok(if derived.is_empty() {
+            update
+        } else {
+            Statement::With {
+                ctes: derived,
+                body: Box::new(update),
+            }
         })
     }
 
@@ -1235,6 +1298,19 @@ impl Parser {
     fn parse_select_item(&mut self) -> Result<SelectItem> {
         if self.match_symbol(Sym::Star) {
             return Ok(SelectItem::Star);
+        }
+        if matches!(self.peek(), Token::Word(_) | Token::QuotedIdent(_))
+            && matches!(self.peek_n(1), Some(Token::Symbol(Sym::Dot)))
+            && matches!(self.peek_n(2), Some(Token::Word(_) | Token::QuotedIdent(_)))
+            && matches!(self.peek_n(3), Some(Token::Symbol(Sym::Dot)))
+            && matches!(self.peek_n(4), Some(Token::Symbol(Sym::Star)))
+        {
+            let schema = self.parse_ident()?;
+            self.expect_symbol(Sym::Dot)?;
+            let table = self.parse_ident()?;
+            self.expect_symbol(Sym::Dot)?;
+            self.expect_symbol(Sym::Star)?;
+            return Ok(SelectItem::QualifiedStar(format!("{schema}.{table}")));
         }
         if matches!(self.peek(), Token::Word(_) | Token::QuotedIdent(_))
             && matches!(self.peek_n(1), Some(Token::Symbol(Sym::Dot)))

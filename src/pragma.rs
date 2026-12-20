@@ -145,7 +145,7 @@ pub(crate) fn rows(
     let rows = match name {
         "table_info" => {
             let table = table_argument(name, arg)?;
-            match cat.tables.get(&table.to_ascii_lowercase()) {
+            match cat.get_table(&table).ok() {
                 Some(table) => table
                     .columns
                     .iter()
@@ -166,7 +166,7 @@ pub(crate) fn rows(
         }
         "table_xinfo" => {
             let table = table_argument(name, arg)?;
-            match cat.tables.get(&table.to_ascii_lowercase()) {
+            match cat.get_table(&table).ok() {
                 Some(table) => table
                     .columns
                     .iter()
@@ -198,6 +198,16 @@ pub(crate) fn rows(
                     Value::Integer(0),
                 ]);
             }
+            for table in cat.temp.tables.values() {
+                rows.push(vec![
+                    Value::Text("temp".into()),
+                    Value::Text(table.name.clone()),
+                    Value::Text("table".into()),
+                    Value::Integer(table.columns.len() as i64),
+                    Value::Integer(0),
+                    Value::Integer(0),
+                ]);
+            }
             for view in cat.views.values() {
                 rows.push(vec![
                     Value::Text("main".into()),
@@ -213,7 +223,7 @@ pub(crate) fn rows(
         }
         "index_list" => {
             let table = table_argument(name, arg)?;
-            match cat.tables.get(&table.to_ascii_lowercase()) {
+            match cat.get_table(&table).ok() {
                 Some(table) => table
                     .indexes
                     .values()
@@ -234,7 +244,7 @@ pub(crate) fn rows(
         "index_info" => {
             let wanted = index_argument(name, arg)?;
             let mut rows = Vec::new();
-            'outer: for table in cat.tables.values() {
+            'outer: for table in cat.tables.values().chain(cat.temp.tables.values()) {
                 for index in table.indexes.values() {
                     if index.name.eq_ignore_ascii_case(wanted) {
                         for (seqno, column) in index.columns.iter().enumerate() {
@@ -258,7 +268,7 @@ pub(crate) fn rows(
         "foreign_key_list" => {
             let table = table_argument(name, arg)?;
             let mut rows = Vec::new();
-            if let Some(constraints) = cat.constraints.get(&table.to_ascii_lowercase()) {
+            if let Some(constraints) = cat.constraints_for(&table) {
                 let mut id = 0i64;
                 for raw in constraints {
                     let TableConstraint::ForeignKey {
@@ -273,8 +283,8 @@ pub(crate) fn rows(
                     };
                     for (seq, column) in columns.iter().enumerate() {
                         let target = referenced_columns.get(seq).cloned().or_else(|| {
-                            cat.tables
-                                .get(&referenced_table.to_ascii_lowercase())
+                            cat.get_table(&referenced_table)
+                                .ok()
                                 .and_then(|table| {
                                     table
                                         .columns

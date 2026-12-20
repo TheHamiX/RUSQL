@@ -17,6 +17,7 @@ use crate::{
 };
 use std::{
     path::Path,
+    rc::Rc,
     sync::{Arc, Mutex},
 };
 
@@ -85,7 +86,8 @@ fn decode_row(b: &[u8]) -> crate::Result<Row> {
 /// primary key expose that key; other tables fall back to the internal row
 /// identifier.
 fn inserted_rowid(tx: &Transaction, table: &str, internal: u64) -> i64 {
-    let Some(identity) = tx.state.identities.get(&table.to_ascii_lowercase()) else {
+    let table = Catalog::bare_table_name(table);
+    let Some(identity) = tx.state.identities.get(&table) else {
         return internal as i64;
     };
     let Some(definition) = tx.state.catalog.get_table(table).ok() else {
@@ -143,9 +145,10 @@ impl Snapshot {
         self.state.schema_version
     }
     pub fn table_id(&self, name: &str) -> Result<TableId> {
+        let key = Catalog::bare_table_name(name);
         self.state
             .identities
-            .get(&name.to_ascii_lowercase())
+            .get(&key)
             .map(|i| i.id)
             .ok_or_else(|| Error::new(ErrorKind::Sql, "no such table"))
     }
@@ -156,7 +159,7 @@ impl Snapshot {
             .ok_or_else(|| Error::new(ErrorKind::Sql, "no such column"))?;
         self.state
             .identities
-            .get(&table.to_ascii_lowercase())
+            .get(&Catalog::bare_table_name(table))
             .and_then(|identity| identity.columns.get(position))
             .copied()
             .ok_or_else(|| Error::new(ErrorKind::Corruption, "missing column identity"))
@@ -352,9 +355,13 @@ impl DiskRead for Snapshot {
         columns: &[String],
         wanted: &[Value],
     ) -> crate::Result<Option<disk_query::RowScan<'_>>> {
-        if name.contains('.') || columns.len() != wanted.len() {
+        if self.temp_table(name).is_some()
+            || (name.contains('.') && Catalog::main_qualified(name).is_none())
+            || columns.len() != wanted.len()
+        {
             return Ok(None);
         }
+        let lookup = Self::main_name(name);
         let table = self.state.catalog.get_table(name)?;
         let definitions = index_definitions(&self.state.catalog, table);
         let legacy = self
@@ -373,7 +380,7 @@ impl DiskRead for Snapshot {
         }) else {
             return Ok(None);
         };
-        let tid = table_id(&self.state, name)?;
+        let tid = table_id(&self.state, &lookup)?;
         if legacy {
             let positions = resolve_columns(&table.columns, columns)?;
             let mut prefix = legacy_index_key(tid, index, RowId(0), wanted);
@@ -449,7 +456,10 @@ impl DiskRead for Snapshot {
         lower: Option<&(Value, bool)>,
         upper: Option<&(Value, bool)>,
     ) -> crate::Result<Option<disk_query::RowScan<'_>>> {
-        if name.contains('.') || columns.len() != wanted.len() {
+        if self.temp_table(name).is_some()
+            || (name.contains('.') && Catalog::main_qualified(name).is_none())
+            || columns.len() != wanted.len()
+        {
             return Ok(None);
         }
         if self
@@ -461,6 +471,7 @@ impl DiskRead for Snapshot {
         {
             return Ok(None);
         }
+        let lookup = Self::main_name(name);
         let table = self.state.catalog.get_table(name)?;
         let definitions = index_definitions(&self.state.catalog, table);
         let Some((index, _candidate)) = definitions.iter().enumerate().find(|(_, candidate)| {
@@ -473,7 +484,7 @@ impl DiskRead for Snapshot {
         }) else {
             return Ok(None);
         };
-        let tid = table_id(&self.state, name)?;
+        let tid = table_id(&self.state, &lookup)?;
         let short_bounds = lower
             .is_none_or(|(v, _)| v.encode().len() <= super::plan::INLINE_KEY_BYTES)
             && upper.is_none_or(|(v, _)| v.encode().len() <= super::plan::INLINE_KEY_BYTES)
@@ -553,20 +564,30 @@ impl DiskRead for Snapshot {
     fn catalog(&self) -> &Catalog {
         &self.state.catalog
     }
-    fn scan(&self, name: &str) -> crate::Result<disk_query::RowScan<'_>> {
-        if name.contains('.') {
-            let key = name.to_ascii_lowercase();
-            let rows: Vec<Row> = self.state.catalog.get_table(&key)?.rows.clone();
-            return Ok(Box::new(
-                rows.into_iter()
-                    .enumerate()
-                    .map(|(i, row)| Ok((i as u64, row))),
-            ));
+    fn temp_table(&self, name: &str) -> Option<&Table> {
+        let key = name.to_ascii_lowercase();
+        if let Some((schema, table)) = key.split_once('.') {
+            if schema == "temp" {
+                return self.state.catalog.temp.tables.get(table);
+            }
+            return None;
         }
+        self.state.catalog.temp.tables.get(&key)
+    }
+    fn main_name(name: &str) -> String {
+        let key = name.to_ascii_lowercase();
+        if let Some(table) = key.strip_prefix("main.") {
+            table.to_string()
+        } else {
+            key
+        }
+    }
+    fn scan_main(&self, name: &str) -> crate::Result<disk_query::RowScan<'_>> {
+        let key = Self::main_name(name);
         let t = self
             .state
             .identities
-            .get(&name.to_ascii_lowercase())
+            .get(&key)
             .ok_or_else(|| sql_error(format!("no such table: {name}")))?
             .id;
         let (lo, hi) = row_bounds(t);
@@ -578,6 +599,29 @@ impl DiskRead for Snapshot {
             }
             Ok((id(&k[2])?, decode_row(&v)?))
         })))
+    }
+    fn scan(&self, name: &str) -> crate::Result<disk_query::RowScan<'_>> {
+        if let Some(table) = self.temp_table(name) {
+            let rows = table.rows.clone();
+            return Ok(Box::new(
+                rows.into_iter()
+                    .enumerate()
+                    .map(|(i, row)| Ok((i as u64, row))),
+            ));
+        }
+        let key = name.to_ascii_lowercase();
+        if let Some((schema, table)) = key.split_once('.') {
+            if schema == "main" {
+                return self.scan_main(table);
+            }
+            let rows: Vec<Row> = self.state.catalog.get_table(&key)?.rows.clone();
+            return Ok(Box::new(
+                rows.into_iter()
+                    .enumerate()
+                    .map(|(i, row)| Ok((i as u64, row))),
+            ));
+        }
+        self.scan_main(&key)
     }
 }
 pub struct Cursor {
@@ -626,6 +670,7 @@ struct Shared {
 pub struct Database {
     shared: Arc<Mutex<Shared>>,
     tx: Option<Transaction>,
+    temp: crate::catalog::TempCatalog,
     options: Options,
     spill: Config,
     connection: u64,
@@ -658,6 +703,7 @@ impl Database {
                 next_connection: 1,
             })),
             tx: None,
+            temp: crate::catalog::TempCatalog::default(),
             options,
             spill: Config::default(),
             connection: 1,
@@ -913,6 +959,7 @@ impl Database {
         Ok(Self {
             shared: self.shared.clone(),
             tx: None,
+            temp: crate::catalog::TempCatalog::default(),
             options: self.options.clone(),
             spill: self.spill,
             connection: g.next_connection,
@@ -959,7 +1006,18 @@ impl Database {
             .shared
             .lock()
             .map_err(|_| Error::new(ErrorKind::Sql, "coordinator poisoned"))?;
-        Self::load(g.store.snapshot(), self.options.clone(), self.spill)
+        let snapshot = Self::load(g.store.snapshot(), self.options.clone(), self.spill)?;
+        if self.temp.is_empty() {
+            return Ok(snapshot);
+        }
+        let mut state = (*snapshot.state).clone();
+        state.catalog.temp = self.temp.clone();
+        Ok(Snapshot {
+            state: Arc::new(state),
+            pages: snapshot.pages,
+            options: snapshot.options,
+            spill: snapshot.spill,
+        })
     }
     pub fn begin(&mut self) -> Result<()> {
         if self.tx.is_some() {
@@ -972,10 +1030,11 @@ impl Database {
         if g.writer.is_some() {
             return Err(Error::new(ErrorKind::Busy, "writer is active"));
         }
-        let state = Self::load(g.store.snapshot(), self.options.clone(), self.spill)?
+        let mut state = Self::load(g.store.snapshot(), self.options.clone(), self.spill)?
             .state
             .as_ref()
             .clone();
+        state.catalog.temp = self.temp.clone();
         let rows = g.store.begin()?;
         g.writer = Some(self.connection);
         self.tx = Some(Transaction {
@@ -1082,6 +1141,7 @@ impl Database {
             .tx
             .as_mut()
             .ok_or_else(|| Error::new(ErrorKind::Sql, "no active transaction"))?;
+        let temp = tx.state.catalog.temp.clone();
         let encoded = codec::checkpoint(&tx.state, 0, self.options.max_wal_payload_bytes)?;
         // Incremental commit: only rewrite the catalog checkpoint when the
         // schema/metadata state changed; row-only commits add just data pages.
@@ -1095,7 +1155,9 @@ impl Database {
             .map_err(|_| Error::new(ErrorKind::Sql, "coordinator poisoned"))?;
         let receipt = g.store.commit(tx.rows);
         g.writer = None;
-        Ok(receipt?)
+        let receipt = receipt?;
+        self.temp = temp;
+        Ok(receipt)
     }
     pub fn checkpoint(&self) -> Result<()> {
         if self.tx.is_some() {
@@ -1529,7 +1591,7 @@ fn autoincrement_base(
     }
     let mut base = 0i64;
     if definition.columns.get(ci).is_some_and(|c| c.autoincrement) {
-        for item in before.scan(table)? {
+        for item in before.scan_main(table)? {
             let (_, row) = item?;
             if let Some(Value::Integer(value)) = row.get(ci) {
                 base = base.max(*value);
@@ -1905,9 +1967,15 @@ fn mutate(
         _ => None,
     };
     if let Some(table) = target {
-        if table.contains('.') {
+        if table.contains('.')
+            && Catalog::main_qualified(table).is_none()
+            && Catalog::temp_qualified(table).is_none()
+        {
             return mutate_attached(tx, before, s, table, b, options, spill, depth);
         }
+    }
+    if statement_is_temporary(&tx.state.catalog, s) {
+        return execute_temporary(tx, before, s, b, options);
     }
     // Files written by the old hash-index layout are upgraded once before the
     // first write so index probes and index maintenance share one layout.
@@ -1925,10 +1993,11 @@ fn mutate(
             returning,
         } => {
             let definition = tx.state.catalog.get_table(table)?.clone();
-            let tid = table_id(&tx.state, table)?;
+            let table_key = definition.name.clone();
+            let tid = table_id(&tx.state, &table_key)?;
             let auto_col = definition.columns.iter().position(|c| c.autoincrement);
             let mut auto_base = match auto_col {
-                Some(ci) => autoincrement_base(tx, before, table, &definition, ci)?,
+                Some(ci) => autoincrement_base(tx, before, &table_key, &definition, ci)?,
                 None => 0,
             };
             let positions = if columns.is_empty() {
@@ -1984,7 +2053,7 @@ fn mutate(
                 }
                 match insert_disk_candidate(
                     tx,
-                    table,
+                    &table_key,
                     tid,
                     &definition,
                     &keys,
@@ -2019,7 +2088,7 @@ fn mutate(
                 }
             }
             if auto_col.is_some() {
-                store_autoincrement(tx, table, auto_base);
+                store_autoincrement(tx, &table_key, auto_base);
             }
             if let Some(error) = failure {
                 if b.partial_statement() && !b.rollback_transaction() {
@@ -2051,7 +2120,8 @@ fn mutate(
             returning,
         } => {
             let definition = tx.state.catalog.get_table(table)?.clone();
-            let tid = table_id(&tx.state, table)?;
+            let table_key = definition.name.clone();
+            let tid = table_id(&tx.state, &table_key)?;
             let positions = if columns.is_empty() {
                 (0..definition.columns.len()).collect()
             } else {
@@ -2066,7 +2136,7 @@ fn mutate(
             }
             let auto_col = definition.columns.iter().position(|c| c.autoincrement);
             let mut auto_base = match auto_col {
-                Some(ci) => autoincrement_base(tx, before, table, &definition, ci)?,
+                Some(ci) => autoincrement_base(tx, before, &table_key, &definition, ci)?,
                 None => 0,
             };
             let keys = crate::conflict::unique_keys(&tx.state.catalog, &definition)?;
@@ -2112,7 +2182,7 @@ fn mutate(
                 }
                 match insert_disk_candidate(
                     tx,
-                    table,
+                    &table_key,
                     tid,
                     &definition,
                     &keys,
@@ -2147,7 +2217,7 @@ fn mutate(
                 }
             }
             if auto_col.is_some() {
-                store_autoincrement(tx, table, auto_base);
+                store_autoincrement(tx, &table_key, auto_base);
             }
             if let Some(error) = failure {
                 if b.partial_statement() && !b.rollback_transaction() {
@@ -2172,7 +2242,9 @@ fn mutate(
         }
         Statement::Update {
             table,
+            alias,
             assignments,
+            from,
             where_clause,
             order_by,
             limit,
@@ -2180,31 +2252,70 @@ fn mutate(
             returning,
         } => {
             let definition = tx.state.catalog.get_table(table)?.clone();
-            let tid = table_id(&tx.state, table)?;
-            let layout = crate::validate::table_scope(&definition, &definition.name);
-            if let Some(e) = where_clause {
-                crate::validate::expression(e, &layout, false, b)?
+            let tid = table_id(&tx.state, &definition.name)?;
+            let label = alias.clone().unwrap_or_else(|| definition.name.clone());
+            let mut positions = Vec::with_capacity(assignments.len());
+            for (name, _) in assignments {
+                let position = definition
+                    .column_index(name)
+                    .ok_or_else(|| sql_error(format!("no such column: {name}")))?;
+                if positions.contains(&position) {
+                    return Err(sql_error("duplicate UPDATE column"));
+                }
+                positions.push(position);
             }
-            for order in order_by {
-                crate::validate::expression(&order.expr, &layout, false, b)?;
-            }
+            let target_scope = crate::validate::table_scope(&definition, &label);
             let (offset, limit) = mutation_slice(limit, offset, b)?;
-            let positions = assignments
-                .iter()
-                .map(|(n, e)| {
-                    crate::validate::expression(e, &layout, false, b)?;
-                    definition
-                        .column_index(n)
-                        .ok_or_else(|| sql_error(format!("no such column: {n}")))
-                })
-                .collect::<crate::Result<Vec<_>>>()?;
-            if positions
-                .iter()
-                .enumerate()
-                .any(|(i, p)| positions[..i].contains(p))
-            {
-                return Err(sql_error("duplicate UPDATE column"));
-            }
+            let from_layout = if let Some(from) = from {
+                let source =
+                    crate::validate::source_scope(&before.state.catalog, &Some(from.clone()), b)?;
+                let mut validation = target_scope.clone();
+                validation.entries.extend(source.entries);
+                if let Some(e) = where_clause {
+                    crate::validate::expression(e, &validation, false, b)?;
+                }
+                for order in order_by {
+                    crate::validate::expression(&order.expr, &validation, false, b)?;
+                }
+                for (_, expr) in assignments {
+                    crate::validate::expression(expr, &validation, false, b)?;
+                }
+                let base_label = crate::query::table_label(&from.name, &from.alias);
+                if base_label.eq_ignore_ascii_case(&label) {
+                    return Err(sql_error(format!(
+                        "duplicate table alias in UPDATE FROM: {base_label}"
+                    )));
+                }
+                let mut seen = vec![label.to_ascii_lowercase(), base_label.to_ascii_lowercase()];
+                for join in &from.joins {
+                    let join_label = crate::query::table_label(&join.table, &join.alias);
+                    if seen.iter().any(|name| name.eq_ignore_ascii_case(&join_label)) {
+                        return Err(sql_error(format!(
+                            "duplicate table alias in UPDATE FROM: {join_label}"
+                        )));
+                    }
+                    seen.push(join_label.to_ascii_lowercase());
+                }
+                let (layout, relation) =
+                    disk_query::from_rows(before, from, b, options.query_limits, spill)?;
+                let mut rows = Vec::new();
+                for item in relation.iter()? {
+                    b.step(1)?;
+                    rows.push(item?);
+                }
+                Some((layout, rows))
+            } else {
+                if let Some(e) = where_clause {
+                    crate::validate::expression(e, &target_scope, false, b)?;
+                }
+                for order in order_by {
+                    crate::validate::expression(&order.expr, &target_scope, false, b)?;
+                }
+                for (_, expr) in assignments {
+                    crate::validate::expression(expr, &target_scope, false, b)?;
+                }
+                None
+            };
             let returning_plan = if returning.is_empty() {
                 None
             } else {
@@ -2216,27 +2327,86 @@ fn mutate(
             };
             let mut returned_rows = Vec::new();
             let mut output_bytes = 0usize;
-            let mut matched = Vec::new();
-            for old in mutation_rows(before, &definition, table, where_clause, b)? {
-                b.step(1)?;
-                let (rid, old) = old?;
-                let scope = scope(&definition, &old);
-                if !where_clause
-                    .as_ref()
-                    .map(|e| eval_expr_bound(e, &scope, None, b).and_then(|v| sql_truthy(&v)))
-                    .transpose()?
-                    .unwrap_or(true)
-                {
-                    continue;
+            let mut matched: Vec<(Vec<Value>, u64, Row, Option<crate::eval::Scope>)> = Vec::new();
+            if let Some((layout, source_rows)) = from_layout {
+                for item in mutation_rows(before, &definition, table, &None, b)? {
+                    b.step(1)?;
+                    let (rid, old) = item?;
+                    let target_row = labeled_scope(&definition, &old, &label);
+                    let mut chosen = None;
+                    for source_row in &source_rows {
+                        let source_scope = crate::eval::Scope {
+                            entries: layout
+                                .iter()
+                                .zip(source_row)
+                                .map(|((source_table, source_column), value)| {
+                                    (
+                                        Rc::from(source_table.as_str()),
+                                        Rc::from(source_column.as_str()),
+                                        value.clone(),
+                                    )
+                                })
+                                .collect(),
+                        };
+                        let mut combined = target_row.clone();
+                        combined.entries.extend(source_scope.entries);
+                        let keep = where_clause
+                            .as_ref()
+                            .map(|e| {
+                                eval_expr_bound(e, &combined, None, b)
+                                    .and_then(|v| sql_truthy(&v))
+                            })
+                            .transpose()?
+                            .unwrap_or(true);
+                        if keep {
+                            chosen = Some(combined);
+                            break;
+                        }
+                    }
+                    let Some(scope) = chosen else {
+                        continue;
+                    };
+                    let mut keys = Vec::with_capacity(order_by.len());
+                    for order in order_by {
+                        keys.push(eval_expr_bound(&order.expr, &scope, None, b)?);
+                    }
+                    matched.push((keys, rid, old, Some(scope)));
                 }
-                let mut keys = Vec::with_capacity(order_by.len());
-                for order in order_by {
-                    keys.push(eval_expr_bound(&order.expr, &scope, None, b)?);
+            } else {
+                for item in mutation_rows(before, &definition, table, where_clause, b)? {
+                    b.step(1)?;
+                    let (rid, old) = item?;
+                    let scope = labeled_scope(&definition, &old, &label);
+                    if !where_clause
+                        .as_ref()
+                        .map(|e| eval_expr_bound(e, &scope, None, b).and_then(|v| sql_truthy(&v)))
+                        .transpose()?
+                        .unwrap_or(true)
+                    {
+                        continue;
+                    }
+                    let mut keys = Vec::with_capacity(order_by.len());
+                    for order in order_by {
+                        keys.push(eval_expr_bound(&order.expr, &scope, None, b)?);
+                    }
+                    matched.push((keys, rid, old, None));
                 }
-                matched.push((keys, rid, old));
             }
-            for (_, rid, old) in mutation_order(matched, order_by, offset, limit) {
-                let scope = scope(&definition, &old);
+            if !order_by.is_empty() {
+                matched.sort_by(|a, b| {
+                    for (index, order) in order_by.iter().enumerate() {
+                        let cmp = a.0[index].cmp(&b.0[index]);
+                        if cmp != std::cmp::Ordering::Equal {
+                            return if order.desc { cmp.reverse() } else { cmp };
+                        }
+                    }
+                    std::cmp::Ordering::Equal
+                });
+            }
+            let chosen: Vec<_> = matched.into_iter().skip(offset).take(limit).collect();
+            for (_, rid, old, chosen_scope) in chosen {
+                let scope = chosen_scope
+                    .unwrap_or_else(|| labeled_scope(&definition, &old, &label));
                 let old_row = old.clone();
                 let mut row = old;
                 for ((_, e), &i) in assignments.iter().zip(&positions) {
@@ -2311,7 +2481,7 @@ fn mutate(
             returning,
         } => {
             let definition = tx.state.catalog.get_table(table)?.clone();
-            let tid = table_id(&tx.state, table)?;
+            let tid = table_id(&tx.state, &definition.name)?;
             let layout = crate::validate::table_scope(&definition, &definition.name);
             if let Some(e) = where_clause {
                 crate::validate::expression(e, &layout, false, b)?
@@ -2405,10 +2575,287 @@ fn mutate(
                 }
             }
         }
+        Statement::CreateTableAs {
+            name,
+            if_not_exists,
+            query,
+            ..
+        } => {
+            return create_table_as_disk(
+                tx,
+                before,
+                name,
+                *if_not_exists,
+                query,
+                b,
+                options,
+                spill,
+            );
+        }
         _ => return schema_change(tx, before, s, b, options, spill),
     };
     cascade(tx, before, b, options, spill)?;
     Ok(result)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_table_as_disk(
+    tx: &mut Transaction,
+    before: &Snapshot,
+    name: &str,
+    if_not_exists: bool,
+    query: &Statement,
+    b: &Bindings<'_>,
+    options: &Options,
+    spill: Config,
+) -> crate::Result<QueryResult> {
+    let key = Catalog::bare_table_name(name);
+    if tx.state.catalog.tables.contains_key(&key) {
+        if if_not_exists {
+            return Ok(QueryResult::command("CREATE TABLE"));
+        }
+        return Err(sql_error(format!("table '{name}' already exists")));
+    }
+    if tx.state.catalog.views.contains_key(&key) {
+        return Err(sql_error(format!("view '{name}' already exists")));
+    }
+    if !crate::query::is_read(query) {
+        return Err(sql_error("CREATE TABLE AS requires a read query"));
+    }
+    let disk_query::DiskQuery {
+        columns,
+        rows: relation_rows,
+    } = disk_query::relation(before, query, b, options.query_limits, spill)?;
+    if columns.is_empty() {
+        return Err(sql_error("CREATE TABLE AS needs at least one column"));
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut names = Vec::with_capacity(columns.len());
+    for column in &columns {
+        let lower = column.to_ascii_lowercase();
+        if lower.is_empty() {
+            return Err(sql_error("column name cannot be empty"));
+        }
+        if !seen.insert(lower.clone()) {
+            return Err(sql_error(format!("duplicate column name: {column}")));
+        }
+        names.push(lower);
+    }
+    let static_types = crate::exec::ctas_static_types(&before.state.catalog, query, b, columns.len());
+    let complete = static_types.as_ref().is_some_and(|types| {
+        types.len() == columns.len() && types.iter().all(|ty| ty.is_some())
+    });
+    let mut collected: Option<Vec<Row>> = None;
+    let mut types = Vec::with_capacity(columns.len());
+    if complete {
+        for ty in static_types.expect("complete types") {
+            types.push(ty.expect("static type"));
+        }
+    } else {
+        let mut rows = Vec::new();
+        let mut bytes = 0usize;
+        for item in relation_rows.iter()? {
+            b.step(1)?;
+            let row = item?;
+            b.execution_limits()
+                .check_rows(rows.len().saturating_add(1), "output")?;
+            b.execution_limits().charge_bytes(
+                &mut bytes,
+                crate::query::batch::row_bytes(&row),
+                "output",
+            )?;
+            rows.push(row);
+        }
+        for index in 0..columns.len() {
+            let ty = static_types
+                .as_ref()
+                .and_then(|types| types.get(index).copied().flatten())
+                .or_else(|| crate::exec::ctas_row_type(&rows, index))
+                .unwrap_or(crate::value::DataType::Text);
+            types.push(ty);
+        }
+        for row in &mut rows {
+            for (index, value) in row.iter_mut().enumerate() {
+                *value = value.coerce_to(types[index])?;
+            }
+        }
+        collected = Some(rows);
+    }
+    let defs: Vec<ColumnDef> = names
+        .iter()
+        .zip(types.iter())
+        .map(|(name, data_type)| ColumnDef {
+            name: name.clone(),
+            data_type: *data_type,
+            not_null: false,
+            primary_key: false,
+            unique: false,
+            default: None,
+            autoincrement: false,
+        })
+        .collect();
+    let tid = TableId(next(&mut tx.state.next_table)?);
+    let mut column_ids = Vec::with_capacity(defs.len());
+    for _ in &defs {
+        column_ids.push(ColumnId(next(&mut tx.state.next_column)?));
+    }
+    let mut table = Table {
+        name: key.clone(),
+        columns: defs,
+        rows: Vec::new(),
+        indexes: std::collections::BTreeMap::new(),
+    };
+    table.rebuild_indexes()?;
+    tx.state.catalog.tables.insert(key.clone(), table);
+    tx.state.identities.insert(
+        key.clone(),
+        Identity {
+            id: tid,
+            columns: column_ids,
+            rows: Vec::new(),
+        },
+    );
+    if let Some(rows) = collected {
+        for row in rows {
+            let rid = RowId(next(&mut tx.state.next_row)?);
+            put_row(tx, tid, rid, &row, options)?;
+        }
+    } else {
+        let mut bytes = 0usize;
+        let mut count = 0usize;
+        for item in relation_rows.iter()? {
+            b.step(1)?;
+            let mut row = item?;
+            b.execution_limits()
+                .check_rows(count.saturating_add(1), "output")?;
+            b.execution_limits().charge_bytes(
+                &mut bytes,
+                crate::query::batch::row_bytes(&row),
+                "output",
+            )?;
+            for (index, value) in row.iter_mut().enumerate() {
+                *value = value.coerce_to(types[index])?;
+            }
+            let rid = RowId(next(&mut tx.state.next_row)?);
+            put_row(tx, tid, rid, &row, options)?;
+            count += 1;
+        }
+    }
+    tx.state.schema_version = tx
+        .state
+        .schema_version
+        .checked_add(1)
+        .ok_or_else(|| sql_error("schema version exhausted"))?;
+    super::write_batch::sync_views(&tx.state.catalog, &mut tx.state.metadata)
+        .map_err(sql_error)?;
+    super::write_batch::sync_triggers(&tx.state.catalog, &mut tx.state.metadata)
+        .map_err(sql_error)?;
+    super::write_batch::sync_attached(&tx.state.catalog, &mut tx.state.metadata)
+        .map_err(sql_error)?;
+    rebuild_indexes(tx, options, spill, b)?;
+    let after = view(tx, options, spill);
+    validate(&after, b, spill, false).map_err(sql_error)?;
+    Ok(QueryResult::command("CREATE TABLE"))
+}
+
+fn statement_is_temporary(catalog: &Catalog, statement: &Statement) -> bool {
+    match statement {
+        Statement::CreateTable {
+            name, temporary, ..
+        }
+        | Statement::CreateConstrainedTable {
+            name, temporary, ..
+        }
+        | Statement::CreateTableAs {
+            name, temporary, ..
+        } => *temporary || Catalog::temp_qualified(name).is_some(),
+        Statement::DropTable { name, .. } | Statement::AlterTable { name, .. } => {
+            let key = name.to_ascii_lowercase();
+            Catalog::temp_qualified(&key).is_some()
+                || (Catalog::main_qualified(&key).is_none()
+                    && catalog
+                        .temp
+                        .tables
+                        .contains_key(&Catalog::bare_table_name(&key)))
+        }
+        Statement::CreateIndex { table, .. } => {
+            let key = table.to_ascii_lowercase();
+            Catalog::temp_qualified(&key).is_some()
+                || (Catalog::main_qualified(&key).is_none()
+                    && catalog
+                        .temp
+                        .tables
+                        .contains_key(&Catalog::bare_table_name(&key)))
+        }
+        Statement::DropIndex { name, table, .. } => {
+            if let Some(table) = table {
+                let key = table.to_ascii_lowercase();
+                Catalog::temp_qualified(&key).is_some()
+                    || (Catalog::main_qualified(&key).is_none()
+                        && catalog
+                            .temp
+                            .tables
+                            .contains_key(&Catalog::bare_table_name(&key)))
+            } else {
+                let key = name.to_ascii_lowercase();
+                catalog.temp.tables.values().any(|table| {
+                    table
+                        .indexes
+                        .keys()
+                        .any(|index| index.eq_ignore_ascii_case(&key))
+                })
+            }
+        }
+        Statement::Insert { table, .. }
+        | Statement::InsertSelect { table, .. }
+        | Statement::Update { table, .. }
+        | Statement::Delete { table, .. } => {
+            let key = table.to_ascii_lowercase();
+            Catalog::temp_qualified(&key).is_some()
+                || (Catalog::main_qualified(&key).is_none()
+                    && catalog
+                        .temp
+                        .tables
+                        .contains_key(&Catalog::bare_table_name(&key)))
+        }
+        _ => false,
+    }
+}
+
+fn execute_temporary(
+    tx: &mut Transaction,
+    before: &Snapshot,
+    statement: &Statement,
+    b: &Bindings<'_>,
+    options: &Options,
+) -> crate::Result<QueryResult> {
+    let mut working = tx.state.catalog.clone();
+    for (name, table) in working.tables.iter_mut() {
+        let mut rows = Vec::new();
+        for item in before.scan_main(name)? {
+            let (_, row) = item?;
+            rows.push(row);
+        }
+        table.rows = rows;
+        table.rebuild_indexes()?;
+    }
+    let snapshot = working.clone();
+    let resident = Bindings::Resident { bindings: b };
+    let result = crate::query::with_catalog(&snapshot, &resident, options.query_limits, |bound| {
+        crate::exec::execute_stmt_bound(&mut working, statement, bound, options.query_limits)
+    });
+    if result.is_ok() || b.partial_statement() {
+        tx.state.catalog.temp = working.temp;
+    }
+    result
+}
+
+fn labeled_scope(table: &Table, row: &Row, label: &str) -> crate::eval::Scope {
+    let mut scope = crate::validate::table_scope(table, label);
+    for (entry, value) in scope.entries.iter_mut().zip(row) {
+        entry.2 = value.clone();
+    }
+    scope
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2517,7 +2964,9 @@ fn mutate_attached(
             returning: returning.clone(),
         },
         Statement::Update {
+            alias,
             assignments,
+            from,
             where_clause,
             order_by,
             limit,
@@ -2526,7 +2975,9 @@ fn mutate_attached(
             ..
         } => Statement::Update {
             table: name.to_string(),
+            alias: alias.clone(),
             assignments: assignments.clone(),
+            from: from.clone(),
             where_clause: where_clause.clone(),
             order_by: order_by.clone(),
             limit: limit.clone(),
@@ -2578,7 +3029,7 @@ fn schema_change(
     // Update only schema identities; data IDs are never kept in an in-memory vector.
     match s {
         Statement::CreateTable { name, .. } | Statement::CreateConstrainedTable { name, .. } => {
-            let name = name.to_ascii_lowercase();
+            let name = Catalog::bare_table_name(name);
             if !tx.state.identities.contains_key(&name) {
                 let tid = TableId(next(&mut tx.state.next_table)?);
                 let mut ids = Vec::new();
@@ -2596,7 +3047,7 @@ fn schema_change(
             }
         }
         Statement::DropTable { name, .. } => {
-            let name = name.to_ascii_lowercase();
+            let name = Catalog::bare_table_name(name);
             tx.state.metadata.remove(&format!("autoinc:{name}"));
             if let Some(ids) = tx.state.identities.remove(&name) {
                 let (lo, hi) = row_bounds(ids.id);
@@ -2608,7 +3059,7 @@ fn schema_change(
             }
         }
         Statement::AlterTable { name, action } => {
-            let name = name.to_ascii_lowercase();
+            let name = Catalog::bare_table_name(name);
             match action {
                 AlterTableAction::RenameTo(new) => {
                     let ids = tx
@@ -2643,7 +3094,7 @@ fn schema_change(
                         .clone()
                         .unwrap_or(Value::Null);
                     let tid = table_id(&tx.state, &name)?;
-                    for row in before.scan(&name)? {
+                    for row in before.scan_main(&name)? {
                         b.step(1)?;
                         let (rid, mut row) = row?;
                         row.push(value.clone());
@@ -2667,7 +3118,7 @@ fn schema_change(
                         .columns
                         .remove(position);
                     let tid = table_id(&tx.state, &name)?;
-                    for row in before.scan(&name)? {
+                    for row in before.scan_main(&name)? {
                         b.step(1)?;
                         let (rid, mut row) = row?;
                         row.remove(position);
@@ -2771,7 +3222,7 @@ fn validate(source: &Snapshot, b: &Bindings<'_>, spill: Config, foreign: bool) -
             .iter()
             .map(|_| RelationBuilder::with_cancellation(spill, b.cancellation_token()))
             .collect::<crate::Result<Vec<_>>>()?;
-        for item in source.scan(name)? {
+        for item in source.scan_main(name)? {
             b.step(1)?;
             let (_, row) = item?;
             let mut local = table.clone();
@@ -2814,7 +3265,7 @@ fn validate(source: &Snapshot, b: &Bindings<'_>, spill: Config, foreign: bool) -
                             referenced_columns,
                         )?;
                         let mut found = false;
-                        for other in source.scan(referenced_table)? {
+                        for other in source.scan_main(referenced_table)? {
                             b.step(1)?;
                             if key(&other?.1, &parent) == child {
                                 found = true;
@@ -2893,7 +3344,7 @@ fn cascade(
                 let parent_positions =
                     parent_positions(&before.state.catalog, referenced_table, referenced_columns)?;
                 let parent_tid = table_id(&before.state, referenced_table)?;
-                for parent in before.scan(referenced_table)? {
+                for parent in before.scan_main(referenced_table)? {
                     b.step(1)?;
                     let (parent_id, old_parent) = parent?;
                     let old_key = key(&old_parent, &parent_positions);
@@ -2907,7 +3358,7 @@ fn cascade(
                     } else {
                         on_update
                     };
-                    for child in before.scan(child_name)? {
+                    for child in before.scan_main(child_name)? {
                         b.step(1)?;
                         let (child_id, old_child) = child?;
                         let old_child_key = key(&old_child, &child_positions);
@@ -3000,7 +3451,7 @@ fn cascade(
             changed = false;
             for name in definitions.keys() {
                 let tid = table_id(&before.state, name)?;
-                for old in before.scan(name)? {
+                for old in before.scan_main(name)? {
                     let (rid, _) = old?;
                     b.step(1)?;
                     if get_row(&current, tid, RowId(rid))? != get_row(&after, tid, RowId(rid))? {
@@ -3268,7 +3719,7 @@ fn rebuild_indexes(
     for (name, table) in &snapshot.state.catalog.tables {
         let t = table_id(&snapshot.state, name)?;
         let defs = index_definitions(&snapshot.state.catalog, table);
-        for item in snapshot.scan(name)? {
+        for item in snapshot.scan_main(name)? {
             b.step(1)?;
             let (rid, row) = item?;
             for (index, columns) in defs.iter().enumerate() {

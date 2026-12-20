@@ -49,12 +49,27 @@ pub struct TriggerDef {
 }
 
 #[derive(Debug, Clone, Default)]
+pub struct TempCatalog {
+    pub tables: BTreeMap<String, Table>,
+    pub constraints: BTreeMap<String, Vec<TableConstraint>>,
+    pub autoincrement: BTreeMap<String, i64>,
+}
+
+impl TempCatalog {
+    pub fn is_empty(&self) -> bool {
+        self.tables.is_empty() && self.constraints.is_empty() && self.autoincrement.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct Catalog {
     pub tables: BTreeMap<String, Table>,
     /// Table constraints are separate to preserve existing Table/ColumnDef literals.
     pub constraints: BTreeMap<String, Vec<TableConstraint>>,
     /// Last AUTOINCREMENT value handed out per table name.
     pub autoincrement: BTreeMap<String, i64>,
+    /// Connection-local temporary tables and their metadata; never serialized.
+    pub temp: TempCatalog,
     /// Named read-only views, stored as rendered query text.
     pub views: BTreeMap<String, ViewDef>,
     /// Row triggers keyed by lower-case name.
@@ -415,33 +430,110 @@ impl Table {
 }
 
 impl Catalog {
+    /// Bare table name for temp/main qualified references; attached names stay
+    /// qualified.
+    pub fn bare_table_name(name: &str) -> String {
+        let key = name.to_ascii_lowercase();
+        if let Some((schema, table)) = key.split_once('.') {
+            if schema == "temp" || schema == "main" {
+                return table.to_string();
+            }
+        }
+        key
+    }
+
+    /// Whether `name` resolves to a temporary table (explicit `temp.name` or
+    /// an unqualified name shadowed by a temp table).
+    pub fn constraint_entries(
+        &self,
+    ) -> Result<Vec<(String, bool, &Table, &Vec<TableConstraint>)>> {
+        let mut out = Vec::new();
+        for (name, constraints) in &self.constraints {
+            let table = self
+                .tables
+                .get(name)
+                .ok_or_else(|| Error::new(format!("no such table: {name}")))?;
+            out.push((name.clone(), false, table, constraints));
+        }
+        for (name, constraints) in &self.temp.constraints {
+            let table = self
+                .temp
+                .tables
+                .get(name)
+                .ok_or_else(|| Error::new(format!("no such table: {name}")))?;
+            out.push((name.clone(), true, table, constraints));
+        }
+        Ok(out)
+    }
+
+    pub fn table_is_temp(&self, name: &str) -> bool {
+        let key = name.to_ascii_lowercase();
+        if let Some((schema, table)) = key.split_once('.') {
+            return schema == "temp" && self.temp.tables.contains_key(table);
+        }
+        self.temp.tables.contains_key(&key)
+    }
+
+    pub fn temp_qualified(name: &str) -> Option<&str> {
+        let (schema, table) = name.split_once('.')?;
+        if schema.eq_ignore_ascii_case("temp") {
+            Some(table)
+        } else {
+            None
+        }
+    }
+
+    pub fn main_qualified(name: &str) -> Option<&str> {
+        let (schema, table) = name.split_once('.')?;
+        if schema.eq_ignore_ascii_case("main") {
+            Some(table)
+        } else {
+            None
+        }
+    }
+
     pub fn get_table(&self, name: &str) -> Result<&Table> {
         let key = name.to_ascii_lowercase();
         if let Some((schema, table)) = key.split_once('.') {
-            let attached = self
-                .attached
-                .get(schema)
-                .ok_or_else(|| Error::new(format!("no such table: {name}")))?;
-            return attached
-                .tables
-                .get(table)
-                .ok_or_else(|| Error::new(format!("no such table: {name}")));
+            let found = match schema {
+                "temp" => self.temp.tables.get(table),
+                "main" => self.tables.get(table),
+                _ => self
+                    .attached
+                    .get(schema)
+                    .ok_or_else(|| Error::new(format!("no such table: {name}")))?
+                    .tables
+                    .get(table),
+            };
+            return found.ok_or_else(|| Error::new(format!("no such table: {name}")));
         }
-        self.tables
+        self.temp
+            .tables
             .get(&key)
+            .or_else(|| self.tables.get(&key))
             .ok_or_else(|| Error::new(format!("no such table: {name}")))
     }
 
     pub fn get_table_mut(&mut self, name: &str) -> Result<&mut Table> {
         let key = name.to_ascii_lowercase();
         if let Some((schema, table)) = key.split_once('.') {
-            let attached = self
-                .attached
-                .get_mut(schema)
-                .ok_or_else(|| Error::new(format!("no such table: {name}")))?;
-            return attached
+            let found = match schema {
+                "temp" => self.temp.tables.get_mut(table),
+                "main" => self.tables.get_mut(table),
+                _ => self
+                    .attached
+                    .get_mut(schema)
+                    .ok_or_else(|| Error::new(format!("no such table: {name}")))?
+                    .tables
+                    .get_mut(table),
+            };
+            return found.ok_or_else(|| Error::new(format!("no such table: {name}")));
+        }
+        if self.temp.tables.contains_key(&key) {
+            return self
+                .temp
                 .tables
-                .get_mut(table)
+                .get_mut(&key)
                 .ok_or_else(|| Error::new(format!("no such table: {name}")));
         }
         self.tables
@@ -449,10 +541,115 @@ impl Catalog {
             .ok_or_else(|| Error::new(format!("no such table: {name}")))
     }
 
+    pub fn contains_table(&self, name: &str) -> bool {
+        self.get_table(name).is_ok()
+    }
+
+    pub fn constraints_for(&self, name: &str) -> Option<&Vec<TableConstraint>> {
+        let key = name.to_ascii_lowercase();
+        if let Some((schema, table)) = key.split_once('.') {
+            return match schema {
+                "temp" => self.temp.constraints.get(table),
+                "main" => self.constraints.get(table),
+                _ => self
+                    .attached
+                    .get(schema)
+                    .and_then(|catalog| catalog.constraints.get(table)),
+            };
+        }
+        if self.temp.tables.contains_key(&key) {
+            self.temp.constraints.get(&key)
+        } else {
+            self.constraints.get(&key)
+        }
+    }
+
+    /// Constraints belonging to `table`, using namespace resolution with a
+    /// pointer fallback for cloned descriptors.
+    pub fn constraints_for_table(&self, table: &Table) -> Option<&Vec<TableConstraint>> {
+        let key = table.name.to_ascii_lowercase();
+        if let Some(temp) = self.temp.tables.get(&key) {
+            if std::ptr::eq(temp, table) {
+                return self.temp.constraints.get(&key);
+            }
+        }
+        if let Some(main) = self.tables.get(&key) {
+            if std::ptr::eq(main, table) || !self.temp.tables.contains_key(&key) {
+                return self.constraints.get(&key);
+            }
+        }
+        self.temp.constraints.get(&key)
+    }
+
+    pub fn set_table_constraints(
+        &mut self,
+        name: &str,
+        temporary: bool,
+        constraints: Vec<TableConstraint>,
+    ) {
+        let key = Catalog::bare_table_name(name);
+        if temporary {
+            self.temp.constraints.insert(key, constraints);
+        } else {
+            self.constraints.insert(key, constraints);
+        }
+    }
+
+    pub fn remove_table_constraints(&mut self, name: &str) -> Option<Vec<TableConstraint>> {
+        let key = name.to_ascii_lowercase();
+        if key.starts_with("temp.") {
+            return self
+                .temp
+                .constraints
+                .remove(key.strip_prefix("temp.").unwrap());
+        }
+        if key.starts_with("main.") {
+            return self
+                .constraints
+                .remove(key.strip_prefix("main.").unwrap());
+        }
+        if self.temp.tables.contains_key(&key) {
+            self.temp.constraints.remove(&key)
+        } else {
+            self.constraints.remove(&key)
+        }
+    }
+
+    pub fn remove_table(&mut self, name: &str) -> Option<Table> {
+        let key = name.to_ascii_lowercase();
+        let (temporary, table_key) = if let Some((schema, table)) = key.split_once('.') {
+            match schema {
+                "temp" => (true, table.to_string()),
+                "main" => (false, table.to_string()),
+                _ => return None,
+            }
+        } else if self.temp.tables.contains_key(&key) {
+            (true, key.clone())
+        } else {
+            (false, key.clone())
+        };
+        let removed = if temporary {
+            self.temp.tables.remove(&table_key)
+        } else {
+            self.tables.remove(&table_key)
+        }?;
+        if temporary {
+            self.temp.constraints.remove(&table_key);
+            self.temp.autoincrement.remove(&table_key);
+        } else {
+            self.constraints.remove(&table_key);
+            self.autoincrement.remove(&table_key);
+        }
+        Some(removed)
+    }
+
     /// Reject writes to a read-only (paged, attached) database.
     pub fn ensure_writable(&self, name: &str) -> Result<()> {
         let key = name.to_ascii_lowercase();
         if let Some((schema, _)) = key.split_once('.') {
+            if schema == "temp" || schema == "main" {
+                return Ok(());
+            }
             if matches!(self.attached_files.get(schema), Some((_, false))) {
                 return Err(Error::new(format!(
                     "attached database {schema} is read-only"
@@ -465,23 +662,45 @@ impl Catalog {
     pub fn get_autoincrement(&self, table: &str) -> Option<i64> {
         let key = table.to_ascii_lowercase();
         if let Some((schema, name)) = key.split_once('.') {
-            return self
-                .attached
-                .get(schema)
-                .and_then(|catalog| catalog.autoincrement.get(name).copied());
+            return match schema {
+                "temp" => self.temp.autoincrement.get(name).copied(),
+                "main" => self.autoincrement.get(name).copied(),
+                _ => self
+                    .attached
+                    .get(schema)
+                    .and_then(|catalog| catalog.autoincrement.get(name).copied()),
+            };
         }
-        self.autoincrement.get(&key).copied()
+        if self.temp.tables.contains_key(&key) {
+            self.temp.autoincrement.get(&key).copied()
+        } else {
+            self.autoincrement.get(&key).copied()
+        }
     }
 
     pub fn set_autoincrement(&mut self, table: &str, value: i64) {
         let key = table.to_ascii_lowercase();
         if let Some((schema, name)) = key.split_once('.') {
-            if let Some(catalog) = self.attached.get_mut(schema) {
-                catalog.autoincrement.insert(name.to_string(), value);
+            match schema {
+                "temp" => {
+                    self.temp.autoincrement.insert(name.to_string(), value);
+                }
+                "main" => {
+                    self.autoincrement.insert(name.to_string(), value);
+                }
+                _ => {
+                    if let Some(catalog) = self.attached.get_mut(schema) {
+                        catalog.autoincrement.insert(name.to_string(), value);
+                    }
+                }
             }
             return;
         }
-        self.autoincrement.insert(key, value);
+        if self.temp.tables.contains_key(&key) {
+            self.temp.autoincrement.insert(key, value);
+        } else {
+            self.autoincrement.insert(key, value);
+        }
     }
 
     /// Save every writable attached catalog to its own file.

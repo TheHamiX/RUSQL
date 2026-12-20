@@ -235,18 +235,18 @@ pub(crate) fn source_scope(
     let Some(tr) = from else {
         return Ok(Scope::default());
     };
-    let label = tr.alias.as_deref().unwrap_or(&tr.name);
-    let mut scope = table_scope(crate::query::table(cat, bindings, &tr.name)?, label);
+    let label = crate::query::table_label(&tr.name, &tr.alias);
+    let mut scope = table_scope(crate::query::table(cat, bindings, &tr.name)?, &label);
     let mut labels = vec![label.to_ascii_lowercase()];
     for join in &tr.joins {
-        let label = join.alias.as_deref().unwrap_or(&join.table);
-        if labels.iter().any(|l| l.eq_ignore_ascii_case(label)) {
+        let label = crate::query::table_label(&join.table, &join.alias);
+        if labels.iter().any(|l| l.eq_ignore_ascii_case(&label)) {
             return Err(Error::new(format!("duplicate table alias: {label}")));
         }
         labels.push(label.to_ascii_lowercase());
         let right = crate::query::table(cat, bindings, &join.table)?;
-        let on = join_condition(join, &scope, right, label)?;
-        scope.entries.extend(table_scope(right, label).entries);
+        let on = join_condition(join, &scope, right, &label)?;
+        scope.entries.extend(table_scope(right, &label).entries);
         if let Some(on) = &on {
             expression(on, &scope, false, bindings)?;
         }
@@ -260,7 +260,7 @@ fn column_position(expr: &Expr, scope: &Scope) -> Option<usize> {
             c.eq_ignore_ascii_case(name)
                 && table
                     .as_ref()
-                    .is_none_or(|wanted| wanted.eq_ignore_ascii_case(t))
+                    .is_none_or(|wanted| crate::eval::table_label_matches(t, wanted))
         })
     } else {
         None
@@ -284,7 +284,9 @@ fn normalize_columns(expr: &mut Expr, scope: &Scope) {
         Expr::Column { table, name } => {
             if let Some((label, column, _)) = scope.entries.iter().find(|(label, column, _)| {
                 name.eq_ignore_ascii_case(column)
-                    && table.as_ref().is_none_or(|t| t.eq_ignore_ascii_case(label))
+                    && table
+                        .as_ref()
+                        .is_none_or(|t| crate::eval::table_label_matches(label, t))
             }) {
                 *table = Some(label.to_ascii_lowercase());
                 *name = column.to_ascii_lowercase();

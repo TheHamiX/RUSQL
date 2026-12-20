@@ -245,11 +245,11 @@ pub fn scan_source(
         ));
     }
     let table = source.catalog().get_table(&from.name)?;
-    let label = from.alias.as_deref().unwrap_or(&from.name);
+    let label = crate::query::table_label(&from.name, &from.alias);
     let predicate = select
         .where_clause
         .as_ref()
-        .map(|expr| BoundExpr::bind(expr, table, label))
+        .map(|expr| BoundExpr::bind(expr, table, &label))
         .transpose()?;
     let mut projections = Vec::new();
     let mut columns = Vec::new();
@@ -257,7 +257,7 @@ pub fn scan_source(
         match item {
             SelectItem::Star | SelectItem::QualifiedStar(_) => {
                 if let SelectItem::QualifiedStar(qualifier) = item {
-                    if !qualifier.eq_ignore_ascii_case(label) {
+                    if !crate::eval::table_label_matches(&label, qualifier) {
                         return Err(Error::new(format!("no such table: {qualifier}")));
                     }
                 }

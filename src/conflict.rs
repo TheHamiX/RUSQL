@@ -43,12 +43,7 @@ pub(crate) fn unique_keys(cat: &Catalog, table: &Table) -> Result<Vec<UniqueKey>
             });
         }
     }
-    for constraint in cat
-        .constraints
-        .get(&table.name.to_ascii_lowercase())
-        .into_iter()
-        .flatten()
-    {
+    for constraint in cat.constraints_for_table(table).into_iter().flatten() {
         let columns = match inner(constraint) {
             TableConstraint::PrimaryKey { columns } | TableConstraint::Unique { columns } => {
                 columns
@@ -147,12 +142,7 @@ pub(crate) fn check_row(
         return Err(error);
     }
     let scope = row_scope(table, row);
-    for constraint in cat
-        .constraints
-        .get(&table.name.to_ascii_lowercase())
-        .into_iter()
-        .flatten()
-    {
+    for constraint in cat.constraints_for_table(table).into_iter().flatten() {
         match inner(constraint) {
             TableConstraint::PrimaryKey { columns } => {
                 let positions = resolve_columns(&table.columns, columns)?;

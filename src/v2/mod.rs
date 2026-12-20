@@ -305,7 +305,7 @@ impl MemorySnapshot {
         }
         statements
             .iter()
-            .map(|s| read(&self.state, s, &Bindings::empty(), &self.options))
+            .map(|s| read(&self.state.catalog, s, &Bindings::empty(), &self.options))
             .collect()
     }
     pub fn execute_prepared(
@@ -316,7 +316,7 @@ impl MemorySnapshot {
         check_sql(&prepared.inner.sql, &self.options)?;
         let bindings = Bindings::positional(&prepared.inner.parameters, values)?;
         read(
-            &self.state,
+            &self.state.catalog,
             &prepared.inner.statement,
             &bindings,
             &self.options,
@@ -334,6 +334,7 @@ struct Transaction {
 pub struct MemoryDatabase {
     shared: Arc<Shared>,
     tx: Option<Transaction>,
+    temp: crate::catalog::TempCatalog,
     statement_cache: StatementCache,
 }
 impl Default for MemoryDatabase {
@@ -371,7 +372,7 @@ fn check_sql(sql: &str, options: &Options) -> Result<()> {
     }
 }
 fn read(
-    state: &State,
+    catalog: &crate::catalog::Catalog,
     stmt: &Statement,
     bindings: &Bindings<'_>,
     options: &Options,
@@ -391,7 +392,7 @@ fn read(
         return Err(Error::new(ErrorKind::Sql, "read accepts only read queries"));
     }
     Ok(crate::query::execute(
-        &state.catalog,
+        catalog,
         stmt,
         bindings,
         options.query_limits,
@@ -450,6 +451,7 @@ impl MemoryDatabase {
                 options,
             }),
             tx: None,
+            temp: crate::catalog::TempCatalog::default(),
             statement_cache: StatementCache::default(),
         }
     }
@@ -509,6 +511,7 @@ impl MemoryDatabase {
         Self {
             shared: self.shared.clone(),
             tx: None,
+            temp: crate::catalog::TempCatalog::default(),
             statement_cache: StatementCache::default(),
         }
     }
@@ -805,7 +808,9 @@ impl MemoryDatabase {
         drop(guard);
         let tx = self.tx.as_mut().expect("active transaction");
         if tx.staged.is_none() {
-            tx.staged = Some((*tx.base.state).clone());
+            let mut staged = (*tx.base.state).clone();
+            staged.catalog.temp = self.temp.clone();
+            tx.staged = Some(staged);
         }
         Ok(())
     }
@@ -853,6 +858,7 @@ impl MemoryDatabase {
         }
         let mut staged = tx.staged.as_ref().expect("staged").clone();
         self.validate_constraints(&staged.catalog)?;
+        let temp = std::mem::take(&mut staged.catalog.temp);
         let batch = WriteBatch::between(&tx.base.state, &staged);
         let id = tx.id;
         if batch.is_empty() {
@@ -886,6 +892,7 @@ impl MemoryDatabase {
                 guard.projection = None;
                 guard.writer = None;
                 drop(guard);
+                self.temp = temp;
                 self.release();
                 return Ok(CommitReceipt {
                     tx_id: id,
@@ -898,6 +905,7 @@ impl MemoryDatabase {
                 commit_seq: tx.base.commit_seq(),
                 durable_lsn: 0,
             };
+            self.temp = temp;
             self.release();
             return Ok(receipt);
         }
@@ -985,6 +993,7 @@ impl MemoryDatabase {
         guard.last_tx = id;
         guard.writer = None;
         drop(guard);
+        self.temp = temp;
         self.release();
         Ok(receipt)
     }
@@ -1246,15 +1255,28 @@ impl MemoryDatabase {
             }
             query if crate::query::is_read(query) => {
                 if let Some(tx) = &self.tx {
-                    read(
-                        tx.staged.as_ref().unwrap_or(&tx.base.state),
-                        stmt,
-                        bindings,
-                        &self.shared.options,
-                    )
+                    let state = tx.staged.as_ref().unwrap_or(&tx.base.state);
+                    if !state.catalog.temp.is_empty() || self.temp.is_empty() {
+                        read(&state.catalog, stmt, bindings, &self.shared.options)
+                    } else {
+                        let mut catalog = state.catalog.clone();
+                        catalog.temp = self.temp.clone();
+                        read(&catalog, stmt, bindings, &self.shared.options)
+                    }
                 } else {
                     let snapshot = self.snapshot()?;
-                    read(&snapshot.state, stmt, bindings, &self.shared.options)
+                    if snapshot.state.catalog.temp.is_empty() && !self.temp.is_empty() {
+                        let mut catalog = snapshot.state.catalog.clone();
+                        catalog.temp = self.temp.clone();
+                        read(&catalog, stmt, bindings, &self.shared.options)
+                    } else {
+                        read(
+                            &snapshot.state.catalog,
+                            stmt,
+                            bindings,
+                            &self.shared.options,
+                        )
+                    }
                 }
             }
             _ => {

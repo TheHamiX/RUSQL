@@ -659,7 +659,9 @@ pub(crate) fn statement_sql(statement: &Statement) -> Result<String> {
         ),
         Statement::Update {
             table,
+            alias,
             assignments,
+            from,
             where_clause,
             order_by,
             limit,
@@ -670,7 +672,15 @@ pub(crate) fn statement_sql(statement: &Statement) -> Result<String> {
                 .iter()
                 .map(|(column, value)| Ok(format!("{} = {}", quote(column), expr_sql(value)?)))
                 .collect::<Result<Vec<_>>>()?;
-            let mut out = format!("UPDATE {} SET {}", quote(table), rendered.join(", "));
+            let mut out = format!("UPDATE {}", quote(table));
+            if let Some(alias) = alias {
+                out.push_str(&format!(" AS {}", quote(alias)));
+            }
+            out.push_str(&format!(" SET {}", rendered.join(", ")));
+            if let Some(from) = from {
+                out.push_str(" FROM ");
+                out.push_str(&table_ref_sql(from)?);
+            }
             if let Some(where_clause) = where_clause {
                 out.push_str(&format!(" WHERE {}", expr_sql(where_clause)?));
             }
@@ -694,6 +704,18 @@ pub(crate) fn statement_sql(statement: &Statement) -> Result<String> {
             out.push_str(&returning_sql(returning)?);
             Ok(out)
         }
+        Statement::CreateTableAs {
+            name,
+            if_not_exists,
+            temporary,
+            query,
+        } => Ok(format!(
+            "CREATE {}TABLE {}{} AS {}",
+            if *temporary { "TEMP " } else { "" },
+            if *if_not_exists { "IF NOT EXISTS " } else { "" },
+            quote(name),
+            statement_sql(query)?
+        )),
         _ => Err(Error::new("stored query must be a read query")),
     }
 }

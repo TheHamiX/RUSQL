@@ -22,7 +22,7 @@ impl BoundExpr {
             } => {
                 if qualifier
                     .as_ref()
-                    .is_some_and(|q| !q.eq_ignore_ascii_case(label))
+                    .is_some_and(|q| !eval::table_label_matches(label, q))
                 {
                     return Err(Error::new(format!(
                         "no such column: {}.{name}",

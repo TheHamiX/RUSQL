@@ -49,8 +49,7 @@ fn keys(cat: &Catalog, table: &Table) -> Vec<Vec<String>> {
                 .map(|i| i.columns.clone()),
         )
         .chain(
-            cat.constraints
-                .get(&table.name.to_ascii_lowercase())
+            cat.constraints_for_table(table)
                 .into_iter()
                 .flatten()
                 .filter_map(|c| match inner(c) {
@@ -72,8 +71,7 @@ fn parent_columns(cat: &Catalog, parent: &Table, requested: &[String]) -> Result
         if !column_pk.is_empty() {
             column_pk
         } else {
-            cat.constraints
-                .get(&parent.name.to_ascii_lowercase())
+            cat.constraints_for_table(parent)
                 .into_iter()
                 .flatten()
                 .find_map(|c| match inner(c) {
@@ -126,9 +124,8 @@ fn check_expr(expr: &Expr, table: &Table) -> Result<()> {
 
 /// Validate local keys/CHECKs before any statement can publish its rows.
 pub(crate) fn validate_local_bound(cat: &Catalog, bindings: &Bindings<'_>) -> Result<()> {
-    for (name, constraints) in &cat.constraints {
+    for (name, _, table, constraints) in cat.constraint_entries()? {
         bindings.step(1)?;
-        let table = cat.get_table(name)?;
         let mut names = HashSet::new();
         let mut primary = usize::from(table.columns.iter().any(|c| c.primary_key));
         for constraint in constraints {
@@ -204,7 +201,9 @@ pub(crate) fn validate_local_bound(cat: &Catalog, bindings: &Bindings<'_>) -> Re
             decode_clause(&clause(constraint))?;
         }
         if primary > 1 {
-            return Err(Error::new("only one PRIMARY KEY is allowed"));
+            return Err(Error::new(format!(
+                "only one PRIMARY KEY is allowed on table '{name}'"
+            )));
         }
     }
     Ok(())
@@ -215,8 +214,7 @@ pub(crate) fn validate_catalog(cat: &Catalog) -> Result<()> {
 }
 pub(crate) fn validate_catalog_bound(cat: &Catalog, bindings: &Bindings<'_>) -> Result<()> {
     validate_local_bound(cat, bindings)?;
-    for (name, constraints) in &cat.constraints {
-        let table = cat.get_table(name)?;
+    for (name, _, table, constraints) in cat.constraint_entries()? {
         for constraint in constraints {
             if let TableConstraint::ForeignKey {
                 columns,
@@ -267,21 +265,32 @@ pub(crate) fn create_table(
     if_not_exists: bool,
     columns: &[ColumnDef],
     constraints: &[TableConstraint],
+    temporary: bool,
 ) -> Result<QueryResult> {
-    if cat.tables.contains_key(&name.to_ascii_lowercase()) && if_not_exists {
+    let key = name.to_ascii_lowercase();
+    let exists = if temporary {
+        cat.temp.tables.contains_key(&key)
+    } else {
+        cat.tables.contains_key(&key)
+    };
+    if exists && if_not_exists {
         return Ok(QueryResult::command("CREATE TABLE"));
     }
     let mut staged = cat.clone();
-    crate::exec::create_table(&mut staged, name.into(), if_not_exists, columns.to_vec())?;
-    staged
-        .constraints
-        .insert(name.to_ascii_lowercase(), constraints.to_vec());
+    crate::exec::create_table_into(
+        &mut staged,
+        name.into(),
+        if_not_exists,
+        columns.to_vec(),
+        temporary,
+    )?;
+    staged.set_table_constraints(&key, temporary, constraints.to_vec());
     *cat = staged;
     Ok(QueryResult::command("CREATE TABLE"))
 }
 
 pub(crate) fn guard_drop_table(cat: &Catalog, name: &str) -> Result<()> {
-    for (child, constraints) in &cat.constraints {
+    for (child, constraints) in cat.constraints.iter().chain(cat.temp.constraints.iter()) {
         if child.eq_ignore_ascii_case(name) {
             continue;
         }
@@ -997,7 +1006,7 @@ fn rename_constraint(
     }
 }
 pub(crate) fn guard_drop_column(cat: &Catalog, table: &str, column: &str) -> Result<()> {
-    for (name, constraints) in &cat.constraints {
+    for (name, constraints) in cat.constraints.iter().chain(cat.temp.constraints.iter()) {
         for constraint in constraints {
             let own = name.eq_ignore_ascii_case(table);
             let used = match inner(constraint) {
@@ -1044,15 +1053,21 @@ pub(crate) fn alter_metadata(
     cat: &mut Catalog,
     table: &str,
     action: &AlterTableAction,
+    temporary: bool,
 ) -> Result<()> {
     let key = table.to_ascii_lowercase();
+    let constraints = if temporary {
+        &mut cat.temp.constraints
+    } else {
+        &mut cat.constraints
+    };
     match action {
         AlterTableAction::RenameTo(new) => {
             let new = new.to_ascii_lowercase();
-            if let Some(constraints) = cat.constraints.remove(&key) {
-                cat.constraints.insert(new.clone(), constraints);
+            if let Some(found) = constraints.remove(&key) {
+                constraints.insert(new.clone(), found);
             }
-            for (name, constraints) in &mut cat.constraints {
+            for (name, constraints) in constraints.iter_mut() {
                 for constraint in constraints {
                     rename_constraint(
                         constraint,
@@ -1066,7 +1081,7 @@ pub(crate) fn alter_metadata(
             }
         }
         AlterTableAction::RenameColumn { old_name, new_name } => {
-            for (name, constraints) in &mut cat.constraints {
+            for (name, constraints) in constraints.iter_mut() {
                 for constraint in constraints {
                     rename_constraint(
                         constraint,
@@ -1079,21 +1094,19 @@ pub(crate) fn alter_metadata(
                 }
             }
         }
-        AlterTableAction::AddConstrainedColumn { constraints, .. } => cat
-            .constraints
+        AlterTableAction::AddConstrainedColumn { constraints: extra, .. } => constraints
             .entry(key)
             .or_default()
-            .extend(constraints.clone()),
-        AlterTableAction::AddConstraint(constraint) => cat
-            .constraints
+            .extend(extra.clone()),
+        AlterTableAction::AddConstraint(constraint) => constraints
             .entry(key)
             .or_default()
             .push(constraint.clone()),
         AlterTableAction::DropConstraint(name) => {
-            let constraints = cat.constraints.entry(key).or_default();
-            let old = constraints.len();
-            constraints.retain(|constraint|!matches!(constraint,TableConstraint::Named{name:found,..} if found.eq_ignore_ascii_case(name)));
-            if old == constraints.len() {
+            let found = constraints.entry(key).or_default();
+            let old = found.len();
+            found.retain(|constraint|!matches!(constraint,TableConstraint::Named{name:found,..} if found.eq_ignore_ascii_case(name)));
+            if old == found.len() {
                 return Err(Error::new(format!("no such constraint: {name}")));
             }
         }

@@ -65,16 +65,30 @@ pub(crate) fn table<'a>(
         context = current.parent;
     }
     if let Some(context) = bindings.disk_context() {
-        return context.table(name);
+        if let Some(table) = context.local_table(name)? {
+            return Ok(table);
+        }
     }
     cat.get_table(name)
+}
+
+pub(crate) fn table_label(name: &str, alias: &Option<String>) -> String {
+    if let Some(alias) = alias {
+        return alias.clone();
+    }
+    if let Some((schema, table)) = name.split_once('.') {
+        if schema.eq_ignore_ascii_case("temp") || schema.eq_ignore_ascii_case("main") {
+            return table.to_string();
+        }
+    }
+    name.to_string()
 }
 
 fn local_column(scope: &Scope, table: Option<&str>, name: &str) -> Result<Option<Value>> {
     let mut found: Option<&Value> = None;
     for (label, column, value) in &scope.entries {
         if column.eq_ignore_ascii_case(name)
-            && table.is_none_or(|wanted| label.eq_ignore_ascii_case(wanted))
+            && table.is_none_or(|wanted| crate::eval::table_label_matches(label, wanted))
             && (table.is_some() || !label.eq_ignore_ascii_case("excluded"))
         {
             if found.is_some() {
@@ -98,7 +112,7 @@ fn local_column(scope: &Scope, table: Option<&str>, name: &str) -> Result<Option
         scope
             .entries
             .iter()
-            .any(|(label, _, _)| label.eq_ignore_ascii_case(table))
+            .any(|(label, _, _)| crate::eval::table_label_matches(label, table))
     }) {
         return Err(Error::new(format!(
             "no such column: {}.{name}",
@@ -207,6 +221,7 @@ pub(crate) fn contains_subquery(statement: &Statement) -> bool {
     if matches!(statement, Statement::InsertSelect { .. }) {
         return true;
     }
+    let mut statements = Vec::new();
     let mut roots = Vec::new();
     crate::params::statement_roots(statement, &mut roots);
     while let Some(expr) = roots.pop() {
@@ -218,7 +233,21 @@ pub(crate) fn contains_subquery(statement: &Statement) -> bool {
         }
         roots.extend(crate::validate::children(expr));
     }
-    false
+    match statement {
+        Statement::Derived(query)
+        | Statement::InsertSelect { query, .. }
+        | Statement::CreateTableAs { query, .. } => statements.push(query),
+        Statement::With { ctes, body } | Statement::WithRecursive { ctes, body } => {
+            for cte in ctes {
+                statements.push(&cte.query);
+            }
+            statements.push(body);
+        }
+        _ => {}
+    }
+    statements
+        .into_iter()
+        .any(crate::query::contains_subquery)
 }
 
 pub(crate) fn is_read(statement: &Statement) -> bool {
@@ -290,7 +319,9 @@ pub(crate) fn references_table(statement: &Statement, name: &str) -> bool {
             roots.extend(crate::validate::children(expr));
         }
         match statement {
-            Statement::Derived(query) | Statement::InsertSelect { query, .. } => {
+            Statement::Derived(query)
+            | Statement::InsertSelect { query, .. }
+            | Statement::CreateTableAs { query, .. } => {
                 statements.push(query)
             }
             Statement::With { ctes, body } | Statement::WithRecursive { ctes, body } => {
@@ -1090,40 +1121,69 @@ fn expand_statement(
         },
         Statement::Update {
             table,
+            alias,
             assignments,
+            from,
             where_clause,
             order_by,
             limit,
             offset,
             returning,
-        } => Statement::Update {
-            table: table.clone(),
-            assignments: assignments
-                .iter()
-                .map(|(column, expr)| Ok((column.clone(), expand_expr(cat, expr, state, stack)?)))
-                .collect::<Result<Vec<_>>>()?,
-            where_clause: where_clause
-                .as_ref()
-                .map(|e| expand_expr(cat, e, state, stack))
-                .transpose()?,
-            order_by: order_by
-                .iter()
-                .map(|order| {
-                    Ok(crate::ast::OrderBy {
-                        expr: expand_expr(cat, &order.expr, state, stack)?,
-                        desc: order.desc,
+        } => {
+            let mut ctes = Vec::new();
+            let mut from = from.clone();
+            if let Some(tr) = &mut from {
+                expand_source(cat, &mut tr.name, &mut tr.alias, state, stack, &mut ctes)?;
+                for join in &mut tr.joins {
+                    expand_source(cat, &mut join.table, &mut join.alias, state, stack, &mut ctes)?;
+                    if let Some(on) = &mut join.on {
+                        *on = expand_expr(cat, on, state, stack)?;
+                    }
+                }
+            }
+            let update = Statement::Update {
+                table: table.clone(),
+                alias: alias.clone(),
+                assignments: assignments
+                    .iter()
+                    .map(|(column, expr)| Ok((column.clone(), expand_expr(cat, expr, state, stack)?)))
+                    .collect::<Result<Vec<_>>>()?,
+                from,
+                where_clause: where_clause
+                    .as_ref()
+                    .map(|e| expand_expr(cat, e, state, stack))
+                    .transpose()?,
+                order_by: order_by
+                    .iter()
+                    .map(|order| {
+                        Ok(crate::ast::OrderBy {
+                            expr: expand_expr(cat, &order.expr, state, stack)?,
+                            desc: order.desc,
+                        })
                     })
-                })
-                .collect::<Result<Vec<_>>>()?,
-            limit: limit
-                .as_ref()
-                .map(|e| expand_expr(cat, e, state, stack))
-                .transpose()?,
-            offset: offset
-                .as_ref()
-                .map(|e| expand_expr(cat, e, state, stack))
-                .transpose()?,
-            returning: expand_returning(cat, returning, state, stack)?,
+                    .collect::<Result<Vec<_>>>()?,
+                limit: limit
+                    .as_ref()
+                    .map(|e| expand_expr(cat, e, state, stack))
+                    .transpose()?,
+                offset: offset
+                    .as_ref()
+                    .map(|e| expand_expr(cat, e, state, stack))
+                    .transpose()?,
+                returning: expand_returning(cat, returning, state, stack)?,
+            };
+            wrap_with(ctes, update)
+        }
+        Statement::CreateTableAs {
+            name,
+            if_not_exists,
+            temporary,
+            query,
+        } => Statement::CreateTableAs {
+            name: name.clone(),
+            if_not_exists: *if_not_exists,
+            temporary: *temporary,
+            query: Box::new(expand_statement(cat, query, state, stack)?),
         },
         Statement::Delete {
             table,
@@ -1215,7 +1275,17 @@ fn expand_source(
     stack: &mut Vec<String>,
     ctes: &mut Vec<CommonTableExpr>,
 ) -> Result<()> {
-    let key = name.to_ascii_lowercase();
+    let qualified_main = Catalog::main_qualified(name).map(str::to_string);
+    let key = qualified_main
+        .as_deref()
+        .unwrap_or(name)
+        .to_ascii_lowercase();
+    if qualified_main.is_none() && Catalog::temp_qualified(name).is_none() && cat.temp.tables.contains_key(&key) {
+        return Ok(());
+    }
+    if Catalog::temp_qualified(name).is_some() {
+        return Ok(());
+    }
     let Some(view) = cat.views.get(&key) else {
         return Ok(());
     };
@@ -1594,7 +1664,7 @@ pub(crate) fn grouped_correlations(
                     local.entries.extend(
                         crate::validate::table_scope(
                             table(context.catalog, bindings, &from.name)?,
-                            from.alias.as_deref().unwrap_or(&from.name),
+                            &table_label(&from.name, &from.alias),
                         )
                         .entries,
                     );
@@ -1602,7 +1672,7 @@ pub(crate) fn grouped_correlations(
                         local.entries.extend(
                             crate::validate::table_scope(
                                 table(context.catalog, bindings, &join.table)?,
-                                join.alias.as_deref().unwrap_or(&join.table),
+                                &table_label(&join.table, &join.alias),
                             )
                             .entries,
                         );

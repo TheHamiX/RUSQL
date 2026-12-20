@@ -61,6 +61,10 @@ pub(crate) enum Bindings<'a> {
         bindings: &'a Bindings<'a>,
         group: &'a crate::v2::disk_query::Group<'a>,
     },
+    /// Strip a disk query context while delegating parameters and controls.
+    Resident {
+        bindings: &'a Bindings<'a>,
+    },
 }
 impl<'a> Bindings<'a> {
     pub fn empty() -> Self {
@@ -110,7 +114,8 @@ impl<'a> Bindings<'a> {
         if let Self::Controlled { bindings, .. }
         | Self::Query { bindings, .. }
         | Self::Disk { bindings, .. }
-        | Self::DiskGroup { bindings, .. } = self
+        | Self::DiskGroup { bindings, .. }
+        | Self::Resident { bindings } = self
         {
             return bindings.get(slot);
         }
@@ -123,7 +128,8 @@ impl<'a> Bindings<'a> {
             Self::Controlled { .. }
             | Self::Query { .. }
             | Self::Disk { .. }
-            | Self::DiskGroup { .. } => unreachable!(),
+            | Self::DiskGroup { .. }
+            | Self::Resident { .. } => unreachable!(),
         };
         value.ok_or_else(|| Error::new(format!("unbound parameter slot {slot}")))
     }
@@ -133,7 +139,8 @@ impl<'a> Bindings<'a> {
             Self::Controlled { control, .. } => control.step(count),
             Self::Query { bindings, .. }
             | Self::Disk { bindings, .. }
-            | Self::DiskGroup { bindings, .. } => bindings.step(count),
+            | Self::DiskGroup { bindings, .. }
+            | Self::Resident { bindings } => bindings.step(count),
             _ => Ok(()),
         }
     }
@@ -143,7 +150,8 @@ impl<'a> Bindings<'a> {
             Self::Controlled { control, .. } => Some(control),
             Self::Query { bindings, .. }
             | Self::Disk { bindings, .. }
-            | Self::DiskGroup { bindings, .. } => bindings.control(),
+            | Self::DiskGroup { bindings, .. }
+            | Self::Resident { bindings } => bindings.control(),
             _ => None,
         }
     }
@@ -175,7 +183,8 @@ impl<'a> Bindings<'a> {
             Self::Controlled { control, .. } => control.limits,
             Self::Query { bindings, .. }
             | Self::Disk { bindings, .. }
-            | Self::DiskGroup { bindings, .. } => bindings.execution_limits(),
+            | Self::DiskGroup { bindings, .. }
+            | Self::Resident { bindings } => bindings.execution_limits(),
             _ => crate::ExecutionLimits::default(),
         }
     }
@@ -185,7 +194,8 @@ impl<'a> Bindings<'a> {
             Self::Query { context, .. } => Some(context),
             Self::Controlled { bindings, .. }
             | Self::Disk { bindings, .. }
-            | Self::DiskGroup { bindings, .. } => bindings.query_context(),
+            | Self::DiskGroup { bindings, .. }
+            | Self::Resident { bindings } => bindings.query_context(),
             _ => None,
         }
     }
@@ -195,7 +205,8 @@ impl<'a> Bindings<'a> {
             Self::Controlled { control, .. } => control.defer_constraints,
             Self::Query { bindings, .. }
             | Self::Disk { bindings, .. }
-            | Self::DiskGroup { bindings, .. } => bindings.defer_constraints(),
+            | Self::DiskGroup { bindings, .. }
+            | Self::Resident { bindings } => bindings.defer_constraints(),
             _ => false,
         }
     }
@@ -206,6 +217,7 @@ impl<'a> Bindings<'a> {
             Self::Controlled { bindings, .. }
             | Self::Query { bindings, .. }
             | Self::DiskGroup { bindings, .. } => bindings.disk_context(),
+            Self::Resident { .. } => None,
             _ => None,
         }
     }
@@ -215,6 +227,7 @@ impl<'a> Bindings<'a> {
             Self::Controlled { bindings, .. }
             | Self::Query { bindings, .. }
             | Self::Disk { bindings, .. } => bindings.disk_group(),
+            Self::Resident { .. } => None,
             _ => None,
         }
     }
@@ -223,7 +236,8 @@ impl<'a> Bindings<'a> {
             Self::Controlled { control, .. } => control.cancellation(),
             Self::Query { bindings, .. }
             | Self::Disk { bindings, .. }
-            | Self::DiskGroup { bindings, .. } => bindings.cancellation_token(),
+            | Self::DiskGroup { bindings, .. }
+            | Self::Resident { bindings } => bindings.cancellation_token(),
             _ => crate::CancellationToken::new(),
         }
     }
@@ -280,6 +294,9 @@ fn preflight_nodes(mut stack: Vec<(Node<'_>, usize)>, bindings: &Bindings<'_>) -
                 if let Statement::InsertSelect { query, .. } = stmt {
                     stack.push((Node::Statement(query), depth + 1));
                 }
+                if let Statement::CreateTableAs { query, .. } = stmt {
+                    stack.push((Node::Statement(query), depth + 1));
+                }
                 if let Statement::Derived(query) = stmt {
                     stack.push((Node::Statement(query), depth + 1));
                 }
@@ -334,6 +351,7 @@ pub(crate) fn statement_roots<'a>(stmt: &'a Statement, roots: &mut Vec<&'a Expr>
         }
         Statement::Update {
             assignments,
+            from,
             where_clause,
             order_by,
             limit,
@@ -342,6 +360,9 @@ pub(crate) fn statement_roots<'a>(stmt: &'a Statement, roots: &mut Vec<&'a Expr>
             ..
         } => {
             roots.extend(assignments.iter().map(|(_, e)| e));
+            if let Some(from) = from {
+                roots.extend(from.joins.iter().filter_map(|join| join.on.as_ref()));
+            }
             roots.extend(where_clause);
             roots.extend(order_by.iter().map(|o| &o.expr));
             roots.extend(limit);

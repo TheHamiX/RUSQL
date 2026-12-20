@@ -167,6 +167,7 @@ impl Snapshot {
         );
         control.step(0)?;
         let definition = self.state.catalog.get_table(table)?;
+        let temporary = self.state.catalog.table_is_temp(table);
         for (i, column) in definition.columns.iter().enumerate() {
             if i > 0 {
                 output.write_all(b",").map_err(io_error)?;
@@ -174,7 +175,11 @@ impl Snapshot {
             csv_field(&mut output, &column.name, false).map_err(io_error)?;
         }
         output.write_all(b"\r\n").map_err(io_error)?;
-        for item in self.scan(table)? {
+        for item in if temporary {
+            self.scan(table)?
+        } else {
+            self.scan_main(table)?
+        } {
             control.step(1)?;
             let (_, row) = item?;
             for (i, value) in row.iter().enumerate() {
@@ -203,7 +208,7 @@ impl Snapshot {
         control.step(0)?;
         schema(&self.state.catalog, &mut output).map_err(io_error)?;
         for table in self.state.catalog.tables.values() {
-            for item in self.scan(&table.name)? {
+            for item in self.scan_main(&table.name)? {
                 control.step(1)?;
                 let (_, row) = item?;
                 output.write_all(b"INSERT INTO ").map_err(io_error)?;

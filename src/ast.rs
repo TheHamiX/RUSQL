@@ -8,12 +8,21 @@ pub enum Statement {
         name: String,
         if_not_exists: bool,
         columns: Vec<ColumnDef>,
+        temporary: bool,
     },
     CreateConstrainedTable {
         name: String,
         if_not_exists: bool,
         columns: Vec<ColumnDef>,
         constraints: Vec<TableConstraint>,
+        temporary: bool,
+    },
+    /// `CREATE [TEMP] TABLE name AS SELECT ...`.
+    CreateTableAs {
+        name: String,
+        if_not_exists: bool,
+        temporary: bool,
+        query: Box<Statement>,
     },
     DropTable {
         name: String,
@@ -106,7 +115,9 @@ pub enum Statement {
     },
     Update {
         table: String,
+        alias: Option<String>,
         assignments: Vec<(String, Expr)>,
+        from: Option<TableRef>,
         where_clause: Option<Expr>,
         order_by: Vec<OrderBy>,
         limit: Option<Expr>,
