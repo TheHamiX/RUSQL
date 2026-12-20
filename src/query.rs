@@ -573,6 +573,7 @@ fn reserve_materialization(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn insert_statement(
     cat: &Catalog,
     table: &str,
