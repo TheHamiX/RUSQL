@@ -411,7 +411,7 @@ fn expression_and_partial_index_validation_and_empty_tables() {
             "{engine}"
         );
         for (sql, needle) in [
-            ("CREATE INDEX bad ON t(id + ?)", "parameters"),
+            ("CREATE INDEX bad ON t(id + ?)", "parameter"),
             ("CREATE INDEX bad ON t(sum(score))", "aggregate"),
             (
                 "CREATE INDEX bad ON t((SELECT 1))",
@@ -425,7 +425,7 @@ fn expression_and_partial_index_validation_and_empty_tables() {
                 "CREATE INDEX bad ON t(other.score)",
                 "not 't'",
             ),
-            ("CREATE INDEX bad ON t(score) WHERE ? > 0", "parameters"),
+            ("CREATE INDEX bad ON t(score) WHERE ? > 0", "parameter"),
         ] {
             let error = db.exec(sql).unwrap_err();
             assert!(error.contains(needle), "{engine} {sql}: {error}");
@@ -642,7 +642,7 @@ fn disk_collated_expression_partial_indexes_persist_and_migrate_layout() {
         db.schema_sql(&mut schema).unwrap();
         let schema = String::from_utf8(schema).unwrap();
         assert!(schema.contains("COLLATE NOCASE"), "{schema}");
-        assert!(schema.contains("WHERE v > 0"), "{schema}");
+        assert!(schema.contains("WHERE \"v\" > 0"), "{schema}");
         assert!(schema.contains("lower(\"name\")"), "{schema}");
     }
     // Simulate an older ordered-layout file: layout marker "2" remains
@@ -668,7 +668,7 @@ fn disk_collated_expression_partial_indexes_persist_and_migrate_layout() {
         );
         let mut schema = Vec::new();
         db.schema_sql(&mut schema).unwrap();
-        assert!(String::from_utf8(schema).unwrap().contains("WHERE v > 0"));
+        assert!(String::from_utf8(schema).unwrap().contains("WHERE \"v\" > 0"));
         db.execute_sql("UPDATE t SET v = 5 WHERE name = 'beta'")
             .unwrap();
     }
@@ -701,7 +701,7 @@ fn disk_collated_expression_partial_indexes_persist_and_migrate_layout() {
         reopened.dump_sql(&mut dump).unwrap();
         let dump = String::from_utf8(dump).unwrap();
         assert!(dump.contains("COLLATE NOCASE"), "{dump}");
-        assert!(dump.contains("WHERE v > 0"), "{dump}");
+        assert!(dump.contains("WHERE \"v\" > 0"), "{dump}");
         let restored_path = root.join("restored");
         let mut restored =
             rusql::v2::disk::Database::open_with_options(&restored_path, options.clone())
@@ -733,7 +733,7 @@ fn collated_and_partial_schema_dump_restore_roundtrip() {
     .unwrap();
     let schema = db.schema_text();
     assert!(schema.contains("COLLATE NOCASE"), "{schema}");
-    assert!(schema.contains("WHERE v > 0"), "{schema}");
+    assert!(schema.contains("WHERE \"v\" > 0"), "{schema}");
     assert!(schema.contains("lower(\"name\")"), "{schema}");
     let dump = db.dump_sql().unwrap();
     let mut restored = rusql::MemoryDatabase::new();
