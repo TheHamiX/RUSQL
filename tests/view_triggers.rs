@@ -661,7 +661,10 @@ fn instead_of_triggers_nest_and_views_over_views() {
 #[test]
 fn instead_of_view_trigger_recursion_hits_depth_limit_in_memory_engines() {
     for (engine, mut db) in vec![
-        ("memory", Box::new(Memory(rusql::MemoryDatabase::new())) as Box<dyn Engine>),
+        (
+            "memory",
+            Box::new(Memory(rusql::MemoryDatabase::new())) as Box<dyn Engine>,
+        ),
         ("v2", Box::new(V2(rusql::v2::MemoryDatabase::new()))),
     ] {
         db.execute_sql(
