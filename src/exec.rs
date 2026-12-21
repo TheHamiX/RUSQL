@@ -1389,10 +1389,7 @@ pub(crate) fn view_select_statement(view: &crate::catalog::ViewDef) -> Statement
     }))
 }
 
-pub(crate) fn view_column_positions(
-    columns: &[ColumnDef],
-    names: &[String],
-) -> Result<Vec<usize>> {
+pub(crate) fn view_column_positions(columns: &[ColumnDef], names: &[String]) -> Result<Vec<usize>> {
     if names.is_empty() {
         return Ok((0..columns.len()).collect());
     }
@@ -1489,13 +1486,8 @@ fn view_insert_select(
         )));
     }
     let positions = view_column_positions(&view_columns, columns)?;
-    let source_rows = crate::query::insert_source_rows(
-        cat,
-        query,
-        bindings,
-        query_limits,
-        positions.len(),
-    )?;
+    let source_rows =
+        crate::query::insert_source_rows(cat, query, bindings, query_limits, positions.len())?;
     let mut new_rows = Vec::with_capacity(source_rows.len());
     for source in source_rows {
         let mut row = vec![Value::Null; view_columns.len()];
@@ -1552,13 +1544,7 @@ fn view_insert_finish(
             depth,
         )?;
         if let Some(plan) = &returning_plan {
-            plan.evaluate(
-                &table,
-                row,
-                bindings,
-                &mut returned_rows,
-                &mut output_bytes,
-            )?;
+            plan.evaluate(&table, row, bindings, &mut returned_rows, &mut output_bytes)?;
         }
         affected += 1;
     }

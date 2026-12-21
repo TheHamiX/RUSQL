@@ -3087,8 +3087,12 @@ fn mutate_view(
                     &table, returning, b,
                 )?)
             };
-            let triggers =
-                crate::exec::matching_view_triggers(&tx.state.catalog, &view.name, TriggerEvent::Insert, None);
+            let triggers = crate::exec::matching_view_triggers(
+                &tx.state.catalog,
+                &view.name,
+                TriggerEvent::Insert,
+                None,
+            );
             let mut returned_rows = Vec::new();
             let mut output_bytes = 0usize;
             let mut affected = 0usize;
@@ -3123,7 +3127,12 @@ fn mutate_view(
                 }
                 affected += 1;
             }
-            Ok(view_result("INSERT", returning_plan, returned_rows, affected))
+            Ok(view_result(
+                "INSERT",
+                returning_plan,
+                returned_rows,
+                affected,
+            ))
         }
         Statement::InsertSelect {
             columns,
@@ -3151,8 +3160,12 @@ fn mutate_view(
                     &table, returning, b,
                 )?)
             };
-            let triggers =
-                crate::exec::matching_view_triggers(&tx.state.catalog, &view.name, TriggerEvent::Insert, None);
+            let triggers = crate::exec::matching_view_triggers(
+                &tx.state.catalog,
+                &view.name,
+                TriggerEvent::Insert,
+                None,
+            );
             let mut returned_rows = Vec::new();
             let mut output_bytes = 0usize;
             let mut affected = 0usize;
@@ -3179,7 +3192,12 @@ fn mutate_view(
                 }
                 affected += 1;
             }
-            Ok(view_result("INSERT", returning_plan, returned_rows, affected))
+            Ok(view_result(
+                "INSERT",
+                returning_plan,
+                returned_rows,
+                affected,
+            ))
         }
         Statement::Update {
             alias,
@@ -3283,17 +3301,16 @@ fn mutate_view(
                     depth,
                 )?;
                 if let Some(plan) = &returning_plan {
-                    plan.evaluate(
-                        &table,
-                        &new_row,
-                        b,
-                        &mut returned_rows,
-                        &mut output_bytes,
-                    )?;
+                    plan.evaluate(&table, &new_row, b, &mut returned_rows, &mut output_bytes)?;
                 }
                 affected += 1;
             }
-            Ok(view_result("UPDATE", returning_plan, returned_rows, affected))
+            Ok(view_result(
+                "UPDATE",
+                returning_plan,
+                returned_rows,
+                affected,
+            ))
         }
         Statement::Delete {
             where_clause,
@@ -3366,17 +3383,16 @@ fn mutate_view(
                     depth,
                 )?;
                 if let Some(plan) = &returning_plan {
-                    plan.evaluate(
-                        &table,
-                        old_row,
-                        b,
-                        &mut returned_rows,
-                        &mut output_bytes,
-                    )?;
+                    plan.evaluate(&table, old_row, b, &mut returned_rows, &mut output_bytes)?;
                 }
                 affected += 1;
             }
-            Ok(view_result("DELETE", returning_plan, returned_rows, affected))
+            Ok(view_result(
+                "DELETE",
+                returning_plan,
+                returned_rows,
+                affected,
+            ))
         }
         _ => Err(sql_error("view DML requires INSERT, UPDATE or DELETE")),
     }
