@@ -632,10 +632,8 @@ pub fn statements(
         if in_code && (byte.is_ascii_alphanumeric() || byte == b'_') {
             word.push(byte);
         } else if !word.is_empty() {
-            let closed = trigger
-                && trigger_body
-                && case_depth == 0
-                && word.eq_ignore_ascii_case(b"END");
+            let closed =
+                trigger && trigger_body && case_depth == 0 && word.eq_ignore_ascii_case(b"END");
             if word_count == 0 {
                 if word.eq_ignore_ascii_case(b"CREATE") {
                     create = true;
