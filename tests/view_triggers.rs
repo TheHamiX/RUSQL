@@ -640,9 +640,15 @@ fn instead_of_triggers_nest_and_views_over_views() {
         let logged: BTreeSet<String> = texts(db.rows("SELECT msg FROM log")).into_iter().collect();
         assert!(logged.contains("inner-del:1"), "{engine}");
         assert!(logged.contains("outer-del:1"), "{engine}");
-        // Self-recursion through a view trigger hits the trigger depth limit.
+    }
+}
+
+#[test]
+fn instead_of_view_trigger_recursion_hits_depth_limit() {
+    for (engine, mut db) in engines() {
         db.execute_sql(
-            "CREATE VIEW rv AS SELECT id, qty FROM items;
+            "CREATE TABLE items(id INTEGER PRIMARY KEY, qty INT);
+             CREATE VIEW rv AS SELECT id, qty FROM items;
              CREATE TRIGGER rv_ins INSTEAD OF INSERT ON rv
              BEGIN INSERT INTO rv VALUES (NEW.id, NEW.qty); END;",
         )
