@@ -56,5 +56,11 @@ pub(crate) fn export_catalog(cat: &Catalog, schema: &str) -> Result<String> {
             output.push_str(");\n");
         }
     }
+    for trigger in cat.triggers.values() {
+        if let Ok(sql) = crate::render::trigger_sql(trigger) {
+            output.push_str(&sql);
+            output.push('\n');
+        }
+    }
     Ok(output)
 }

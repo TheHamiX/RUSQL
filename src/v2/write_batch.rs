@@ -573,13 +573,6 @@ impl State {
                         self.bump_schema()?;
                     }
                 }
-                Statement::Insert { table, .. } | Statement::InsertSelect { table, .. } => {
-                    let key = Catalog::bare_table_name(table);
-                    let ids = self.identities.get_mut(&key).expect("table identity");
-                    while ids.rows.len() < self.catalog.tables[&key].rows.len() {
-                        ids.rows.push(RowId(allocate(&mut self.next_row)?));
-                    }
-                }
                 Statement::AlterTable { name, action } => {
                     let key = Catalog::bare_table_name(name);
                     match action {
@@ -614,6 +607,20 @@ impl State {
                 }
                 Statement::CreateView { .. } | Statement::DropView { .. } => self.bump_schema()?,
                 _ => {}
+            }
+            // Trigger bodies may append rows to other tables or a view target
+            // may have no identity of its own; keep every identity aligned.
+            let names: Vec<String> = self.identities.keys().cloned().collect();
+            for name in names {
+                let rows = self
+                    .catalog
+                    .tables
+                    .get(&name)
+                    .map_or(0, |table| table.rows.len());
+                let ids = self.identities.get_mut(&name).expect("table identity");
+                while ids.rows.len() < rows {
+                    ids.rows.push(RowId(allocate(&mut self.next_row)?));
+                }
             }
         }
         // Persist AUTOINCREMENT counters as metadata so recovery restores them.
@@ -871,9 +878,17 @@ impl State {
                 let def =
                     crate::catalog::trigger_from_create(&name, timing, event, &table, when, body)
                         .map_err(|_| corrupt("invalid trigger metadata"))?;
-                if !catalog.tables.contains_key(&def.table)
-                    || catalog.triggers.insert(def.name.clone(), def).is_some()
-                {
+                let target_ok = match def.timing {
+                    crate::ast::TriggerTiming::InsteadOf => {
+                        catalog.views.contains_key(&def.table)
+                            && !catalog.tables.contains_key(&def.table)
+                    }
+                    crate::ast::TriggerTiming::Before | crate::ast::TriggerTiming::After => {
+                        catalog.tables.contains_key(&def.table)
+                            && !catalog.views.contains_key(&def.table)
+                    }
+                };
+                if !target_ok || catalog.triggers.insert(def.name.clone(), def).is_some() {
                     return Err(corrupt("invalid trigger target or duplicate name"));
                 }
             }

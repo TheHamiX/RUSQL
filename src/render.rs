@@ -27,6 +27,7 @@ pub(crate) fn trigger_sql(trigger: &crate::catalog::TriggerDef) -> Result<String
     out.push_str(match trigger.timing {
         TriggerTiming::Before => " BEFORE ",
         TriggerTiming::After => " AFTER ",
+        TriggerTiming::InsteadOf => " INSTEAD OF ",
     });
     match &trigger.event {
         TriggerEvent::Insert => out.push_str("INSERT"),

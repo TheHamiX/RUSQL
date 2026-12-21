@@ -265,10 +265,10 @@ impl Parser {
     fn parse_create_trigger(&mut self) -> Result<Statement> {
         let if_not_exists = self.parse_if_not_exists()?;
         let name = self.parse_ident()?;
-        if self.match_word("instead") {
-            return Err(Error::new("INSTEAD OF triggers are not supported"));
-        }
-        let timing = if self.match_word("after") {
+        let timing = if self.match_word("instead") {
+            self.expect_word("of")?;
+            TriggerTiming::InsteadOf
+        } else if self.match_word("after") {
             TriggerTiming::After
         } else {
             self.match_word("before");

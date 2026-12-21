@@ -256,18 +256,35 @@ fn execute_raw(
             or_conflict,
             on_conflict,
             returning,
-        } => insert_rows(
-            cat,
-            table,
-            columns,
-            rows,
-            bindings,
-            query_limits,
-            depth,
-            *or_conflict,
-            on_conflict.as_ref(),
-            returning,
-        ),
+        } => {
+            if let Some(view) = cat.dml_view(table).cloned() {
+                view_insert_values(
+                    cat,
+                    &view,
+                    columns,
+                    rows,
+                    *or_conflict,
+                    on_conflict.as_ref(),
+                    returning,
+                    bindings,
+                    query_limits,
+                    depth,
+                )
+            } else {
+                insert_rows(
+                    cat,
+                    table,
+                    columns,
+                    rows,
+                    bindings,
+                    query_limits,
+                    depth,
+                    *or_conflict,
+                    on_conflict.as_ref(),
+                    returning,
+                )
+            }
+        }
         Statement::InsertSelect {
             table,
             columns,
@@ -276,43 +293,58 @@ fn execute_raw(
             on_conflict,
             returning,
         } => {
-            if let Some(clause) = on_conflict {
-                let target = cat.get_table(table)?;
-                let keys = crate::conflict::unique_keys(cat, target)?;
-                crate::conflict::resolve_upsert(target, &keys, clause, bindings)?;
+            if let Some(view) = cat.dml_view(table).cloned() {
+                view_insert_select(
+                    cat,
+                    &view,
+                    columns,
+                    query,
+                    *or_conflict,
+                    on_conflict.as_ref(),
+                    returning,
+                    bindings,
+                    query_limits,
+                    depth,
+                )
+            } else {
+                if let Some(clause) = on_conflict {
+                    let target = cat.get_table(table)?;
+                    let keys = crate::conflict::unique_keys(cat, target)?;
+                    crate::conflict::resolve_upsert(target, &keys, clause, bindings)?;
+                }
+                let statement = crate::query::insert_statement(
+                    cat,
+                    table,
+                    columns,
+                    query,
+                    bindings,
+                    query_limits,
+                    *or_conflict,
+                    on_conflict.as_ref(),
+                    returning,
+                )?;
+                let Statement::Insert {
+                    rows,
+                    on_conflict: expanded_conflict,
+                    returning: expanded_returning,
+                    ..
+                } = statement
+                else {
+                    unreachable!()
+                };
+                insert_rows(
+                    cat,
+                    table,
+                    columns,
+                    &rows,
+                    bindings,
+                    query_limits,
+                    depth,
+                    *or_conflict,
+                    expanded_conflict.as_ref(),
+                    &expanded_returning,
+                )
             }
-            let statement = crate::query::insert_statement(
-                cat,
-                table,
-                columns,
-                query,
-                bindings,
-                query_limits,
-                *or_conflict,
-                on_conflict.as_ref(),
-                returning,
-            )?;
-            let Statement::Insert {
-                rows,
-                on_conflict: expanded_conflict,
-                returning: expanded_returning,
-                ..
-            } = statement
-            else {
-                unreachable!()
-            };
-            insert_rows(
-                cat,
-                table,
-                columns,
-                &rows,
-                bindings,
-                query_limits,
-                depth,
-                *or_conflict,
-                expanded_conflict.as_ref(),
-                &expanded_returning,
-            )
         }
         Statement::Update {
             table,
@@ -324,21 +356,41 @@ fn execute_raw(
             limit,
             offset,
             returning,
-        } => update_rows(
-            cat,
-            table,
-            alias,
-            assignments,
-            from,
-            where_clause,
-            order_by,
-            limit,
-            offset,
-            bindings,
-            query_limits,
-            depth,
-            returning,
-        ),
+        } => {
+            if let Some(view) = cat.dml_view(table).cloned() {
+                view_update_rows(
+                    cat,
+                    &view,
+                    alias,
+                    assignments,
+                    from,
+                    where_clause,
+                    order_by,
+                    limit,
+                    offset,
+                    bindings,
+                    query_limits,
+                    depth,
+                    returning,
+                )
+            } else {
+                update_rows(
+                    cat,
+                    table,
+                    alias,
+                    assignments,
+                    from,
+                    where_clause,
+                    order_by,
+                    limit,
+                    offset,
+                    bindings,
+                    query_limits,
+                    depth,
+                    returning,
+                )
+            }
+        }
         Statement::Delete {
             table,
             where_clause,
@@ -346,18 +398,35 @@ fn execute_raw(
             limit,
             offset,
             returning,
-        } => delete_rows(
-            cat,
-            table,
-            where_clause,
-            order_by,
-            limit,
-            offset,
-            bindings,
-            query_limits,
-            depth,
-            returning,
-        ),
+        } => {
+            if let Some(view) = cat.dml_view(table).cloned() {
+                view_delete_rows(
+                    cat,
+                    &view,
+                    where_clause,
+                    order_by,
+                    limit,
+                    offset,
+                    bindings,
+                    query_limits,
+                    depth,
+                    returning,
+                )
+            } else {
+                delete_rows(
+                    cat,
+                    table,
+                    where_clause,
+                    order_by,
+                    limit,
+                    offset,
+                    bindings,
+                    query_limits,
+                    depth,
+                    returning,
+                )
+            }
+        }
         Statement::Values { .. } => crate::query::execute(cat, stmt, bindings, query_limits),
         Statement::Select(_)
         | Statement::CompoundSelect(_)
@@ -887,6 +956,8 @@ fn drop_view(cat: &mut Catalog, name: &str, if_exists: bool) -> Result<QueryResu
         }
         return Err(Error::new(format!("no such view: {name}")));
     }
+    cat.triggers
+        .retain(|_, trigger| !trigger.table.eq_ignore_ascii_case(&key));
     Ok(QueryResult::command("DROP VIEW"))
 }
 
@@ -976,18 +1047,46 @@ fn create_trigger(
         }
         return Err(Error::new(format!("trigger '{}' already exists", name)));
     }
-    let target = cat.get_table(&def.table)?;
     if cat.table_is_temp(&def.table) {
         return Err(Error::new("triggers on temporary tables are not supported"));
     }
-    if let TriggerEvent::Update(columns) = &def.event {
-        for column in columns {
-            if target.column_index(column).is_none() {
+    let key = def.table.to_ascii_lowercase();
+    let columns = if let Some(view) = cat.views.get(&key).cloned() {
+        if def.timing != TriggerTiming::InsteadOf {
+            let label = match def.timing {
+                TriggerTiming::Before => "BEFORE",
+                TriggerTiming::After => "AFTER",
+                TriggerTiming::InsteadOf => unreachable!(),
+            };
+            return Err(Error::new(format!(
+                "cannot create {label} trigger on view '{}'",
+                view.name
+            )));
+        }
+        view_columns(cat, &view, bindings)?
+    } else if let Some(target) = cat.tables.get(&key).cloned() {
+        if def.timing == TriggerTiming::InsteadOf {
+            return Err(Error::new(format!(
+                "cannot create INSTEAD OF trigger on table '{}'",
+                target.name
+            )));
+        }
+        target.columns
+    } else if def.timing == TriggerTiming::InsteadOf {
+        return Err(Error::new(format!("no such view: {}", def.table)));
+    } else {
+        return Err(Error::new(format!("no such table: {}", def.table)));
+    };
+    if let TriggerEvent::Update(columns_of) = &def.event {
+        for column in columns_of {
+            if !columns
+                .iter()
+                .any(|existing| existing.name.eq_ignore_ascii_case(column))
+            {
                 return Err(Error::new(format!("no such column: {column}")));
             }
         }
     }
-    let columns = target.columns.clone();
     if def.body.iter().any(crate::returning::has_returning) {
         return Err(Error::new("RETURNING is not supported in triggers"));
     }
@@ -1103,6 +1202,26 @@ pub(crate) fn trigger_scope(columns: &[ColumnDef], old: Option<&Row>, new: Optio
     Scope { entries }
 }
 
+fn trigger_event_matches(
+    trigger: &TriggerEvent,
+    event: &TriggerEvent,
+    changed: Option<&[String]>,
+) -> bool {
+    match (trigger, event) {
+        (TriggerEvent::Insert, TriggerEvent::Insert)
+        | (TriggerEvent::Delete, TriggerEvent::Delete) => true,
+        (TriggerEvent::Update(columns), TriggerEvent::Update(_)) => {
+            columns.is_empty()
+                || columns.iter().any(|column| {
+                    changed.is_none_or(|names| {
+                        names.iter().any(|name| name.eq_ignore_ascii_case(column))
+                    })
+                })
+        }
+        _ => false,
+    }
+}
+
 pub(crate) fn matching_triggers(
     cat: &Catalog,
     table: &str,
@@ -1117,25 +1236,46 @@ pub(crate) fn matching_triggers(
     cat.triggers
         .values()
         .filter(|trigger| {
-            if trigger.timing != timing || !trigger.table.eq_ignore_ascii_case(&table) {
-                return false;
-            }
-            match (&trigger.event, &event) {
-                (TriggerEvent::Insert, TriggerEvent::Insert)
-                | (TriggerEvent::Delete, TriggerEvent::Delete) => true,
-                (TriggerEvent::Update(columns), TriggerEvent::Update(_)) => {
-                    columns.is_empty()
-                        || columns.iter().any(|column| {
-                            changed.is_none_or(|names| {
-                                names.iter().any(|name| name.eq_ignore_ascii_case(column))
-                            })
-                        })
-                }
-                _ => false,
-            }
+            trigger.timing == timing
+                && trigger.table.eq_ignore_ascii_case(&table)
+                && trigger_event_matches(&trigger.event, &event, changed)
         })
         .cloned()
         .collect()
+}
+
+/// INSTEAD OF triggers matching a view event and, for UPDATE OF, changed columns.
+pub(crate) fn matching_view_triggers(
+    cat: &Catalog,
+    view: &str,
+    event: TriggerEvent,
+    changed: Option<&[String]>,
+) -> Vec<crate::catalog::TriggerDef> {
+    let view = Catalog::bare_table_name(view);
+    cat.triggers
+        .values()
+        .filter(|trigger| {
+            trigger.timing == TriggerTiming::InsteadOf
+                && trigger.table.eq_ignore_ascii_case(&view)
+                && trigger_event_matches(&trigger.event, &event, changed)
+        })
+        .cloned()
+        .collect()
+}
+
+/// Whether a view has any INSTEAD OF trigger accepting the event kind.
+pub(crate) fn view_has_instead_trigger(cat: &Catalog, view: &str, event: &TriggerEvent) -> bool {
+    let view = Catalog::bare_table_name(view);
+    cat.triggers.values().any(|trigger| {
+        trigger.timing == TriggerTiming::InsteadOf
+            && trigger.table.eq_ignore_ascii_case(&view)
+            && matches!(
+                (&trigger.event, event),
+                (TriggerEvent::Insert, TriggerEvent::Insert)
+                    | (TriggerEvent::Delete, TriggerEvent::Delete)
+                    | (TriggerEvent::Update(_), TriggerEvent::Update(_))
+            )
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1174,6 +1314,499 @@ fn fire_triggers(
         }
     }
     Ok(())
+}
+
+/// Resolve view output columns for INSTEAD OF triggers and view DML.
+pub(crate) fn view_columns(
+    cat: &Catalog,
+    view: &crate::catalog::ViewDef,
+    bindings: &Bindings<'_>,
+) -> Result<Vec<ColumnDef>> {
+    let expanded = crate::query::expand_views(cat, &view.query)?;
+    let names = crate::query::with_catalog(cat, bindings, QueryLimits::default(), |bound| {
+        crate::query::schema(&expanded, bound)
+    })?;
+    let names = if view.columns.is_empty() {
+        names
+    } else {
+        if view.columns.len() != names.len() {
+            return Err(Error::new(format!(
+                "view '{}' has {} columns but its query returns {}",
+                view.name,
+                view.columns.len(),
+                names.len()
+            )));
+        }
+        view.columns.clone()
+    };
+    let mut seen = HashSet::new();
+    let mut columns = Vec::with_capacity(names.len());
+    for name in names {
+        if name.is_empty() {
+            return Err(Error::new("view column name cannot be empty"));
+        }
+        if !seen.insert(name.to_ascii_lowercase()) {
+            return Err(Error::new(format!("duplicate view column: {name}")));
+        }
+        columns.push(ColumnDef {
+            name,
+            data_type: crate::value::DataType::Text,
+            not_null: false,
+            primary_key: false,
+            unique: false,
+            default: None,
+            autoincrement: false,
+            collation: None,
+        });
+    }
+    Ok(columns)
+}
+
+pub(crate) fn view_table(view: &crate::catalog::ViewDef, columns: Vec<ColumnDef>) -> Table {
+    Table {
+        name: view.name.clone(),
+        columns,
+        rows: Vec::new(),
+        indexes: BTreeMap::new(),
+    }
+}
+
+pub(crate) fn view_select_statement(view: &crate::catalog::ViewDef) -> Statement {
+    Statement::Select(Box::new(Select {
+        distinct: false,
+        projections: vec![SelectItem::Star],
+        from: Some(TableRef {
+            name: view.name.clone(),
+            alias: None,
+            joins: Vec::new(),
+        }),
+        where_clause: None,
+        group_by: Vec::new(),
+        having: None,
+        order_by: Vec::new(),
+        limit: None,
+        offset: None,
+    }))
+}
+
+pub(crate) fn view_column_positions(
+    columns: &[ColumnDef],
+    names: &[String],
+) -> Result<Vec<usize>> {
+    if names.is_empty() {
+        return Ok((0..columns.len()).collect());
+    }
+    let mut seen = HashSet::new();
+    let mut resolved = Vec::with_capacity(names.len());
+    for name in names {
+        let position = columns
+            .iter()
+            .position(|column| column.name.eq_ignore_ascii_case(name))
+            .ok_or_else(|| Error::new(format!("no such column: {name}")))?;
+        if !seen.insert(position) {
+            return Err(Error::new(format!("duplicate column: {name}")));
+        }
+        resolved.push(position);
+    }
+    Ok(resolved)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn view_insert_values(
+    cat: &mut Catalog,
+    view: &crate::catalog::ViewDef,
+    columns: &[String],
+    value_rows: &[Vec<Expr>],
+    or_conflict: Option<ConflictAlgorithm>,
+    on_conflict: Option<&OnConflict>,
+    returning: &[SelectItem],
+    bindings: &Bindings<'_>,
+    query_limits: QueryLimits,
+    depth: usize,
+) -> Result<QueryResult> {
+    if or_conflict.is_some() || on_conflict.is_some() {
+        return Err(Error::new("conflict clauses are not supported on views"));
+    }
+    let view_columns = view_columns(cat, view, bindings)?;
+    if !view_has_instead_trigger(cat, &view.name, &TriggerEvent::Insert) {
+        return Err(Error::new(format!(
+            "cannot modify view '{}' because it is a view",
+            view.name
+        )));
+    }
+    let positions = view_column_positions(&view_columns, columns)?;
+    let empty = Scope::default();
+    let mut new_rows = Vec::with_capacity(value_rows.len());
+    for exprs in value_rows {
+        bindings.step(1)?;
+        if exprs.len() != positions.len() {
+            return Err(Error::new(format!(
+                "INSERT has {} values but {} columns",
+                exprs.len(),
+                positions.len()
+            )));
+        }
+        let mut row = vec![Value::Null; view_columns.len()];
+        for (expr, &position) in exprs.iter().zip(positions.iter()) {
+            validate::expression(expr, &empty, false, bindings)?;
+            row[position] = eval_expr_bound(expr, &empty, None, bindings)?;
+        }
+        new_rows.push(row);
+    }
+    view_insert_finish(
+        cat,
+        view,
+        &view_columns,
+        new_rows,
+        returning,
+        bindings,
+        query_limits,
+        depth,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn view_insert_select(
+    cat: &mut Catalog,
+    view: &crate::catalog::ViewDef,
+    columns: &[String],
+    query: &Statement,
+    or_conflict: Option<ConflictAlgorithm>,
+    on_conflict: Option<&OnConflict>,
+    returning: &[SelectItem],
+    bindings: &Bindings<'_>,
+    query_limits: QueryLimits,
+    depth: usize,
+) -> Result<QueryResult> {
+    if or_conflict.is_some() || on_conflict.is_some() {
+        return Err(Error::new("conflict clauses are not supported on views"));
+    }
+    let view_columns = view_columns(cat, view, bindings)?;
+    if !view_has_instead_trigger(cat, &view.name, &TriggerEvent::Insert) {
+        return Err(Error::new(format!(
+            "cannot modify view '{}' because it is a view",
+            view.name
+        )));
+    }
+    let positions = view_column_positions(&view_columns, columns)?;
+    let source_rows = crate::query::insert_source_rows(
+        cat,
+        query,
+        bindings,
+        query_limits,
+        positions.len(),
+    )?;
+    let mut new_rows = Vec::with_capacity(source_rows.len());
+    for source in source_rows {
+        let mut row = vec![Value::Null; view_columns.len()];
+        for (&position, value) in positions.iter().zip(source) {
+            row[position] = value;
+        }
+        new_rows.push(row);
+    }
+    view_insert_finish(
+        cat,
+        view,
+        &view_columns,
+        new_rows,
+        returning,
+        bindings,
+        query_limits,
+        depth,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn view_insert_finish(
+    cat: &mut Catalog,
+    view: &crate::catalog::ViewDef,
+    view_columns: &[ColumnDef],
+    new_rows: Vec<Row>,
+    returning: &[SelectItem],
+    bindings: &Bindings<'_>,
+    query_limits: QueryLimits,
+    depth: usize,
+) -> Result<QueryResult> {
+    let table = view_table(view, view_columns.to_vec());
+    let returning_plan = if returning.is_empty() {
+        None
+    } else {
+        Some(crate::returning::ReturningPlan::compile(
+            &table, returning, bindings,
+        )?)
+    };
+    let triggers = matching_view_triggers(cat, &view.name, TriggerEvent::Insert, None);
+    let mut returned_rows = Vec::new();
+    let mut output_bytes = 0usize;
+    let mut affected = 0usize;
+    for row in &new_rows {
+        bindings.step(1)?;
+        fire_triggers(
+            cat,
+            &triggers,
+            view_columns,
+            None,
+            Some(row),
+            bindings,
+            query_limits,
+            depth,
+        )?;
+        if let Some(plan) = &returning_plan {
+            plan.evaluate(
+                &table,
+                row,
+                bindings,
+                &mut returned_rows,
+                &mut output_bytes,
+            )?;
+        }
+        affected += 1;
+    }
+    if let Some(plan) = returning_plan {
+        Ok(QueryResult::Select {
+            columns: plan.columns,
+            rows: returned_rows,
+        })
+    } else {
+        Ok(QueryResult::Command {
+            tag: "INSERT".to_string(),
+            affected,
+        })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn view_update_rows(
+    cat: &mut Catalog,
+    view: &crate::catalog::ViewDef,
+    alias: &Option<String>,
+    assignments: &[(String, Expr)],
+    from: &Option<TableRef>,
+    where_clause: &Option<Expr>,
+    order_by: &[OrderBy],
+    limit: &Option<Expr>,
+    offset: &Option<Expr>,
+    bindings: &Bindings<'_>,
+    query_limits: QueryLimits,
+    depth: usize,
+    returning: &[SelectItem],
+) -> Result<QueryResult> {
+    cat.ensure_writable(&view.name)?;
+    if from.is_some() {
+        return Err(Error::new("UPDATE ... FROM is not supported on views"));
+    }
+    if !view_has_instead_trigger(cat, &view.name, &TriggerEvent::Update(Vec::new())) {
+        return Err(Error::new(format!(
+            "cannot modify view '{}' because it is a view",
+            view.name
+        )));
+    }
+    let view_columns = view_columns(cat, view, bindings)?;
+    let table = view_table(view, view_columns.clone());
+    let label = alias.clone().unwrap_or_else(|| view.name.clone());
+    let mut resolved: Vec<(usize, &Expr)> = Vec::with_capacity(assignments.len());
+    for (col, expr) in assignments {
+        let ci = view_columns
+            .iter()
+            .position(|column| column.name.eq_ignore_ascii_case(col))
+            .ok_or_else(|| Error::new(format!("no such column: {col}")))?;
+        if resolved.iter().any(|(existing, _)| *existing == ci) {
+            return Err(Error::new(format!("duplicate assignment: {col}")));
+        }
+        resolved.push((ci, expr));
+    }
+    let binding = validate::table_scope(&table, &label);
+    if let Some(expr) = where_clause {
+        validate::expression(expr, &binding, false, bindings)?;
+    }
+    for order in order_by {
+        validate::expression(&order.expr, &binding, false, bindings)?;
+    }
+    for (_, expr) in &resolved {
+        validate::expression(expr, &binding, false, bindings)?;
+    }
+    let (offset, limit) = limit_offset(limit, offset, bindings)?;
+    let rows = crate::query::view_rows(cat, &view.name, bindings, query_limits)?;
+    let names = column_names(&label, &view_columns);
+    let mut matched = Vec::new();
+    for (ri, row) in rows.iter().enumerate() {
+        bindings.step(1)?;
+        let scope = scope_from_row(&names, row);
+        let keep = match where_clause {
+            Some(expr) => sql_truthy(&eval_expr_bound(expr, &scope, None, bindings)?)?,
+            None => true,
+        };
+        if !keep {
+            continue;
+        }
+        let mut keys = Vec::with_capacity(order_by.len());
+        for order in order_by {
+            let value = eval_expr_bound(&order.expr, &scope, None, bindings)?;
+            keys.push(crate::eval::expression_collation(&order.expr, &scope).normalize(value));
+        }
+        matched.push((ri, keys));
+    }
+    let chosen = ordered_matches(matched, order_by, offset, limit);
+    let returning_plan = if returning.is_empty() {
+        None
+    } else {
+        Some(crate::returning::ReturningPlan::compile(
+            &table, returning, bindings,
+        )?)
+    };
+    let mut returned_rows = Vec::new();
+    let mut output_bytes = 0usize;
+    let mut affected = 0usize;
+    for ri in chosen {
+        bindings.step(1)?;
+        let old_row = &rows[ri];
+        let scope = scope_from_row(&names, old_row);
+        let mut new_row = old_row.clone();
+        for (ci, expr) in &resolved {
+            new_row[*ci] = eval_expr_bound(expr, &scope, None, bindings)?;
+        }
+        let changed: Vec<String> = resolved
+            .iter()
+            .filter(|(ci, _)| old_row[*ci] != new_row[*ci])
+            .map(|(ci, _)| view_columns[*ci].name.clone())
+            .collect();
+        let triggers = matching_view_triggers(
+            cat,
+            &view.name,
+            TriggerEvent::Update(Vec::new()),
+            Some(&changed),
+        );
+        fire_triggers(
+            cat,
+            &triggers,
+            &view_columns,
+            Some(old_row),
+            Some(&new_row),
+            bindings,
+            query_limits,
+            depth,
+        )?;
+        if let Some(plan) = &returning_plan {
+            plan.evaluate(
+                &table,
+                &new_row,
+                bindings,
+                &mut returned_rows,
+                &mut output_bytes,
+            )?;
+        }
+        affected += 1;
+    }
+    if let Some(plan) = returning_plan {
+        Ok(QueryResult::Select {
+            columns: plan.columns,
+            rows: returned_rows,
+        })
+    } else {
+        Ok(QueryResult::Command {
+            tag: "UPDATE".to_string(),
+            affected,
+        })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn view_delete_rows(
+    cat: &mut Catalog,
+    view: &crate::catalog::ViewDef,
+    where_clause: &Option<Expr>,
+    order_by: &[OrderBy],
+    limit: &Option<Expr>,
+    offset: &Option<Expr>,
+    bindings: &Bindings<'_>,
+    query_limits: QueryLimits,
+    depth: usize,
+    returning: &[SelectItem],
+) -> Result<QueryResult> {
+    cat.ensure_writable(&view.name)?;
+    if !view_has_instead_trigger(cat, &view.name, &TriggerEvent::Delete) {
+        return Err(Error::new(format!(
+            "cannot modify view '{}' because it is a view",
+            view.name
+        )));
+    }
+    let view_columns = view_columns(cat, view, bindings)?;
+    let table = view_table(view, view_columns.clone());
+    let binding = validate::table_scope(&table, &view.name);
+    if let Some(expr) = where_clause {
+        validate::expression(expr, &binding, false, bindings)?;
+    }
+    for order in order_by {
+        validate::expression(&order.expr, &binding, false, bindings)?;
+    }
+    let (offset, limit) = limit_offset(limit, offset, bindings)?;
+    let rows = crate::query::view_rows(cat, &view.name, bindings, query_limits)?;
+    let names = column_names(&view.name, &view_columns);
+    let mut matched = Vec::new();
+    for (ri, row) in rows.iter().enumerate() {
+        bindings.step(1)?;
+        let scope = scope_from_row(&names, row);
+        let keep = match where_clause {
+            Some(expr) => sql_truthy(&eval_expr_bound(expr, &scope, None, bindings)?)?,
+            None => true,
+        };
+        if !keep {
+            continue;
+        }
+        let mut keys = Vec::with_capacity(order_by.len());
+        for order in order_by {
+            let value = eval_expr_bound(&order.expr, &scope, None, bindings)?;
+            keys.push(crate::eval::expression_collation(&order.expr, &scope).normalize(value));
+        }
+        matched.push((ri, keys));
+    }
+    let chosen = ordered_matches(matched, order_by, offset, limit);
+    let returning_plan = if returning.is_empty() {
+        None
+    } else {
+        Some(crate::returning::ReturningPlan::compile(
+            &table, returning, bindings,
+        )?)
+    };
+    let triggers = matching_view_triggers(cat, &view.name, TriggerEvent::Delete, None);
+    let mut returned_rows = Vec::new();
+    let mut output_bytes = 0usize;
+    let mut affected = 0usize;
+    for ri in chosen {
+        bindings.step(1)?;
+        let old_row = &rows[ri];
+        fire_triggers(
+            cat,
+            &triggers,
+            &view_columns,
+            Some(old_row),
+            None,
+            bindings,
+            query_limits,
+            depth,
+        )?;
+        if let Some(plan) = &returning_plan {
+            plan.evaluate(
+                &table,
+                old_row,
+                bindings,
+                &mut returned_rows,
+                &mut output_bytes,
+            )?;
+        }
+        affected += 1;
+    }
+    if let Some(plan) = returning_plan {
+        Ok(QueryResult::Select {
+            columns: plan.columns,
+            rows: returned_rows,
+        })
+    } else {
+        Ok(QueryResult::Command {
+            tag: "DELETE".to_string(),
+            affected,
+        })
+    }
 }
 
 fn clear_autoincrement(cat: &mut Catalog, table: &str) {

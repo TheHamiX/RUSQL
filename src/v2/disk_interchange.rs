@@ -230,6 +230,11 @@ impl Snapshot {
                 output.write_all(b");\n").map_err(io_error)?;
             }
         }
+        for trigger in self.state.catalog.triggers.values() {
+            let sql = crate::render::trigger_sql(trigger).map_err(io_error)?;
+            output.write_all(sql.as_bytes()).map_err(io_error)?;
+            output.write_all(b"\n").map_err(io_error)?;
+        }
         output.flush().map_err(io_error)
     }
 

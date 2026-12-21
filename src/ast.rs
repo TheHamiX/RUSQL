@@ -461,6 +461,7 @@ pub enum Expr {
 pub enum TriggerTiming {
     Before,
     After,
+    InsteadOf,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -627,18 +627,7 @@ pub(crate) fn insert_statement(
     {
         return Err(Error::new("duplicate INSERT target column"));
     }
-    let rows = with_catalog(cat, bindings, limits, |bound| {
-        let output = schema(query, bound)?;
-        if width != output.len() {
-            return Err(Error::new(
-                "INSERT query width does not match target columns",
-            ));
-        }
-        let QueryResult::Select { rows, .. } = run(query, bound)? else {
-            return Err(Error::new("INSERT source requires a read query"));
-        };
-        Ok(rows)
-    })?;
+    let rows = insert_source_rows(cat, query, bindings, limits, width)?;
     Ok(Statement::Insert {
         table: table.into(),
         columns: columns.to_vec(),
@@ -649,6 +638,60 @@ pub(crate) fn insert_statement(
         or_conflict,
         on_conflict: on_conflict.cloned(),
         returning: returning.to_vec(),
+    })
+}
+
+/// Execute the source query of INSERT ... SELECT with the target width check.
+pub(crate) fn insert_source_rows(
+    cat: &Catalog,
+    query: &Statement,
+    bindings: &Bindings<'_>,
+    limits: QueryLimits,
+    width: usize,
+) -> Result<Vec<Row>> {
+    with_catalog(cat, bindings, limits, |bound| {
+        let output = schema(query, bound)?;
+        if width != output.len() {
+            return Err(Error::new(
+                "INSERT query width does not match target columns",
+            ));
+        }
+        let QueryResult::Select { rows, .. } = run(query, bound)? else {
+            return Err(Error::new("INSERT source requires a read query"));
+        };
+        Ok(rows)
+    })
+}
+
+/// Materialize all rows of a view for INSTEAD OF UPDATE and DELETE statements.
+pub(crate) fn view_rows(
+    cat: &Catalog,
+    view_name: &str,
+    bindings: &Bindings<'_>,
+    limits: QueryLimits,
+) -> Result<Vec<Row>> {
+    let select = Statement::Select(Box::new(crate::ast::Select {
+        distinct: false,
+        projections: vec![SelectItem::Star],
+        from: Some(crate::ast::TableRef {
+            name: view_name.to_string(),
+            alias: None,
+            joins: Vec::new(),
+        }),
+        where_clause: None,
+        group_by: Vec::new(),
+        having: None,
+        order_by: Vec::new(),
+        limit: None,
+        offset: None,
+    }));
+    let expanded = expand_views(cat, &select)?;
+    with_catalog(cat, bindings, limits, |bound| {
+        schema(&expanded, bound)?;
+        let QueryResult::Select { rows, .. } = run(&expanded, bound)? else {
+            return Err(Error::new("view requires a read query"));
+        };
+        Ok(rows)
     })
 }
 

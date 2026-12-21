@@ -362,7 +362,7 @@ impl Database {
 
     pub fn dump_sql(&self) -> Result<String> {
         self.ensure_healthy()?;
-        crate::dump::export_catalog(self.current(), &self.schema_text())
+        crate::dump::export_catalog(self.current(), &self.schema_text_with_triggers(false))
     }
 
     pub fn restore_sql(&mut self, input: &str) -> Result<()> {
@@ -838,6 +838,10 @@ impl Database {
 
     /// Diagnostic metadata remains available after an indeterminate commit.
     pub fn schema_text(&self) -> String {
+        self.schema_text_with_triggers(true)
+    }
+
+    fn schema_text_with_triggers(&self, triggers: bool) -> String {
         let mut s = String::new();
         for t in self.current().tables.values() {
             let constraints = crate::constraints::schema_create_lines(self.current(), t);
@@ -971,6 +975,15 @@ impl Database {
         }
         for view in self.current().views.values() {
             if let Ok(statement) = crate::render::view_sql(view) {
+                s.push_str(&statement);
+                s.push('\n');
+            }
+        }
+        for trigger in self.current().triggers.values() {
+            if !triggers {
+                break;
+            }
+            if let Ok(statement) = crate::render::trigger_sql(trigger) {
                 s.push_str(&statement);
                 s.push('\n');
             }

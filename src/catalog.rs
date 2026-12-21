@@ -514,6 +514,54 @@ impl Catalog {
         }
     }
 
+    /// View addressed by a DML target name: unqualified names respect temp
+    /// shadows, `main.name` selects the main view, and attached schemas are
+    /// left to the table path.
+    pub(crate) fn dml_view(&self, name: &str) -> Option<&ViewDef> {
+        let key = name.to_ascii_lowercase();
+        let bare = if let Some((schema, table)) = key.split_once('.') {
+            if schema == "main" {
+                table
+            } else {
+                return None;
+            }
+        } else {
+            if self.temp.tables.contains_key(&key) {
+                return None;
+            }
+            key.as_str()
+        };
+        self.views.get(bare)
+    }
+
+    /// Check loaded or replayed triggers against their table/view targets.
+    pub(crate) fn validate_trigger_targets(&self) -> Result<()> {
+        for trigger in self.triggers.values() {
+            let key = trigger.table.to_ascii_lowercase();
+            let is_view = self.views.contains_key(&key);
+            let is_table = self.tables.contains_key(&key);
+            match trigger.timing {
+                crate::ast::TriggerTiming::InsteadOf => {
+                    if !is_view || is_table {
+                        return Err(Error::new(format!(
+                            "INSTEAD OF trigger '{}' must target a view",
+                            trigger.name
+                        )));
+                    }
+                }
+                crate::ast::TriggerTiming::Before | crate::ast::TriggerTiming::After => {
+                    if !is_table || is_view {
+                        return Err(Error::new(format!(
+                            "trigger '{}' targets missing table '{}'",
+                            trigger.name, trigger.table
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn get_table(&self, name: &str) -> Result<&Table> {
         let key = name.to_ascii_lowercase();
         if let Some((schema, table)) = key.split_once('.') {
@@ -1211,6 +1259,7 @@ impl Catalog {
         if current.is_some() {
             return Err(Error::new("unexpected end of database file"));
         }
+        cat.validate_trigger_targets()?;
         crate::constraints::validate_catalog(&cat)?;
         Ok(cat)
     }
