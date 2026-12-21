@@ -292,7 +292,15 @@ fn instead_of_update_delete_filtering_aliases_limits_and_returning() {
         );
         assert_eq!(
             texts(db.rows("SELECT msg FROM log ORDER BY id")),
-            vec!["u:3:30->35", "u:1:10->7", "d:3:c", "i:4:d", "i:11:a",],
+            vec![
+                "u:3:30->35",
+                "u:1:10->7",
+                "d:3:c",
+                "i:4:d",
+                "u:2:20->1",
+                "d:3:c",
+                "i:11:a",
+            ],
             "{engine}"
         );
     }
