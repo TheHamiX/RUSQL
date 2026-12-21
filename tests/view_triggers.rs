@@ -660,13 +660,9 @@ fn instead_of_triggers_nest_and_views_over_views() {
 
 #[test]
 fn instead_of_view_trigger_recursion_hits_depth_limit_in_memory_engines() {
-    for (engine, mut db) in vec![
-        (
-            "memory",
-            Box::new(Memory(rusql::MemoryDatabase::new())) as Box<dyn Engine>,
-        ),
-        ("v2", Box::new(V2(rusql::v2::MemoryDatabase::new()))),
-    ] {
+    let memory: Box<dyn Engine> = Box::new(Memory(rusql::MemoryDatabase::new()));
+    let v2: Box<dyn Engine> = Box::new(V2(rusql::v2::MemoryDatabase::new()));
+    for (engine, mut db) in [("memory", memory), ("v2", v2)] {
         db.execute_sql(
             "CREATE TABLE items(id INTEGER PRIMARY KEY, qty INT);
              CREATE VIEW rv AS SELECT id, qty FROM items;
