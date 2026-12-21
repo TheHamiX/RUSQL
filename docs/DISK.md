@@ -260,9 +260,10 @@ The project is under development; primary names deliberately select disk storage
 
 `import_csv(table, Read)` uses bounded CSV records and one statement savepoint;
 `export_csv(table, Write)` writes a pinned snapshot one row at a time.
-`dump_sql(Write)` emits schema, indexes, constraints and rows incrementally;
-`restore_sql(Read)` splits bounded statements into one atomic restore, validating
-final foreign keys so cycles can be restored. Late parse/data/I/O failures restore
+`dump_sql(Write)` emits schema, indexes, constraints and rows incrementally,
+followed by trigger definitions; `restore_sql(Read)` splits bounded statements,
+including trigger bodies, into one atomic restore, validating final foreign
+keys so cycles can be restored. Late parse/data/I/O failures restore
 the earlier private root. Total streams may exceed RAM and SQL-statement limits.
 Each CSV record and each SQL statement still obeys `limits.max_sql_bytes`.
 

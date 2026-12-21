@@ -3,7 +3,7 @@
 > `MemoryDatabase` reference engines. Disk storage uses private page roots,
 > descriptor recovery and external operators instead.
 
-# Embedded database contract — 0.4
+# Embedded database contract — 0.5
 
 Target accepted on 2026-12-07: finish the existing RUSQL engine as an embedded,
 file-backed database. This versioned contract defines the completion boundary;
@@ -126,6 +126,21 @@ readers, WAL and page projection have their own documented semantics and limits.
   layout marker `3` replaces marker `2` (old marker-2 and unmarked hash files
   remain readable through scans and rebuild on first write). Dumps, restores and
   schema export preserve column COLLATE, expression keys and partial WHERE.
+- `INSTEAD OF INSERT|UPDATE|DELETE` triggers can target views in the memory,
+  v2 and disk engines. `BEFORE`/`AFTER` require tables and `INSTEAD OF`
+  requires existing views; `UPDATE OF` and `WHEN` validate against view output
+  columns. View DML requires a matching trigger and maps `INSERT` lists onto
+  output columns (omitted columns are NULL), supports `INSERT ... SELECT`,
+  `UPDATE` with WHERE/ORDER BY/LIMIT/OFFSET/aliases, and `DELETE` with
+  WHERE/ORDER BY/LIMIT/OFFSET; `RETURNING` returns the view `NEW`/`OLD` row.
+  View columns are output metadata with no defaults, constraints or value
+  coercion; `UPDATE ... FROM` and conflict clauses are rejected on views.
+  Triggers fire per view row with NULL `INSERT` OLD / `DELETE` NEW columns,
+  nest across tables and views, and hit the 64-level depth error on recursion.
+  `DROP VIEW` drops its triggers; trigger targets are validated when catalog
+  storage loads. `schema_sql`/`.schema` and `dump_sql`/`.dump` include triggers
+  (dumps after table rows), and disk restore parses trigger bodies as one
+  statement. No disk format or metadata fields changed.
 
 ## Compatibility and operational limits
 
@@ -145,8 +160,9 @@ additive. `Statement::Insert` and `Statement::InsertSelect` gained optional
 gained `alias` and `from` fields; `Catalog` gained a connection-local `temp`
 namespace (`TempCatalog`). `ColumnDef` gained `collation`, `Expr` gained
 `Collate`, `IndexDef` gained `keys`/`where_clause`, and `Statement::CreateIndex`
-gained `keys`/`where_clause` fields. Constructing these literals requires the
-new fields. See the README for supported syntax and API examples.
+gained `keys`/`where_clause` fields. `TriggerTiming` gained `InsteadOf` for view
+triggers, so exhaustive matches need the new arm. Constructing these literals
+requires the new fields. See the README for supported syntax and API examples.
 
 New saves retain the first RUSQL line and add a version 1 envelope/constraint
 records. Existing plain files load and migrate on successful save; old binaries
@@ -172,10 +188,16 @@ pragmas, row triggers, ATTACH/DETACH, ordered composite/range disk indexes with
 a cost-based planner, in-place page reuse, incremental commits, read-only
 SQLite 3 file import, SQLite-style API helpers, sqlite3-style CLI dot commands,
 SQLite-style expressions and scalar functions, more read-only pragmas and
-`.mode column`. Replication, network server protocols, multiple concurrent
-writers and full SQLite SQL/API/file compatibility remain outside the
-contract; remaining SQLite gaps are listed in [ROADMAP.md](ROADMAP.md). Each
-new capability keeps its own tests and documented limits.
+`.mode column`. Version 0.5.0 extends the contract with
+`COLLATE BINARY|NOCASE|RTRIM`, expression and partial indexes, `RETURNING`,
+`INSERT OR ...` and `ON CONFLICT` upserts, `CREATE TABLE ... AS SELECT`,
+temporary tables, `UPDATE ... FROM` and `INSTEAD OF` triggers on views,
+including trigger-aware schema and SQL dumps. Existing files remain readable
+and no disk format version changed.
+Replication, network server protocols, multiple concurrent writers and full
+SQLite SQL/API/file compatibility remain outside the contract; remaining
+SQLite gaps are listed in [ROADMAP.md](ROADMAP.md). Each new capability keeps
+its own tests and documented limits.
 
 ## Verification scope
 

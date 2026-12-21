@@ -1,42 +1,77 @@
+<div align="center">
+
 # 🦀 rusql
 
-A relational SQL database built from scratch in safe Rust, with **zero core dependencies**. Version **0.4.0**, Rust **1.89+**, GPL-3.0-only.
+**A relational SQL database built from scratch in safe Rust — with zero core dependencies.**
 
-Version 0.4.0 collects the SQLite catch-up work: richer queries and DDL, views and introspection pragmas, row triggers, ATTACH/DETACH, ordered disk indexes with a cost-based planner, page reuse and incremental commits, read-only SQLite 3 file import, sqlite3-style API helpers and CLI dot commands, SQLite-style expressions and scalar functions, more pragmas and `.mode column`. See [CHANGELOG.md](CHANGELOG.md) for the full list and the remaining gaps.
+[![CI](https://github.com/TheHamiX/RUSQL/actions/workflows/ci.yml/badge.svg)](https://github.com/TheHamiX/RUSQL/actions/workflows/ci.yml)
+[![Version](https://img.shields.io/badge/version-0.5.0-2ea44f)](CHANGELOG.md)
+[![Rust](https://img.shields.io/badge/Rust-1.89%2B-orange?logo=rust&logoColor=white)](https://www.rust-lang.org)
+[![License](https://img.shields.io/badge/license-GPL--3.0--only-blue)](LICENSE)
+[![Core dependencies](https://img.shields.io/badge/core%20dependencies-0-8a2be2)](#highlights)
 
-`rusql::Database` and the default `rusql` CLI execute directly from disk pages. Rows, indexes, transaction changes and blocking query results do not need to fit in RAM. Immutable roots provide snapshot readers; bounded caches and external operators handle larger datasets. See [disk architecture and operational bounds](docs/DISK.md).
+</div>
 
-## Install
+---
 
-The [0.4.0 GitHub release](https://github.com/TheHamiX/RUSQL/releases/tag/v0.4.0)
-provides a prebuilt archive for **Linux x86_64 GNU**. Download the archive and
-`SHA256SUMS` from that release, then verify and unpack it:
+rusql is an independently developed SQL engine, API and file format written from scratch in safe Rust. The primary `rusql::Database` API and the default `rusql` CLI execute directly from disk pages: rows, indexes, transaction changes and blocking query results do not need to fit in RAM.
+
+**Version 0.5.0** extends the 0.4.0 SQLite catch-up with `COLLATE` and expression/partial indexes, `RETURNING`, `INSERT OR ...` / `ON CONFLICT` upserts, `CREATE TABLE ... AS SELECT`, temporary tables, `UPDATE ... FROM`, and `INSTEAD OF` triggers on views — across the memory, v2 and disk engines. See [CHANGELOG.md](CHANGELOG.md) for the full list and remaining gaps.
+
+## Contents
+
+- [Highlights](#highlights)
+- [Quick start](#quick-start)
+- [Install](#install)
+- [Embedded library](#embedded-library)
+- [Parameters](#parameters)
+- [SQL dialect](#sql-dialect)
+- [Interchange and CLI](#interchange-and-cli)
+- [Persistence and resource bounds](#persistence-and-resource-bounds)
+- [Source map](#source-map)
+- [Development](#development)
+- [Documentation](#documentation)
+- [Support](#support)
+
+## Highlights
+
+- **Disk-first execution.** Pages, overflow values, indexes, root descriptors and external operators keep the working set bounded. Immutable roots provide snapshot readers, and the page file is append-only with in-place page reuse for unobserved pages.
+- **Zero core dependencies.** The library and CLI build from scratch with no external crates. Optional crates under `experimental/` (acceleration, durable BwTree, Linux `io_uring`, constrained replication) keep their own scope and evidence.
+- **Atomic commits and recovery.** WAL frames, checkpoint descriptors and 4096-byte pages are versioned and CRC-32 validated; a synced root journal decides commits; rollback, savepoints, `OutcomeUnknown` reconciliation and `vacuum` have documented bounds.
+- **A practical SQLite-style dialect.** Views, row triggers and `INSTEAD OF` view triggers, CTEs, window functions, upserts, `RETURNING`, `ATTACH`, expression and partial indexes, `COLLATE`, pragmas, and more.
+- **Bounded resources and work controls.** Page caches, spooling, external sort/group/join operators, query/output/work ceilings and shared cancellation are configurable and documented.
+- **Interchange.** Atomic CSV and SQL dump/restore, portable snapshot export/import, compaction, and read-only import of SQLite 3 database files.
+- **Reference engines for comparison.** `MemoryDatabase` and `v2::MemoryDatabase` are explicit resident engines used by SQL equivalence and format tests; disk execution never falls back to them.
+
+## Quick start
 
 ```sh
-gh release download v0.4.0 --repo TheHamiX/RUSQL \
-  --pattern 'rusql-v0.4.0-x86_64-unknown-linux-gnu.tar.gz' \
-  --pattern SHA256SUMS
-sha256sum -c SHA256SUMS
-tar -xzf rusql-v0.4.0-x86_64-unknown-linux-gnu.tar.gz
-./rusql-v0.4.0-x86_64-unknown-linux-gnu/rusql --help
+cargo run --release -- app.db -e "
+CREATE TABLE readings(id INT PRIMARY KEY, note TEXT);
+INSERT INTO readings VALUES (1, 'Ada');
+SELECT * FROM readings;
+"
 ```
 
-The [0.3.0 release](https://github.com/TheHamiX/RUSQL/releases/tag/v0.3.0) stays
-available for older archives.
+```rust,no_run
+use rusql::{Database, DatabaseResult, Value};
 
-To build and install from the tagged source on another target, use Rust 1.89 or
-newer:
-
-```sh
-cargo install --git https://github.com/TheHamiX/RUSQL.git --tag v0.4.0 --bin rusql
+fn main() -> DatabaseResult<()> {
+    let mut db = Database::open("app.db")?;
+    db.execute_atomic(
+        "CREATE TABLE readings(id INT PRIMARY KEY, note TEXT);
+         INSERT INTO readings VALUES(1, 'Ada');",
+    )?;
+    let insert = db.prepare("INSERT INTO readings VALUES(?,?)")?;
+    db.execute_prepared(&insert, &[Value::Integer(2), Value::Text("Linus".into())])?;
+    for row in db.query_params("SELECT note FROM readings WHERE id >= ? ORDER BY id", &[Value::Integer(1)])? {
+        println!("{:?}", row?);
+    }
+    Ok(())
+}
 ```
 
-The prebuilt archive is Linux-only. The source and tests build on Linux, macOS
-and Windows, and hosted CI runs fmt, Clippy, debug/release/doc tests and
-examples on all three platforms, plus the Rust 1.89 MSRV check; hard-memory
-acceptance runs remain Linux-only. On Unix, durable storage syncs the parent
-directory. On Windows, durable storage syncs files and relies on NTFS metadata
-journaling because the standard library cannot sync a directory.
+More CLI examples:
 
 ```sh
 cargo run --release -- app.db --atomic -f examples/embedded.sql
@@ -44,7 +79,30 @@ cargo run --release -- app.db -e "SELECT COUNT(*) FROM projects"
 cargo run --example disk -- example.db
 ```
 
-## Build and run
+## Install
+
+Prebuilt archives are attached to tagged GitHub releases for **Linux x86_64 GNU**. Download the [v0.5.0 release](https://github.com/TheHamiX/RUSQL/releases/tag/v0.5.0) archive and `SHA256SUMS`, verify and unpack:
+
+```sh
+gh release download v0.5.0 --repo TheHamiX/RUSQL \
+  --pattern 'rusql-v0.5.0-x86_64-unknown-linux-gnu.tar.gz' \
+  --pattern SHA256SUMS
+sha256sum -c SHA256SUMS
+tar -xzf rusql-v0.5.0-x86_64-unknown-linux-gnu.tar.gz
+./rusql-v0.5.0-x86_64-unknown-linux-gnu/rusql --help
+```
+
+Older releases such as [v0.4.0](https://github.com/TheHamiX/RUSQL/releases/tag/v0.4.0) stay available.
+
+To build and install from the tagged source on any supported target, use Rust 1.89 or newer:
+
+```sh
+cargo install --git https://github.com/TheHamiX/RUSQL.git --tag v0.5.0 --bin rusql
+```
+
+The prebuilt archive is Linux-only. The source and tests build on Linux, macOS and Windows, and hosted CI runs fmt, Clippy, debug/release/doc tests and examples on all three platforms, plus the Rust 1.89 MSRV check; hard-memory acceptance runs remain Linux-only. On Unix, durable storage syncs the parent directory. On Windows, durable storage syncs files and relies on NTFS metadata journaling because the standard library cannot sync a directory.
+
+### Build and run
 
 ```sh
 cargo build --release
@@ -52,25 +110,22 @@ cargo run -- --help
 cargo install --path . --bin rusql
 ```
 
-A database path is required. On Unix, durable storage also syncs the parent directory; Windows relies on file flushes and NTFS metadata journaling.
-
-Run UTF-8 SQL with `-e`, `-f FILE`, `-f -` or piped stdin:
+A database path is required. Run UTF-8 SQL with `-e`, `-f FILE`, `-f -` or piped stdin:
 
 ```sh
 printf 'SELECT 2 + 3 AS answer;\n' | target/release/rusql app.db
 target/release/rusql app.db --cache-pages 32 --sort-bytes 1048576 -f workload.sql
 ```
 
-The runner buffers one bounded statement at a time and streams SELECT output. A script can exceed the statement byte limit. It stops on the first error and returns a nonzero status. Prior committed statements remain committed. `--atomic` stages the entire script in one disk transaction and withholds output in a disk spool until commit; transaction-control statements are rejected in that mode. An unclosed explicit transaction rolls back at EOF.
+The runner buffers one bounded statement at a time and streams SELECT output. A script can exceed the statement byte limit. It stops on the first error and returns a nonzero status; prior committed statements remain committed. `--atomic` stages the entire script in one disk transaction and withholds output in a disk spool until commit; transaction-control statements are rejected in that mode. An unclosed explicit transaction rolls back at EOF.
 
 `rusql-disk` and `rusql-v2` select the same disk engine. The explicitly named `rusql-memory` and `rusql-memory-v2` runners exercise resident reference implementations.
 
-`examples/disk.rs` demonstrates the persistent disk engine. `examples/embedded.rs`
-and `examples/prepared.rs` deliberately use `MemoryDatabase` as resident reference
-examples; they are not the persistence path. `examples/v2.rs` demonstrates the
-separate WAL-backed resident reference engine and its optional page view.
+`examples/disk.rs` demonstrates the persistent disk engine. `examples/embedded.rs` and `examples/prepared.rs` deliberately use `MemoryDatabase` as resident reference examples; they are not the persistence path. `examples/v2.rs` demonstrates the separate WAL-backed resident reference engine and its optional page view.
 
 ## Embedded library
+
+`Database`, `DiskDatabase` and `v2::Database` name the same disk engine. `DatabaseOptions`, `DatabaseError` and `DatabaseResult` expose its configuration and error types. `MemoryDatabase` and `v2::MemoryDatabase` are explicit resident reference engines used by SQL equivalence and format tests; disk execution never falls back to them.
 
 ```rust,no_run
 use rusql::{Database, DatabaseResult, Value};
@@ -95,18 +150,7 @@ fn main() -> DatabaseResult<()> {
 }
 ```
 
-`Database`, `DiskDatabase` and `v2::Database` name the same disk engine. `DatabaseOptions`, `DatabaseError` and `DatabaseResult` expose its configuration and error types. `MemoryDatabase` and `v2::MemoryDatabase` are explicit resident reference engines used by SQL equivalence and format tests; disk execution never falls back to them.
-
-`Database::default_options()` returns `DatabaseOptions`. Use
-`Database::open_with_options(path, options)` to tune page-cache capacity and
-maximum page-value size (`options.pager_options`), SQL/storage/value bounds
-(`options.limits`), intermediate-row/byte and join-work limits
-(`options.query_limits`), output/work/cancellation limits
-(`options.execution_limits`), and WAL/metadata/snapshot-retention limits.
-These are separate controls: a SQL work ceiling is not a wall-clock deadline,
-and an intermediate/output ceiling does not cap total process RSS. Disk defaults
-remove aggregate intermediate-result quotas while retaining other limits; set
-smaller explicit quotas when the workload needs a deterministic logical ceiling.
+`Database::default_options()` returns `DatabaseOptions`. Use `Database::open_with_options(path, options)` to tune page-cache capacity and maximum page-value size (`options.pager_options`), SQL/storage/value bounds (`options.limits`), intermediate-row/byte and join-work limits (`options.query_limits`), output/work/cancellation limits (`options.execution_limits`), and WAL/metadata/snapshot-retention limits. These are separate controls: a SQL work ceiling is not a wall-clock deadline, and an intermediate/output ceiling does not cap total process RSS. Disk defaults remove aggregate intermediate-result quotas while retaining other limits; set smaller explicit quotas when the workload needs a deterministic logical ceiling.
 
 ```rust,no_run
 use rusql::Database;
@@ -126,16 +170,7 @@ db.execute_sql("CREATE TABLE events(id INT PRIMARY KEY, name TEXT)")?;
 
 `execute_sql`, `execute_prepared`, `execute_atomic` and `row_ids` deliberately collect their **returned output**. Use cursors when output itself is large. SQL source tables and intermediate relations still stay on disk.
 
-The separate `v2::MemoryDatabase` exposes an optional page projection through
-`snapshot().paged_snapshot()`. `PagedSqlSnapshot::scan_table` reads that view by
-stable row identity; `execute_sql(sql, PagedReadLimits)` is a read-only adapter
-that first materializes every live table into a bounded catalog, then runs the
-full dialect. Its default materialization ceiling is 100,000 rows and 64 MiB of
-row payload; unrelated large tables can therefore make this adapter fail. This
-path is for explicit comparison and page-view use, not for the primary
-disk-backed SQL API and not a beyond-RAM query guarantee. The WAL remains
-authoritative; projection failures are reported by `paged_snapshot()` and do
-not change an acknowledged WAL commit or disable ordinary reference-engine SQL.
+The separate `v2::MemoryDatabase` exposes an optional page projection through `snapshot().paged_snapshot()`. `PagedSqlSnapshot::scan_table` reads that view by stable row identity; `execute_sql(sql, PagedReadLimits)` is a read-only adapter that first materializes every live table into a bounded catalog, then runs the full dialect. Its default materialization ceiling is 100,000 rows and 64 MiB of row payload; unrelated large tables can therefore make this adapter fail. This path is for explicit comparison and page-view use, not for the primary disk-backed SQL API and not a beyond-RAM query guarantee. The WAL remains authoritative; projection failures are reported by `paged_snapshot()` and do not change an acknowledged WAL commit or disable ordinary reference-engine SQL.
 
 ## Parameters
 
@@ -147,26 +182,7 @@ Prepare one statement, then supply Rust `Value`s without SQL interpolation. Hand
 - `parameter_count`, `parameter_name` and `parameter_index` describe slots. Parameters replace values, including LIMIT/OFFSET expressions; they cannot replace identifiers or DDL defaults.
 - `execute_sql` and `execute_atomic` preflight unbound parameters across the complete supplied batch before its first statement.
 
-## Supported dialect
-
-| Area | Supported |
-| --- | --- |
-| Types | signed 64-bit INTEGER, 64-bit REAL, TEXT, BOOLEAN, BLOB, NULL |
-| Schema | CREATE/DROP TABLE, IF [NOT] EXISTS; `CREATE TABLE ... AS SELECT`; connection-local `CREATE TEMP/TEMPORARY TABLE` with `temp.name` resolution and shadowing of unqualified main names (explicit `main.name` still names the main table); column `COLLATE BINARY|NOCASE|RTRIM`; ALTER RENAME, ADD/DROP COLUMN or named CONSTRAINT; CREATE/DROP VIEW (IF [NOT] EXISTS, optional column list) |
-| Constraints | column/composite PRIMARY KEY and UNIQUE; NOT NULL, constant DEFAULT, CHECK, FOREIGN KEY; column-level `INTEGER PRIMARY KEY AUTOINCREMENT` |
-| Indexes | CREATE [UNIQUE] INDEX, DROP INDEX [IF EXISTS], composite keys; expression keys, key `COLLATE`, optional partial `WHERE predicate`; disk cost planner uses leading equality prefixes, single-column range bounds and composite equality joins |
-| Writes | multirow INSERT VALUES, INSERT SELECT, INSERT OR REPLACE/IGNORE/FAIL/ABORT/ROLLBACK, ON CONFLICT DO NOTHING and DO UPDATE UPSERT, `RETURNING` (`*`, `table.*`, expressions, aliases), UPDATE and `UPDATE ... FROM` (joins, derived sources, target aliases, `RETURNING`), DELETE; ORDER BY and LIMIT/OFFSET on UPDATE and DELETE; correlated subqueries and WITH / WITH RECURSIVE |
-| Queries | SELECT, aliases, `*` / `table.*`, DISTINCT, WHERE, INNER/LEFT/CROSS/NATURAL JOIN and JOIN ... USING, GROUP BY/HAVING (output aliases allowed), ORDER BY (column, alias, expression, `COLLATE` or 1-based ordinal), LIMIT/OFFSET; standalone `VALUES (...)` |
-| Composition | UNION / UNION ALL / INTERSECT / INTERSECT ALL / EXCEPT / EXCEPT ALL (left-to-right fold), recursive and nonrecursive CTEs, nonlateral derived sources (including `(VALUES ...) AS v`), views in FROM/JOIN/subqueries/DML, scalar / EXISTS / IN subqueries with correlation |
-| Introspection | read-only `PRAGMA table_info(t)`, `table_xinfo(t)`, `table_list`, `index_list(t)`, `index_info(i)`, `foreign_key_list(t)`, `integrity_check`, `foreign_keys`, `database_list`, `encoding`, `journal_mode`, `page_size`, `collation_list` |
-| Triggers | `CREATE TRIGGER [IF NOT EXISTS] name [BEFORE|AFTER] {INSERT|UPDATE [OF cols]|DELETE} ON table [FOR EACH ROW] [WHEN expr] BEGIN <DML>; ... END`, `DROP TRIGGER [IF EXISTS]`; `OLD.col`/`NEW.col` scope |
-| Attach | `ATTACH [DATABASE] 'file' AS name`, `DETACH [DATABASE] name`; `name.table`, `name.table.col` and `name.table.*` references |
-| Expressions | arithmetic, bitwise `&` `|` `<<` `>>` `~`, comparison, three-valued AND/OR/NOT, concatenation, IS [NOT] NULL, IS / IS NOT, BETWEEN/IN/LIKE/GLOB, CASE, CAST, postfix `COLLATE BINARY|NOCASE|RTRIM` |
-| Aggregates | COUNT, SUM, AVG, MIN, MAX; DISTINCT arguments and COUNT(*) |
-| Window functions | ROW_NUMBER, RANK, DENSE_RANK, COUNT, SUM, AVG, MIN, MAX; OVER ([PARTITION BY ...] [ORDER BY ...] [ROWS/RANGE frame]); frames support BETWEEN with UNBOUNDED/N PRECEDING/FOLLOWING and CURRENT ROW; aggregate windows use the whole partition without ORDER BY and a peers-inclusive running frame with ORDER BY |
-| Functions | COALESCE/IFNULL/NULLIF/TYPEOF; text case/length/trim (optional character set)/substring/replace/instr/hex/unhex/quote/unicode/char/concat/concat_ws; ABS/FLOOR/CEIL/ROUND/SQRT/POWER/SIGN/MOD/LN/LOG/LOG2/LOG10/EXP; IIF/IF, LIKELY/UNLIKELY/LIKELIHOOD, LIKE/GLOB, PRINTF/FORMAT; scalar MIN/MAX with two or more arguments |
-| Transactions | BEGIN / START TRANSACTION, COMMIT / END, ROLLBACK; SAVEPOINT name, RELEASE [SAVEPOINT] name, ROLLBACK [TRANSACTION] TO [SAVEPOINT] name |
-| Comments | line comments and nested block comments |
+## SQL dialect
 
 Names are ASCII case-insensitive, including quoted names. Strings use single quotes with doubled quotes for escaping; identifiers use double quotes or backticks. NULL comparisons remain unknown; WHERE keeps true values. Lazy boolean/CASE/NULL functions evaluate necessary branches. Binding errors still surface on empty inputs. Results require ORDER BY for a defined order. Numeric comparisons preserve large integers, signed-zero equality and consistent NaN collection keys.
 
@@ -180,41 +196,95 @@ COMMIT;
 SELECT u.name,COUNT(n.id) FROM users u LEFT JOIN notes n ON u.id=n.user_id GROUP BY u.name;
 ```
 
+### Supported at a glance
+
+| Area | Supported |
+| --- | --- |
+| Types | signed 64-bit INTEGER, 64-bit REAL, TEXT, BOOLEAN, BLOB, NULL |
+| Schema | CREATE/DROP TABLE, IF [NOT] EXISTS; `CREATE TABLE ... AS SELECT`; connection-local `CREATE TEMP/TEMPORARY TABLE` with `temp.name` resolution and shadowing of unqualified main names (explicit `main.name` still names the main table); column `COLLATE BINARY\|NOCASE\|RTRIM`; ALTER RENAME, ADD/DROP COLUMN or named CONSTRAINT; CREATE/DROP VIEW (IF [NOT] EXISTS, optional column list) |
+| Constraints | column/composite PRIMARY KEY and UNIQUE; NOT NULL, constant DEFAULT, CHECK, FOREIGN KEY; column-level `INTEGER PRIMARY KEY AUTOINCREMENT` |
+| Indexes | CREATE [UNIQUE] INDEX, DROP INDEX [IF EXISTS], composite keys; expression keys, key `COLLATE`, optional partial `WHERE predicate`; cost planner uses leading equality prefixes, single-column range bounds and composite equality joins |
+| Writes | multirow INSERT VALUES, INSERT SELECT, INSERT OR REPLACE/IGNORE/FAIL/ABORT/ROLLBACK, ON CONFLICT DO NOTHING and DO UPDATE UPSERT, `RETURNING` (`*`, `table.*`, expressions, aliases), UPDATE and `UPDATE ... FROM` (joins, derived sources, target aliases, `RETURNING`), DELETE; ORDER BY and LIMIT/OFFSET on UPDATE and DELETE; correlated subqueries and WITH / WITH RECURSIVE |
+| Queries | SELECT, aliases, `*` / `table.*`, DISTINCT, WHERE, INNER/LEFT/CROSS/NATURAL JOIN and JOIN ... USING, GROUP BY/HAVING (output aliases allowed), ORDER BY (column, alias, expression, `COLLATE` or 1-based ordinal), LIMIT/OFFSET; standalone `VALUES (...)` |
+| Composition | UNION / UNION ALL / INTERSECT / INTERSECT ALL / EXCEPT / EXCEPT ALL (left-to-right fold), recursive and nonrecursive CTEs, nonlateral derived sources (including `(VALUES ...) AS v`), views in FROM/JOIN/subqueries/DML, scalar / EXISTS / IN subqueries with correlation |
+| Views | CREATE/DROP VIEW (IF [NOT] EXISTS, optional column list); views in FROM/JOIN/subqueries/CTEs/DML predicates; view DML through matching `INSTEAD OF` triggers (`INSERT [column list or SELECT]`, `UPDATE`, `DELETE`, `RETURNING` view rows, ORDER BY/LIMIT/OFFSET); no view defaults, constraints or value coercion; `UPDATE ... FROM` and conflict clauses rejected on views |
+| Triggers | `CREATE TRIGGER [IF NOT EXISTS] name [BEFORE\|AFTER\|INSTEAD OF] {INSERT\|UPDATE [OF cols]\|DELETE} ON table_or_view [FOR EACH ROW] [WHEN expr] BEGIN <DML>; ... END`, `DROP TRIGGER [IF EXISTS]`; BEFORE/AFTER on tables, INSTEAD OF on views; `OLD.col`/`NEW.col` scope; nesting and 64-level depth limit; persistent in catalog/WAL and included in schema and dumps |
+| Introspection | read-only `PRAGMA table_info(t)`, `table_xinfo(t)`, `table_list`, `index_list(t)`, `index_info(i)`, `foreign_key_list(t)`, `integrity_check`, `foreign_keys`, `database_list`, `encoding`, `journal_mode`, `page_size`, `collation_list` |
+| Attach | `ATTACH [DATABASE] 'file' AS name`, `DETACH [DATABASE] name`; `name.table`, `name.table.col` and `name.table.*` references |
+| Expressions | arithmetic, bitwise `&` `\|` `<<` `>>` `~`, comparison, three-valued AND/OR/NOT, concatenation, IS [NOT] NULL, IS / IS NOT, BETWEEN/IN/LIKE/GLOB, CASE, CAST, postfix `COLLATE BINARY\|NOCASE\|RTRIM` |
+| Aggregates | COUNT, SUM, AVG, MIN, MAX; DISTINCT arguments and COUNT(*) |
+| Window functions | ROW_NUMBER, RANK, DENSE_RANK, COUNT, SUM, AVG, MIN, MAX; OVER ([PARTITION BY ...] [ORDER BY ...] [ROWS/RANGE frame]); frames support BETWEEN with UNBOUNDED/N PRECEDING/FOLLOWING and CURRENT ROW; aggregate windows use the whole partition without ORDER BY and a peers-inclusive running frame with ORDER BY |
+| Functions | COALESCE/IFNULL/NULLIF/TYPEOF; text case/length/trim (optional character set)/substring/replace/instr/hex/unhex/quote/unicode/char/concat/concat_ws; ABS/FLOOR/CEIL/ROUND/SQRT/POWER/SIGN/MOD/LN/LOG/LOG2/LOG10/EXP; IIF/IF, LIKELY/UNLIKELY/LIKELIHOOD, LIKE/GLOB, PRINTF/FORMAT; scalar MIN/MAX with two or more arguments |
+| Transactions | BEGIN / START TRANSACTION, COMMIT / END, ROLLBACK; SAVEPOINT name, RELEASE [SAVEPOINT] name, ROLLBACK [TRANSACTION] TO [SAVEPOINT] name |
+| Comments | line comments and nested block comments |
+
+### Constraints and foreign keys
+
 Foreign-key actions support NO ACTION, RESTRICT, CASCADE, SET NULL and SET DEFAULT. Cascades are bounded to 64 rounds. Atomic batches defer NO ACTION checking to the final batch state; RESTRICT stays immediate. Statement failures restore their private savepoint. Renames preserve constraint references and stable identities. Cyclic references roundtrip through SQL dump/restore.
 
-Disk indexes store ordered composite keys plus a row id, so leading equality prefixes and single-column range bounds (`<`, `<=`, `>`, `>=`, `BETWEEN`) scan only matching index entries; the full WHERE/ON predicate always decides every row. Key components longer than 32 encoded bytes are stored as fixed-size digests so long TEXT/BLOB keys still fit a page; equality probes and joins match digests, while range probes on an index that holds any digest fall back to a full scan. A small cost-based planner compares full-scan and index costs and chooses the cheapest access path for SELECT, UPDATE, DELETE and equality joins. Costs use fixed selectivity estimates (no persisted ANALYZE statistics), disjunctions fall back to a scan, and columns that are not a leading index column cannot use the index. Index layout marker `3` covers collated, expression and partial indexes: index keys are normalized by their effective collation, expression keys evaluate deterministic target-column expressions, and partial indexes omit rows whose predicate is false/NULL. Files with layout marker `2` are readable through scans and rebuild as `3` on their first write; files written with the older unmarked hashed index layout still read through it and are upgraded once on their first write. Other joins and foreign-key checks can perform repeated scans: bounded RAM does not imply constant runtime.
+### Compound queries, CTEs and windows
 
-Disk commits are incremental: a row-only commit writes just its data pages and skips the unchanged catalog checkpoint record. Pages orphaned by a committed transaction (old copy-on-write path pages and replaced overflow values) return to an in-memory free list and are reused in place by later commits when no snapshot reader is alive. While any snapshot (including clones, cursors and pinned snapshots) is alive, pages freed by commits are kept and not reused. Rewriting a leaf drops deleted-key tombstones whenever a live entry remains; a fully deleted leaf keeps its tombstones until another live entry reuses it or `vacuum` compacts it. The free list is not persisted: after reopen those pages stay until `vacuum` copies only live rows, schema, indexes and metadata (preserving identities and REAL bits). Page-file headers and 4096-byte pages are CRC-32 checksummed and validated for type, layout, identity, generation and snapshot frontier; corrupt, truncated or stale pages fail closed.
+UNION, INTERSECT and EXCEPT (including the ALL forms) compare complete rows by Value equality, including NULL, and retain types without cross-arm coercion. Mixed chains fold left to right. Compound ORDER BY accepts unique unqualified first-arm output names; local tails and parenthesized compound arms are rejected. Recursive CTEs (`WITH RECURSIVE`) iterate a base arm and one or more UNION / UNION ALL recursive arms; recursive arms cannot use aggregates, GROUP BY, INTERSECT/EXCEPT or a global ORDER BY / LIMIT, and iteration stops after 1000 rounds with an error. `SAVEPOINT` outside a transaction starts one; `RELEASE` discards a savepoint and later ones without committing. `INTERSECT ALL` and `EXCEPT ALL` keep row multiplicities. GROUP BY accepts 1-based output ordinals and output aliases; ORDER BY accepts them in plain and compound SELECTs. Type length/precision/scale parameters (`VARCHAR(255)`, `DECIMAL(10,2)`) parse and are ignored. Window functions are allowed only in SELECT projections and ORDER BY of non-grouped queries. They support `ROWS` and `RANGE` frames (`BETWEEN ... AND ...` or a single start bound); RANGE offsets need exactly one numeric ORDER BY term and treat NULLs as peers. Window functions reject DISTINCT arguments, nested aggregates, GROUP BY together with aggregates, and `GROUPS` frames.
 
-Recursive CTEs (`WITH RECURSIVE`) iterate a base arm and one or more UNION / UNION ALL recursive arms. Recursive arms cannot use aggregates, GROUP BY, INTERSECT/EXCEPT or a global ORDER BY / LIMIT, and iteration stops after 1000 rounds with an error. `SAVEPOINT` outside a transaction starts one; `RELEASE` discards a savepoint and later ones without committing. `INTERSECT ALL` and `EXCEPT ALL` keep row multiplicities. GROUP BY accepts 1-based output ordinals and output aliases; ORDER BY accepts them in plain and compound SELECTs. Type length/precision/scale parameters (`VARCHAR(255)`, `DECIMAL(10,2)`) parse and are ignored. Window functions are allowed only in SELECT projections and ORDER BY of non-grouped queries. They support `ROWS` and `RANGE` frames (`BETWEEN ... AND ...` or a single start bound); RANGE offsets need exactly one numeric ORDER BY term and treat NULLs as peers. Window functions reject DISTINCT arguments, nested aggregates, GROUP BY together with aggregates, and `GROUPS` frames.
+### AUTOINCREMENT, joins and row filtering
 
-`INTEGER PRIMARY KEY AUTOINCREMENT` assigns the omitted or NULL key a fresh integer (one more than the last value ever used) in both engines. Explicit integers advance the counter. The counter persists across reopen and is never reused after delete; it is not exposed as a `sqlite_sequence` table, and ALTER TABLE ADD cannot add an AUTOINCREMENT column. `NATURAL JOIN` and `JOIN ... USING (...)` derive equality conditions from shared or listed columns for INNER and LEFT joins; common columns stay separate in `*` output, so select them with table qualifiers (unqualified shared names are reported as ambiguous). `HAVING` resolves output aliases like `GROUP BY`. Standalone `VALUES (...)` accepts ORDER BY and LIMIT/OFFSET and works as a derived source or CTE body. `UPDATE` and `DELETE` accept `ORDER BY` and `LIMIT/OFFSET`; the disk engine buffers matched rows in memory when these clauses are used.
+`INTEGER PRIMARY KEY AUTOINCREMENT` assigns the omitted or NULL key a fresh integer (one more than the last value ever used) in all three engines. Explicit integers advance the counter. The counter persists across reopen and is never reused after delete; it is not exposed as a `sqlite_sequence` table, and ALTER TABLE ADD cannot add an AUTOINCREMENT column. `NATURAL JOIN` and `JOIN ... USING (...)` derive equality conditions from shared or listed columns for INNER and LEFT joins; common columns stay separate in `*` output, so select them with table qualifiers (unqualified shared names are reported as ambiguous). `HAVING` resolves output aliases like `GROUP BY`. Standalone `VALUES (...)` accepts ORDER BY and LIMIT/OFFSET and works as a derived source or CTE body. `UPDATE` and `DELETE` accept `ORDER BY` and `LIMIT/OFFSET`; the disk engine buffers matched rows in memory when these clauses are used.
+
+### Upserts and conflict clauses
 
 INSERT conflict clauses follow SQLite-style resolution: `INSERT OR REPLACE` deletes rows conflicting on any PRIMARY KEY/UNIQUE constraint (filling a NULL NOT NULL column from its default when present), `OR IGNORE` skips conflicting or locally invalid rows, `OR ABORT` (the default) rolls back the statement, `OR FAIL` keeps rows inserted before the conflict, and `OR ROLLBACK` rolls back the transaction and ends it. `ON CONFLICT [(columns)] DO NOTHING` skips matching uniqueness conflicts, while `DO UPDATE SET ... [WHERE ...]` updates the conflicting row using existing columns and the `excluded.*` row; DO UPDATE requires a plain-column target matching a PRIMARY KEY or UNIQUE constraint. NULL values do not conflict in UNIQUE keys, CHECK and NOT NULL constraints still apply, and unsupported expression, `COLLATE`, ordered or partial-index conflict targets are rejected explicitly. `INSERT ... SELECT` supports both forms in all three engines.
 
+### RETURNING
+
 `RETURNING` is supported on top-level `INSERT`, `INSERT ... SELECT`, `UPDATE` and `DELETE` in the memory, v2 and disk engines. It accepts `*`, `table.*`, expressions and optional `AS` aliases with the same output column names as SELECT; the target table is the only directly referenceable table, and top-level aggregate or window functions are rejected while subqueries may contain them. `INSERT` and `UPDATE` return the post-change row (including defaults, generated AUTOINCREMENT keys and the updated row for `ON CONFLICT DO UPDATE`), and `DELETE` returns the removed row. `INSERT OR IGNORE` and skipped `DO NOTHING`/`WHERE` upserts return no row, and empty inputs or zero-row matches return an empty result with the validated columns. Rows are accumulated in memory and returned only after all modifications, triggers and constraints succeed, with statement-start snapshot visibility for subqueries; AFTER triggers do not change returned values. `RETURNING` is rejected inside trigger bodies. Errors roll back the statement (with `OR FAIL`, earlier rows remain but no partial `RETURNING` rows are returned), prepared statements may bind positional or named parameters in `RETURNING` expressions, and output row/byte and work limits apply to returned rows. On the disk database, `changes()` and `last_insert_rowid()` reflect `RETURNING` statements normally.
+
+### CREATE TABLE ... AS SELECT
 
 `CREATE TABLE name AS SELECT ...` (with optional `IF NOT EXISTS`, `TEMP/TEMPORARY` and `temp.name`/`main.name`) creates the target only after the read query succeeds and every output value coerces. Output column names come from the query, must be non-empty and unique, and column types come from the source columns or expression inference (`INTEGER`, `REAL`, `TEXT` fallback); empty results still create the typed columns, and `NULL` values remain `NULL`. Duplicate output names, unknown columns, query errors, coercion failures and output row/byte limits leave no partial table. CTAS tables persist in catalog storage, dumps and schema export.
 
-Temporary tables are connection-local and shadow main tables for unqualified names; `temp.name`, `main.name` and their qualified columns/stars resolve the requested namespace, and `temp` is never serialized into the catalog, WAL checkpoints, schema export or dumps and does not persist across reopen. Temporary tables support the same CREATE/ALTER/DROP, DML, CTAS, indexes, AUTOINCREMENT, PRIMARY KEY/UNIQUE/NOT NULL/CHECK and rollback semantics within their connection; triggers on temporary tables are rejected. `PRAGMA table_info`/`index_list` and `table_list` resolve the temp shadow and report its `temp` schema. `UPDATE ... FROM` follows SQLite's join rule: each target row is updated at most once using one arbitrary matching source row (the first matching row here), with joins, derived/aggregate sources, target aliases and joins, `WHERE`, `ORDER BY`/`LIMIT/OFFSET`, `RETURNING`, triggers and constraints. Duplicate target/source aliases are rejected; a self-join requires a distinct source alias. Unmatched rows and empty sources affect zero rows, `NULL` assignments remain `NULL`, and statement/transaction rollback restores rows on errors, constraint failures and output limits.
+### Temporary tables and UPDATE ... FROM
+
+Temporary tables are connection-local and shadow main tables for unqualified names; `temp.name`, `main.name` and their qualified columns/stars resolve the requested namespace, and `temp` is never serialized into the catalog, WAL checkpoints, schema export or dumps and does not persist across reopen. Temporary tables support the same CREATE/ALTER/DROP, DML, CTAS, indexes, AUTOINCREMENT, PRIMARY KEY/UNIQUE/NOT NULL/CHECK and rollback semantics within their connection; triggers on temporary tables are rejected. `PRAGMA table_info`/`index_list` and `table_list` resolve the temp shadow and report its `temp` schema.
+
+`UPDATE ... FROM` follows SQLite's join rule: each target row is updated at most once using one arbitrary matching source row (the first matching row here), with joins, derived/aggregate sources, target aliases and joins, `WHERE`, `ORDER BY`/`LIMIT/OFFSET`, `RETURNING`, triggers and constraints. Duplicate target/source aliases are rejected; a self-join requires a distinct source alias. Unmatched rows and empty sources affect zero rows, `NULL` assignments remain `NULL`, and statement/transaction rollback restores rows on errors, constraint failures and output limits.
+
+### COLLATE
 
 `COLLATE BINARY` (byte order), `COLLATE NOCASE` (ASCII A-Z folding) and `COLLATE RTRIM` (ignores trailing spaces) apply to TEXT values in comparisons (`=`, `!=`, `<`, `<=`, `>`, `>=`, `BETWEEN`, `IN`, `IS`, `CASE` and join equality), `ORDER BY`, `GROUP BY` and index keys; non-TEXT values keep their normal order and NULLs remain distinct/unknown. A column's declared `COLLATE` is its default for comparisons, ordering and index definitions; postfix `expr COLLATE name` overrides it (explicit COLLATE wins, right explicit over column defaults, then left column collation, otherwise BINARY). Unknown collation names, duplicate column `COLLATE`, and `COLLATE` in `ON CONFLICT` targets fail explicitly. Unique/PK constraints and unique indexes compare under their effective collations while NULL keys stay distinct, and rollback restores index maps and row state.
 
-`CREATE [UNIQUE] INDEX name ON table (expr [COLLATE name], ...) [WHERE predicate]` accepts deterministic scalar expressions over the target table's columns (no parameters, subqueries, aggregates, windows, `*` or other-table qualifiers) and partial predicates with the same restrictions. Expression and partial indexes are maintained by INSERT, UPDATE, DELETE, ALTER RENAME and rollback; partial indexes include only rows whose predicate is true, and unique partial indexes conflict only among included rows. The cost planner uses a collated or expression index only when the query has a matching expression and effective collation and, for a partial index, a top-level query conjunct matching its predicate; mismatched collations or missing partial predicates fall back to a scan, whose full predicate still decides every row. `PRAGMA index_info` reports expression keys as cid -2/NULL, `ALTER TABLE DROP COLUMN` rejects columns used by index expressions/predicates, and RENAME updates those expressions. Catalog storage keeps legacy `COL`/`IDX` records readable and adds optional column-collation/AUTOINCREMENT fields, a `FORMAT 2` marker and `IDX2` expression/predicate records when needed; dumps/restores and schema export preserve column `COLLATE`, expression keys and partial `WHERE` clauses.
+### Indexes and query planning
 
-Views are read-only named queries. `CREATE VIEW name [(columns)] AS SELECT ...` stores the rendered query in catalog storage and in WAL metadata; references expand to derived sources inside the enclosing statement, so views work in joins, subqueries, CTEs and DML predicates. Views can reference other views; cycles fail with `view cycle`. View definitions cannot use parameters. `DROP VIEW [IF EXISTS]` removes a view; a view and a table cannot share a name. `SELECT *` on a view returns the view's output columns.
+`CREATE [UNIQUE] INDEX name ON table (expr [COLLATE name], ...) [WHERE predicate]` accepts deterministic scalar expressions over the target table's columns (no parameters, subqueries, aggregates, windows, `*` or other-table qualifiers) and partial predicates with the same restrictions. Expression and partial indexes are maintained by INSERT, UPDATE, DELETE, ALTER RENAME and rollback; partial indexes include only rows whose predicate is true, and unique partial indexes conflict only among included rows. `PRAGMA index_info` reports expression keys as cid -2/NULL, `ALTER TABLE DROP COLUMN` rejects columns used by index expressions/predicates, and RENAME updates those expressions. Catalog storage keeps legacy `COL`/`IDX` records readable and adds optional column-collation/AUTOINCREMENT fields, a `FORMAT 2` marker and `IDX2` expression/predicate records when needed; dumps/restores and schema export preserve column `COLLATE`, expression keys and partial `WHERE` clauses.
+
+Disk indexes store ordered composite keys plus a row id, so leading equality prefixes and single-column range bounds (`<`, `<=`, `>`, `>=`, `BETWEEN`) scan only matching index entries; the full WHERE/ON predicate always decides every row. Key components longer than 32 encoded bytes are stored as fixed-size digests so long TEXT/BLOB keys still fit a page; equality probes and joins match digests, while range probes on an index that holds any digest fall back to a full scan. A small cost-based planner compares full-scan and index costs and chooses the cheapest access path for SELECT, UPDATE, DELETE and equality joins. Costs use fixed selectivity estimates (no persisted ANALYZE statistics), disjunctions fall back to a scan, and columns that are not a leading index column cannot use the index. Index layout marker `3` covers collated, expression and partial indexes: index keys are normalized by their effective collation, expression keys evaluate deterministic target-column expressions, and partial indexes omit rows whose predicate is false/NULL. Files with layout marker `2` are readable through scans and rebuild as `3` on their first write; files written with the older unmarked hashed index layout still read through it and are upgraded once on their first write. Other joins and foreign-key checks can perform repeated scans: bounded RAM does not imply constant runtime.
+
+### Views and INSTEAD OF triggers
+
+Views are named queries. `CREATE VIEW name [(columns)] AS SELECT ...` stores the rendered query in catalog storage and in WAL metadata; references expand to derived sources inside the enclosing statement, so views work in joins, subqueries, CTEs and DML predicates. Views can reference other views; cycles fail with `view cycle`. View definitions cannot use parameters. `DROP VIEW [IF EXISTS]` removes a view and its triggers; a view and a table cannot share a name. `SELECT *` on a view returns the view's output columns.
+
+DML on a view requires a matching `INSTEAD OF` trigger; without one, `INSERT`, `UPDATE` and `DELETE` fail with `cannot modify view '...' because it is a view`. `INSERT` maps its column list onto the view's output columns (omitted columns are `NULL`), supports `INSERT ... SELECT`, and `RETURNING` returns the trigger's `NEW` view row; `UPDATE` supports `SET`, `WHERE`, `ORDER BY`, `LIMIT/OFFSET` and target aliases, and returns the `NEW` row; `DELETE` supports `WHERE`, `ORDER BY`, `LIMIT/OFFSET` and returns the `OLD` row. View values are not coerced to view column types, and views have no defaults or constraints. `UPDATE ... FROM` and `INSERT` conflict clauses (`OR ...` / `ON CONFLICT`) are rejected explicitly on views. Affected-row counts report the view rows processed, and a failed trigger or validation rolls back the statement. Triggers fire per view row with `INSERT` `OLD` and `DELETE` `NEW` columns as `NULL`; view columns are validated against the view's output columns for `UPDATE OF` and `WHEN`, and trigger targets are validated when catalog storage loads.
+
+### Triggers
+
+Triggers run per row in the memory, v2 and disk engines. `CREATE TRIGGER [IF NOT EXISTS] name [BEFORE|AFTER|INSTEAD OF] {INSERT|UPDATE [OF cols]|DELETE} ON table_or_view [FOR EACH ROW] [WHEN expr] BEGIN <DML>; ... END` and `DROP TRIGGER [IF EXISTS]` are supported; `BEFORE` and `AFTER` require a table, while `INSTEAD OF` requires a view. Impossible forms are rejected explicitly (`cannot create INSTEAD OF trigger on table '...'`, `cannot create BEFORE trigger on view '...'`, `cannot create AFTER trigger on view '...'`, `no such view: ...`, `no such table: ...`), and triggers on temporary tables remain rejected. Body statements must be `INSERT`, `INSERT ... SELECT`, `UPDATE` or `DELETE`; `OLD` and `NEW` are read-only. Body DML can fire triggers on other tables and views; a trigger that fires itself deeper than 64 levels fails with `trigger recursion depth exceeded`, and a failed trigger rolls back the whole statement. Dropping a table or view drops its triggers. Trigger definitions persist in catalog storage and WAL/checkpoint metadata; `schema_sql` and CLI `.schema` include them after views, while `dump_sql` and CLI `.dump` include them after the table rows so restore can load data before recreating triggers. Disk restore parses trigger bodies as single statements, and no disk format or metadata fields changed.
+
+### Pragmas
 
 Pragmas are read-only introspection statements that return rows: `PRAGMA table_info(table)` (cid, name, type, notnull, dflt_value, pk), `table_xinfo(table)`, `table_list`, `index_list(table)`, `index_info(index)`, `foreign_key_list(table)`, `integrity_check`, `foreign_keys` (always 1), `database_list`, `encoding`, `journal_mode`, `page_size` and `collation_list`. Unknown pragmas, missing/extra arguments and setter forms (`PRAGMA x = y`) are rejected.
 
-Triggers run per row in the memory, v2 and disk engines. Body statements must be `INSERT`, `INSERT ... SELECT`, `UPDATE` or `DELETE`; `INSTEAD OF` triggers are rejected. `OLD` and `NEW` are read-only. A trigger that fires itself deeper than 64 levels fails with `trigger recursion depth exceeded`, and a failed trigger rolls back the whole statement. Dropping a table drops its triggers. Trigger definitions persist in catalog storage and WAL/checkpoint metadata; `schema_sql` and CLI `.schema` include them, while `dump_sql` and CLI `.dump` currently omit them.
+### ATTACH
 
 `ATTACH` makes another database visible as `name.table` for SELECT, JOIN, INSERT, UPDATE and DELETE. A catalog-format file is read and written, and writes are saved back to its file. A paged disk-format file is readable but read-only (`attached database name is read-only`). Triggers cannot be created on attached tables, and DDL (`CREATE TABLE` etc.) on attached tables is not supported. Attached databases are not part of SQL dump. In the v2 and disk engines attachment state is kept in commit metadata, so it also survives reopening the main database; this differs from SQLite where ATTACH is per connection.
 
+### Expressions and scalar functions
+
 Bitwise operators work on 64-bit integers; REAL operands truncate, and TEXT/BLOB operands fail (unlike SQLite's implicit numeric conversion). A negative shift count reverses the direction, and counts of 64 or more yield zero or the sign fill. `IS` / `IS NOT` is null-safe value equality with RUSQL's typed values, so `1 IS '1'` is false. `GLOB` is case-sensitive and supports `*`, `?`, `[...]`, `^` negation and `a-z` ranges. `min(a, b, ...)` and `max(a, b, ...)` are scalar when given two or more arguments and aggregates with one; any NULL argument makes the scalar form NULL. `printf`/`format` supports flags `- + space 0 #`, width and precision (including `*`), and conversions `d i u o x X f e E g G s q Q w c %`; unknown conversions are emitted literally and missing arguments act as NULL or 0.
 
-Unsupported syntax returns an error: `GROUPS` window frames, `INTERSECT DISTINCT` / `EXCEPT DISTINCT`, `VALUES` as a compound arm, DISTINCT ordering outside its select list, `INSTEAD OF` triggers, and PRAGMA setters. This is an independently developed dialect, API and file format.
+### Unsupported syntax
 
-## Binary values and interchange
+Unsupported syntax returns an error: `GROUPS` window frames, `INTERSECT DISTINCT` / `EXCEPT DISTINCT`, `VALUES` as a compound arm, DISTINCT ordering outside its select list, and PRAGMA setters. This is an independently developed dialect, API and file format.
+
+## Interchange and CLI
 
 Use `Value::Blob(Vec<u8>)` or `X'00FF'` literals. BLOB, TEXT, NULL and empty values remain distinct. Binary assignment requires BLOB or NULL; explicit text casts validate UTF-8. Comparisons, grouping, constraints and index candidates support blobs.
 
@@ -234,7 +304,7 @@ Exact portable export and legacy text export publish atomically to fresh destina
 
 `Database::import` and CLI `--import` also read SQLite 3 database files (read-only). The importer parses rowid table B-trees, overflow chains and UTF-8/UTF-16 records, then replays tables, indexes, views and triggers and restores AUTOINCREMENT counters in one validated transaction. Values are coerced to declared column types; incompatible values, WITHOUT ROWID or virtual tables, pending `-wal`/`-journal` sidecars and SQLite-only schema syntax fail with a clear error. RUSQL never writes the SQLite format.
 
-SQLite-style API helpers are available on the disk `Database`: `execute_batch` runs a script and stops at the first error, `changes` reports rows changed by the last INSERT/UPDATE/DELETE, and `last_insert_rowid` reports the inserted INTEGER primary key (or the internal row id for other tables). `schema_sql` emits schema definitions only.
+SQLite-style API helpers are available on the disk `Database`: `execute_batch` runs a script and stops at the first error, `changes` reports rows changed by the last INSERT/UPDATE/DELETE, and `last_insert_rowid` reports the inserted INTEGER primary key (or the internal row id for other tables). `schema_sql` emits schema definitions only, including triggers.
 
 Scripts passed to the CLI may use sqlite3-style dot commands: `.tables [pattern]`, `.schema`, `.indexes [pattern]`, `.databases`, `.mode list|tabs|csv|column|insert [table]`, `.headers on|off`, `.footer on|off`, `.separator text`, `.nullvalue text`, `.read file`, `.import file table`, `.dump`, `.quit` and `.help`. Flags `-header`, `-noheader`, `-list`, `-tabs`, `-csv`, `-separator`, `-nullvalue` and `-cmd command` set the initial state. Default output keeps tab-separated headers and the `(N rows)` footer. `.mode column` draws fixed-width aligned columns with a dashed rule under the headers and right-aligns numeric columns; it buffers the whole result, so it fails above 1,000,000 rows or 64 MiB of cell text (use `list` or `csv` for larger output). Pattern filters for `.schema`/`.dump` are not supported.
 
@@ -242,13 +312,15 @@ Scripts passed to the CLI may use sqlite3-style dot commands: `.tables [pattern]
 
 WAL frames, checkpoint descriptors and 4096-byte pages are versioned and CRC-32 validated. Private pages are synced before a fixed-size root journal record is appended and synced. Journal sync decides commit. A later redundant-manifest failure preserves the committed receipt and fences writes until reopen. Ambiguous journal failures report `OutcomeUnknown`; callers must reopen and reconcile instead of assuming rollback. Recovery streams descriptors without reconstructing all rows, truncates only an incomplete WAL tail and fails closed on corrupt, duplicate, gapped or oversized records. Checkpoint publication replaces `.checkpoint` before rotating the WAL header.
 
+Disk commits are incremental: a row-only commit writes just its data pages and skips the unchanged catalog checkpoint record. Pages orphaned by a committed transaction (old copy-on-write path pages and replaced overflow values) return to an in-memory free list and are reused in place by later commits when no snapshot reader is alive. While any snapshot (including clones, cursors and pinned snapshots) is alive, pages freed by commits are kept and not reused. Rewriting a leaf drops deleted-key tombstones whenever a live entry remains; a fully deleted leaf keeps its tombstones until another live entry reuses it or `vacuum` compacts it. The free list is not persisted: after reopen those pages stay until `vacuum` copies only live rows, schema, indexes and metadata (preserving identities and REAL bits). Page-file headers and 4096-byte pages are CRC-32 checksummed and validated for type, layout, identity, generation and snapshot frontier; corrupt, truncated or stale pages fail closed.
+
 Keep the root journal, `.pages` and `.checkpoint` files together. Use export for a consistent backup. The page file is append-only; rollback, update and delete can leave unreachable pages. `Database::vacuum(DEST)` (CLI `--vacuum DEST`) writes a compacted fresh database that contains only live rows, schema, indexes and metadata with preserved identities and REAL bits, using bounded RAM while the source and its pinned snapshots stay intact. `DEST` must be fresh and must not alias the source or its reserved sidecars; the temporary snapshot and sidecars are removed on success, cancellation or error, and an interrupted destination migration keeps its documented incomplete marker. Open DEST instead of the old file to reclaim disk space.
 
 RAM contains bounded schema/metadata, configured cache pages, sort runs/merge readers and individual decoded records. A single record must fit its record limit. Aggregate database size does not determine resident memory. `Database::default_options()` lifts total intermediate relation quotas for disk execution; explicitly lower logical quotas still apply. Work, output, SQL, metadata and per-value limits remain independent. Query collectors enforce output limits; streaming APIs permit larger output.
 
 Set `RUSQL_TEMP_DIR` to an existing trusted directory on a disk filesystem if the host default is tmpfs. Scratch leases clean up on normal completion/error/drop; abrupt process exit may leave scratch for offline cleanup. Files are not encrypted; advisory locking assumes cooperating processes and trusted paths. Connected snapshots and writers share one coordinator; independent processes cannot concurrently open the same database for writing.
 
-## Source map and development
+## Source map
 
 | Module | Responsibility |
 | --- | --- |
@@ -260,6 +332,8 @@ Set `RUSQL_TEMP_DIR` to an existing trusted directory on a disk filesystem if th
 | `lexer`, `parser`, `ast`, `statement`, `params` | bounded parsing and reusable bound syntax |
 | `eval`, `validate`, `schema`, `value` | shared SQL semantics and schema rules |
 | `db`, `query`, resident v2 adapter | explicit reference engines and shared batch tools |
+
+## Development
 
 ```sh
 cargo fmt --all -- --check
@@ -276,11 +350,27 @@ Historical reference-engine timing records remain under [docs/benchmarks](docs/b
 
 Bug reports and reproducible test cases are welcome through [issues](https://github.com/TheHamiX/RUSQL/issues) and pull requests. Licensed under [GPL-3.0-only](LICENSE).
 
+## Documentation
+
+| Document | Contents |
+| --- | --- |
+| [docs/DISK.md](docs/DISK.md) | disk architecture, operational bounds, formats and migration |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | architecture notes |
+| [docs/VALIDATION.md](docs/VALIDATION.md) | fresh validation evidence |
+| [docs/READINESS.md](docs/READINESS.md) | embedded database contract and compatibility limits |
+| [docs/ROADMAP.md](docs/ROADMAP.md) | roadmap and remaining gaps |
+| [CHANGELOG.md](CHANGELOG.md) | release history |
+| [docs/orchestration/STATE.md](docs/orchestration/STATE.md) | delivery ledger |
+| [docs/orchestration/disk-acceptance.md](docs/orchestration/disk-acceptance.md) | disk acceptance contract |
+| [docs/benchmarks/2026-12-07-topk.md](docs/benchmarks/2026-12-07-topk.md) | historical reference-engine timing |
+| [LICENSE](LICENSE) | GPL-3.0-only |
+
 ---
 
-<h3 align="center">☕ Support my work</h3>
+## Support
 
 <p align="center">
+  ☕ <b>Support my work</b><br/>
   If you find this project useful, you can support me with crypto. Thank you!
 </p>
 
