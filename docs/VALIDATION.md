@@ -1,3 +1,81 @@
+# INSTEAD OF view triggers and 0.5.0 release docs (2026-12-22)
+
+Commit `66d74b9ab4bb157dfe828c2a06ac85af5a47cc93` on `main` passed the
+GitHub Actions checks below
+([run 50899053268](https://github.com/TheHamiX/RUSQL/actions/runs/50899053268)):
+
+| Job | Measured result |
+| --- | --- |
+| `msrv` (`cargo +1.89.0 check --all-targets`) | passed — 17s |
+| `check (ubuntu-latest)` | passed — 11m52s: fmt, denied-warning Clippy, debug/release all-target tests, doc tests, examples and CLI smoke |
+| `check (windows-latest)` | passed — 20m22s: same steps with Unix-only disk CLI/example steps skipped |
+| `check (macos-latest)` | cancelled before runner acquisition — 15m2s; GitHub hosted macOS capacity, no steps ran |
+| `optional (accelerated\|bwtree\|replication\|uring)` | all passed — 45s/29s/27s/39s: locked fmt, Clippy, tests, bench check, doc tests and Rust 1.89 checks |
+| `disk-memory` | skipped — manual `workflow_dispatch` 512 MiB/128 MiB acceptance |
+
+SQL behavior added in this change:
+
+- `INSTEAD OF INSERT|UPDATE|DELETE` triggers target views in the memory, v2
+  and disk engines. `BEFORE`/`AFTER` require tables and `INSTEAD OF` requires
+  existing views; missing or mismatched targets fail explicitly
+  (`cannot create INSTEAD OF trigger on table '...'`,
+  `cannot create BEFORE trigger on view '...'`,
+  `cannot create AFTER trigger on view '...'`, `no such view: ...`,
+  `no such table: ...`). `UPDATE OF` columns and `WHEN` expressions validate
+  against view output columns, and temporary tables keep rejecting triggers.
+- View DML requires a matching `INSTEAD OF` trigger for the event; otherwise
+  `INSERT`, `UPDATE` and `DELETE` fail with
+  `cannot modify view '...' because it is a view`. `INSERT` maps its column
+  list onto view output columns (omitted columns are `NULL`), supports
+  `INSERT ... SELECT` and `RETURNING` of the `NEW` view row; `UPDATE` supports
+  `SET`, `WHERE`, `ORDER BY`, `LIMIT/OFFSET` and target aliases, returns the
+  `NEW` row and reports changed columns for `UPDATE OF`; `DELETE` supports
+  `WHERE`, `ORDER BY`, `LIMIT/OFFSET` and returns the `OLD` row. Affected
+  counts report view rows processed. View columns are output metadata with no
+  defaults, constraints or value coercion; `UPDATE ... FROM` and conflict
+  clauses (`OR ...`/`ON CONFLICT`) are rejected on views.
+- Triggers fire per view row with view output columns for `OLD`/`NEW`;
+  `INSERT` `OLD` columns and `DELETE` `NEW` columns are `NULL`. Triggers nest
+  across tables and views and fail with `trigger recursion depth exceeded`
+  past 64 levels. `DROP VIEW` drops its triggers, catalog storage validates
+  trigger targets on load, `schema_sql` and `.schema` emit triggers after
+  views, and `dump_sql` and `.dump` emit triggers after table rows so restore
+  can load data first. Disk restore parses trigger bodies with `CASE`/`END`
+  and semicolons as one statement. No disk format or metadata fields changed.
+- Disk view-trigger recursion fits the default 2 MiB debug test-thread stack:
+  `mutate` delegates table DML to `mutate_table` and disk view DML dispatches
+  to per-statement helpers (`view_insert`, `view_insert_select`, `view_update`,
+  `view_delete`), so 64 levels return the documented depth error without
+  `RUST_MIN_STACK`.
+- The same commit prepares the 0.5.0 release: crate and lockfile versions move
+  to 0.5.0, the README is restructured and updated for view DML, view triggers
+  and trigger-aware dumps, and READINESS, ROADMAP, CHANGELOG and DISK notes
+  describe the new behavior and limits. The temporary diagnostic workflows
+  were removed so the standard CI matrix is authoritative.
+
+New deterministic tests in `tests/view_triggers.rs` (11 tests) cover parser
+forms and rejection of `INSTEAD` without `OF`, `OLD`/`NEW` scope on view rows,
+UPDATE/DELETE filtering/aliases/limits/`RETURNING`, explicit rejection of
+impossible trigger and view DML forms, NULL/empty inputs and rollback, nested
+triggers and views over views, 64-level recursion in memory, v2 and disk
+engines, catalog/dump persistence, disk WAL/reopen/dump restore and v2 WAL
+recovery. Memory and v2 cases run on every host; disk cases are `cfg(unix)` and
+ran on Ubuntu in this matrix. The Ubuntu check's all-target tests ran the full
+11-test suite and the existing trigger, view, constraint, migration, pager and
+crash suites; Windows ran the same non-disk checks. Clippy is clean after the
+recursion test's `vec!` was replaced with an array.
+
+Explicit limits: view columns have no defaults or constraints and view DML
+values are not coerced to declared view column types; view DML requires a
+matching `INSTEAD OF` trigger for the exact event; `UPDATE ... FROM` and
+`INSERT` conflict clauses are rejected on views; triggers remain unsupported on
+temporary and attached tables; the recursion depth remains 64. The macOS job
+was capacity-cancelled before execution, so macOS runtime behavior is
+configured but not established by this run; `disk-memory` remains manual and
+was not run. Linux (Ubuntu) and Windows checks passed.
+
+---
+
 # COLLATE, expression and partial indexes (2026-12-21)
 
 Commit `330c63b1c69772c4124daa629beec6aef01619e1` on `main` passed the
