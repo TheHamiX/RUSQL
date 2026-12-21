@@ -88,13 +88,20 @@ impl Engine for Disk {
 }
 
 fn engines() -> Vec<(&'static str, Box<dyn Engine>)> {
-    let mut out: Vec<(&'static str, Box<dyn Engine>)> = vec![
-        ("memory", Box::new(Memory(rusql::MemoryDatabase::new()))),
-        ("v2", Box::new(V2(rusql::v2::MemoryDatabase::new()))),
-    ];
+    let memory: Box<dyn Engine> = Box::new(Memory(rusql::MemoryDatabase::new()));
+    let v2: Box<dyn Engine> = Box::new(V2(rusql::v2::MemoryDatabase::new()));
     #[cfg(unix)]
-    out.push(("disk", Box::new(Disk::open())));
-    out
+    {
+        vec![
+            ("memory", memory),
+            ("v2", v2),
+            ("disk", Box::new(Disk::open())),
+        ]
+    }
+    #[cfg(not(unix))]
+    {
+        vec![("memory", memory), ("v2", v2)]
+    }
 }
 
 fn i(n: i64) -> Value {

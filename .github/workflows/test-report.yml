@@ -12,4 +12,5 @@ jobs:
       - run: |
           set -o pipefail
           cargo test --lib planner_ 2>&1 | tail -n 100
+          cargo test --test view_triggers instead_of_update_delete -- --nocapture 2>&1 | tail -n 120 || true
           cargo test --test view_triggers 2>&1 | tail -n 240

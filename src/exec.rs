@@ -1424,6 +1424,9 @@ fn view_insert_values(
     if or_conflict.is_some() || on_conflict.is_some() {
         return Err(Error::new("conflict clauses are not supported on views"));
     }
+    if depth >= 64 && view_has_instead_trigger(cat, &view.name, &TriggerEvent::Insert) {
+        return Err(Error::new("trigger recursion depth exceeded"));
+    }
     let view_columns = view_columns(cat, view, bindings)?;
     if !view_has_instead_trigger(cat, &view.name, &TriggerEvent::Insert) {
         return Err(Error::new(format!(
