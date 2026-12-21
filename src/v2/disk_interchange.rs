@@ -619,9 +619,70 @@ pub fn statements(
     let mut quote = None;
     let mut comments = 0usize;
     let mut line = false;
+    let mut word = Vec::new();
+    let mut word_count = 0u8;
+    let mut create = false;
+    let mut trigger = false;
+    let mut trigger_body = false;
+    let mut case_depth = 0usize;
     while let Some(byte) = input.next() {
         let byte = byte.map_err(io_error)?;
         push_statement(&mut statement, byte, max)?;
+        let in_code = !line && comments == 0 && quote.is_none();
+        if in_code && (byte.is_ascii_alphanumeric() || byte == b'_') {
+            word.push(byte);
+        } else if !word.is_empty() {
+            let closed = trigger
+                && trigger_body
+                && case_depth == 0
+                && word.eq_ignore_ascii_case(b"END");
+            if word_count == 0 {
+                if word.eq_ignore_ascii_case(b"CREATE") {
+                    create = true;
+                    word_count = 1;
+                } else {
+                    word_count = 3;
+                }
+            } else if create && word_count == 1 {
+                if word.eq_ignore_ascii_case(b"TRIGGER") {
+                    trigger = true;
+                    create = false;
+                    word_count = 3;
+                } else if word.eq_ignore_ascii_case(b"TEMP")
+                    || word.eq_ignore_ascii_case(b"TEMPORARY")
+                {
+                    word_count = 2;
+                } else {
+                    create = false;
+                    word_count = 3;
+                }
+            } else if create && word_count == 2 {
+                if word.eq_ignore_ascii_case(b"TRIGGER") {
+                    trigger = true;
+                }
+                create = false;
+                word_count = 3;
+            } else if trigger {
+                if !trigger_body && word.eq_ignore_ascii_case(b"BEGIN") {
+                    trigger_body = true;
+                    case_depth = 0;
+                } else if trigger_body && word.eq_ignore_ascii_case(b"CASE") {
+                    case_depth += 1;
+                } else if trigger_body && word.eq_ignore_ascii_case(b"END") && case_depth > 0 {
+                    case_depth -= 1;
+                }
+            }
+            word.clear();
+            if closed {
+                execute(std::str::from_utf8(&statement).map_err(io_error)?)?;
+                statement.clear();
+                word_count = 0;
+                create = false;
+                trigger = false;
+                trigger_body = false;
+                case_depth = 0;
+            }
+        }
         let next = input.peek().and_then(|b| b.as_ref().ok()).copied();
         let doubled = if line {
             if byte == b'\n' {
@@ -661,9 +722,19 @@ pub fn statements(
             quote = Some(byte);
             false
         } else {
-            if byte == b';' {
-                execute(std::str::from_utf8(&statement).map_err(io_error)?)?;
+            if byte == b';' && !trigger_body {
+                if statement
+                    .iter()
+                    .any(|b| !b.is_ascii_whitespace() && *b != b';')
+                {
+                    execute(std::str::from_utf8(&statement).map_err(io_error)?)?;
+                }
                 statement.clear();
+                word_count = 0;
+                create = false;
+                trigger = false;
+                trigger_body = false;
+                case_depth = 0;
             }
             false
         };
@@ -672,7 +743,19 @@ pub fn statements(
             push_statement(&mut statement, next, max)?;
         }
     }
-    if !statement.is_empty() {
+    if !word.is_empty()
+        && trigger
+        && trigger_body
+        && case_depth == 0
+        && word.eq_ignore_ascii_case(b"END")
+    {
+        execute(std::str::from_utf8(&statement).map_err(io_error)?)?;
+        statement.clear();
+    }
+    if statement
+        .iter()
+        .any(|b| !b.is_ascii_whitespace() && *b != b';')
+    {
         execute(std::str::from_utf8(&statement).map_err(io_error)?)?;
     }
     Ok(())

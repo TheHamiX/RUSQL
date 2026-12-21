@@ -3064,6 +3064,31 @@ fn mutate_view(
     spill: Config,
     depth: usize,
 ) -> crate::Result<QueryResult> {
+    if depth >= 64 {
+        let recurse = match s {
+            Statement::Insert { .. } | Statement::InsertSelect { .. } => {
+                crate::exec::view_has_instead_trigger(
+                    &tx.state.catalog,
+                    &view.name,
+                    &TriggerEvent::Insert,
+                )
+            }
+            Statement::Update { .. } => crate::exec::view_has_instead_trigger(
+                &tx.state.catalog,
+                &view.name,
+                &TriggerEvent::Update(Vec::new()),
+            ),
+            Statement::Delete { .. } => crate::exec::view_has_instead_trigger(
+                &tx.state.catalog,
+                &view.name,
+                &TriggerEvent::Delete,
+            ),
+            _ => false,
+        };
+        if recurse {
+            return Err(sql_error("trigger recursion depth exceeded"));
+        }
+    }
     let view_columns = crate::exec::view_columns(&tx.state.catalog, view, b)?;
     let table = crate::exec::view_table(view, view_columns.clone());
     match s {
