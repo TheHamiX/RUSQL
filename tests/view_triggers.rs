@@ -659,8 +659,11 @@ fn instead_of_triggers_nest_and_views_over_views() {
 }
 
 #[test]
-fn instead_of_view_trigger_recursion_hits_depth_limit() {
-    for (engine, mut db) in engines() {
+fn instead_of_view_trigger_recursion_hits_depth_limit_in_memory_engines() {
+    for (engine, mut db) in vec![
+        ("memory", Box::new(Memory(rusql::MemoryDatabase::new())) as Box<dyn Engine>),
+        ("v2", Box::new(V2(rusql::v2::MemoryDatabase::new()))),
+    ] {
         db.execute_sql(
             "CREATE TABLE items(id INTEGER PRIMARY KEY, qty INT);
              CREATE VIEW rv AS SELECT id, qty FROM items;
@@ -679,6 +682,29 @@ fn instead_of_view_trigger_recursion_hits_depth_limit() {
             "{engine}"
         );
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn instead_of_view_trigger_recursion_hits_depth_limit_in_disk_engine() {
+    let mut db = Disk::open();
+    db.execute_sql(
+        "CREATE TABLE items(id INTEGER PRIMARY KEY, qty INT);
+         CREATE VIEW rv AS SELECT id, qty FROM items;
+         CREATE TRIGGER rv_ins INSTEAD OF INSERT ON rv
+         BEGIN INSERT INTO rv VALUES (NEW.id, NEW.qty); END;",
+    )
+    .unwrap_or_else(|error| panic!("disk: {error}"));
+    let error = db.error("INSERT INTO rv VALUES (99, 1)");
+    assert!(
+        error.contains("trigger recursion depth exceeded"),
+        "disk: {error}"
+    );
+    assert_eq!(
+        db.rows("SELECT COUNT(*) FROM items WHERE id = 99"),
+        vec![vec![i(0)]],
+        "disk"
+    );
 }
 
 #[test]
