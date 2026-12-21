@@ -1,17 +1,24 @@
 # INSTEAD OF view triggers and 0.5.0 release docs (2026-12-22)
 
-Commit `66d74b9ab4bb157dfe828c2a06ac85af5a47cc93` on `main` passed the
-GitHub Actions checks below
-([run 50899053268](https://github.com/TheHamiX/RUSQL/actions/runs/50899053268)):
+Commit `805a9315ed5278537aba2d799b930a9e208b21e5` on `main` passed the
+complete GitHub Actions matrix
+([run 50904217363](https://github.com/TheHamiX/RUSQL/actions/runs/50904217363)):
 
 | Job | Measured result |
 | --- | --- |
-| `msrv` (`cargo +1.89.0 check --all-targets`) | passed — 17s |
-| `check (ubuntu-latest)` | passed — 11m52s: fmt, denied-warning Clippy, debug/release all-target tests, doc tests, examples and CLI smoke |
-| `check (windows-latest)` | passed — 20m22s: same steps with Unix-only disk CLI/example steps skipped |
-| `check (macos-latest)` | cancelled before runner acquisition — 15m2s; GitHub hosted macOS capacity, no steps ran |
-| `optional (accelerated\|bwtree\|replication\|uring)` | all passed — 45s/29s/27s/39s: locked fmt, Clippy, tests, bench check, doc tests and Rust 1.89 checks |
+| `msrv` (`cargo +1.89.0 check --all-targets`) | passed — 18s |
+| `check (ubuntu-latest)` | passed — 16m3s: fmt, denied-warning Clippy, debug/release all-target tests, doc tests, examples and CLI smoke |
+| `check (windows-latest)` | passed — 19m48s: same steps with Unix-only disk CLI/example steps skipped |
+| `check (macos-latest)` | passed — 21m44s: same steps as Ubuntu (includes Unix disk tests and examples) |
+| `optional (accelerated\|bwtree\|replication\|uring)` | all passed — 40s/34s/26s/24s: locked fmt, Clippy, tests, bench check, doc tests and Rust 1.89 checks |
 | `disk-memory` | skipped — manual `workflow_dispatch` 512 MiB/128 MiB acceptance |
+
+The preceding release/docs commit `66d74b9ab4bb157dfe828c2a06ac85af5a47cc93`
+ran the same code with Ubuntu and Windows checks green; its macOS job was
+cancelled before runner acquisition by GitHub hosted capacity
+([run 50899053268](https://github.com/TheHamiX/RUSQL/actions/runs/50899053268)).
+The validation commit `805a931` adds only this record and has the complete
+matrix above.
 
 SQL behavior added in this change:
 
@@ -60,19 +67,18 @@ impossible trigger and view DML forms, NULL/empty inputs and rollback, nested
 triggers and views over views, 64-level recursion in memory, v2 and disk
 engines, catalog/dump persistence, disk WAL/reopen/dump restore and v2 WAL
 recovery. Memory and v2 cases run on every host; disk cases are `cfg(unix)` and
-ran on Ubuntu in this matrix. The Ubuntu check's all-target tests ran the full
-11-test suite and the existing trigger, view, constraint, migration, pager and
-crash suites; Windows ran the same non-disk checks. Clippy is clean after the
-recursion test's `vec!` was replaced with an array.
+ran on Ubuntu and macOS in this matrix. The Ubuntu and macOS all-target tests
+ran the full 11-test suite plus the existing trigger, view, constraint,
+migration, pager and crash suites; Windows ran the same non-disk checks.
+Clippy is clean after the recursion test's `vec!` was replaced with an array.
 
 Explicit limits: view columns have no defaults or constraints and view DML
 values are not coerced to declared view column types; view DML requires a
 matching `INSTEAD OF` trigger for the exact event; `UPDATE ... FROM` and
 `INSERT` conflict clauses are rejected on views; triggers remain unsupported on
-temporary and attached tables; the recursion depth remains 64. The macOS job
-was capacity-cancelled before execution, so macOS runtime behavior is
-configured but not established by this run; `disk-memory` remains manual and
-was not run. Linux (Ubuntu) and Windows checks passed.
+temporary and attached tables; the recursion depth remains 64. `disk-memory`
+remains manual and was not run; the Linux, macOS and Windows checks all passed
+in the complete matrix above.
 
 ---
 
