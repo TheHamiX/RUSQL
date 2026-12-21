@@ -704,18 +704,18 @@ fn instead_of_triggers_persist_in_catalog_storage_and_dumps() {
     let schema;
     let dump;
     {
-        let mut db = rusql::MemoryDatabase::new();
-        db.execute_sql(seed).unwrap();
-        schema = db.schema_text();
-        dump = db.dump_sql().unwrap();
+        let mut db = Memory(rusql::MemoryDatabase::new());
+        db.0.execute_sql(seed).unwrap();
+        schema = db.0.schema_text();
+        dump = db.0.dump_sql().unwrap();
         assert!(schema.contains("INSTEAD OF INSERT"), "{schema}");
         assert!(schema.contains("ON \"v\""), "{schema}");
         assert!(dump.contains("INSTEAD OF INSERT"), "{dump}");
         db.exec("INSERT INTO v VALUES (1, 'a')").unwrap();
-        db.save_as(&path).unwrap();
+        db.0.save_as(&path).unwrap();
     }
     {
-        let mut reopened = rusql::MemoryDatabase::open(&path).unwrap();
+        let mut reopened = Memory(rusql::MemoryDatabase::open(&path).unwrap());
         reopened.exec("INSERT INTO v VALUES (2, 'b')").unwrap();
         assert_eq!(
             reopened.rows("SELECT id, name FROM items ORDER BY id"),
@@ -727,15 +727,15 @@ fn instead_of_triggers_persist_in_catalog_storage_and_dumps() {
         );
     }
     // Schema and dump restore the view trigger.
-    let mut from_schema = rusql::MemoryDatabase::new();
-    from_schema.execute_sql(&schema).unwrap();
+    let mut from_schema = Memory(rusql::MemoryDatabase::new());
+    from_schema.0.execute_sql(&schema).unwrap();
     from_schema.exec("INSERT INTO v VALUES (3, 'c')").unwrap();
     assert_eq!(
         from_schema.rows("SELECT name FROM items WHERE id = 3"),
         vec![vec![t("c")]]
     );
-    let mut from_dump = rusql::MemoryDatabase::new();
-    from_dump.restore_sql(&dump).unwrap();
+    let mut from_dump = Memory(rusql::MemoryDatabase::new());
+    from_dump.0.restore_sql(&dump).unwrap();
     from_dump.exec("INSERT INTO v VALUES (4, 'd')").unwrap();
     assert_eq!(
         from_dump.rows("SELECT id, name FROM items ORDER BY id"),
@@ -861,6 +861,34 @@ fn instead_of_triggers_recover_in_v2_wal_engine() {
         let mut db = rusql::v2::MemoryDatabase::open(&path).unwrap();
         db.execute_sql("DELETE FROM v WHERE id = 1").unwrap();
         db.execute_sql("INSERT INTO v VALUES (3, 'c')").unwrap();
+        assert_eq!(
+            db.execute_sql("SELECT id, name FROM items ORDER BY id")
+                .unwrap()
+                .pop()
+                .unwrap(),
+            QueryResult::Select {
+                columns: vec!["id".into(), "name".into()],
+                rows: vec![vec![i(2), t("b")], vec![i(3), t("c")]],
+            }
+        );
+        assert_eq!(
+            db.execute_sql("SELECT msg FROM log ORDER BY id")
+                .unwrap()
+                .pop()
+                .unwrap(),
+            QueryResult::Select {
+                columns: vec!["msg".into()],
+                rows: vec![
+                    vec![t("v:1")],
+                    vec![t("v:2")],
+                    vec![t("d:1")],
+                    vec![t("v:3")],
+                ],
+            }
+        );
+    }
+    {
+        let mut db = rusql::v2::MemoryDatabase::open(&path).unwrap();
         assert_eq!(
             db.execute_sql("SELECT id, name FROM items ORDER BY id")
                 .unwrap()
