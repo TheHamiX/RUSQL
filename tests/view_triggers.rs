@@ -142,7 +142,9 @@ fn instead_of_triggers_fire_with_old_and_new_scope() {
         )
         .unwrap_or_else(|error| panic!("{engine}: {error}"));
         assert_eq!(
-            db.rows("INSERT INTO active VALUES (1,'a',5),(2,'b',0),(3,NULL,7) RETURNING id, name, qty"),
+            db.rows(
+                "INSERT INTO active VALUES (1,'a',5),(2,'b',0),(3,NULL,7) RETURNING id, name, qty"
+            ),
             vec![
                 vec![i(1), t("a"), i(5)],
                 vec![i(2), t("b"), i(0)],
@@ -283,13 +285,7 @@ fn instead_of_update_delete_filtering_aliases_limits_and_returning() {
         );
         assert_eq!(
             texts(db.rows("SELECT msg FROM log ORDER BY id")),
-            vec![
-                "u:3:30->35",
-                "u:1:10->7",
-                "d:3:c",
-                "i:4:d",
-                "i:11:a",
-            ],
+            vec!["u:3:30->35", "u:1:10->7", "d:3:c", "i:4:d", "i:11:a",],
             "{engine}"
         );
     }
@@ -405,10 +401,7 @@ fn instead_of_trigger_forms_and_errors_are_rejected_explicitly() {
                 "UPDATE ... FROM is not supported on views",
             ),
             ("INSERT INTO v(nope) VALUES (1)", "no such column"),
-            (
-                "INSERT INTO v(qty, qty) VALUES (1, 2)",
-                "duplicate column",
-            ),
+            ("INSERT INTO v(qty, qty) VALUES (1, 2)", "duplicate column"),
             (
                 "INSERT INTO v VALUES (1, 2)",
                 "INSERT has 2 values but 3 columns",
@@ -497,21 +490,18 @@ fn instead_of_trigger_nulls_empty_inputs_and_rollback_roll_back_effects() {
             .unwrap_or_else(|error| panic!("{engine}: {error}"));
         assert_eq!(
             db.rows("SELECT a, b FROM t ORDER BY id"),
-            vec![
-                vec![i(1), Value::Null],
-                vec![Value::Null, t("null-a")]
-            ],
+            vec![vec![i(1), Value::Null], vec![Value::Null, t("null-a")]],
             "{engine}"
         );
         // Multi-row trigger failure rolls back every row and trigger effect.
         let error = db.error("INSERT INTO vf VALUES (1, 'one'), (2, 'two')");
-        assert!(error.contains("CHECK constraint failed"), "{engine}: {error}");
+        assert!(
+            error.contains("CHECK constraint failed"),
+            "{engine}: {error}"
+        );
         assert_eq!(
             db.rows("SELECT a, b FROM t ORDER BY id"),
-            vec![
-                vec![i(1), Value::Null],
-                vec![Value::Null, t("null-a")]
-            ],
+            vec![vec![i(1), Value::Null], vec![Value::Null, t("null-a")]],
             "{engine}"
         );
         assert_eq!(
@@ -698,10 +688,8 @@ fn instead_of_trigger_parser_forms() {
 
 #[test]
 fn instead_of_triggers_persist_in_catalog_storage_and_dumps() {
-    let directory = std::env::temp_dir().join(format!(
-        "rusql-view-trigger-catalog-{}",
-        std::process::id()
-    ));
+    let directory =
+        std::env::temp_dir().join(format!("rusql-view-trigger-catalog-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&directory);
     std::fs::create_dir_all(&directory).unwrap();
     let path = directory.join("resident.db");
@@ -759,10 +747,8 @@ fn instead_of_triggers_persist_in_catalog_storage_and_dumps() {
 #[cfg(unix)]
 #[test]
 fn instead_of_triggers_persist_in_disk_wal_and_disk_dumps() {
-    let directory = std::env::temp_dir().join(format!(
-        "rusql-view-trigger-disk-{}",
-        std::process::id()
-    ));
+    let directory =
+        std::env::temp_dir().join(format!("rusql-view-trigger-disk-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&directory);
     std::fs::create_dir_all(&directory).unwrap();
     let path = directory.join("disk.db");
@@ -847,10 +833,8 @@ fn instead_of_triggers_persist_in_disk_wal_and_disk_dumps() {
 
 #[test]
 fn instead_of_triggers_recover_in_v2_wal_engine() {
-    let directory = std::env::temp_dir().join(format!(
-        "rusql-view-trigger-v2wal-{}",
-        std::process::id()
-    ));
+    let directory =
+        std::env::temp_dir().join(format!("rusql-view-trigger-v2wal-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&directory);
     std::fs::create_dir_all(&directory).unwrap();
     let path = directory.join("v2.wal");
