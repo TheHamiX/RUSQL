@@ -2057,6 +2057,19 @@ fn mutate(
     if tx.rows.get(&layout_marker()).map_err(sql_error)?.as_deref() != Some(INDEX_LAYOUT) {
         rebuild_indexes(tx, options, spill, b)?;
     }
+    mutate_table(tx, before, s, b, options, spill, depth)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mutate_table(
+    tx: &mut Transaction,
+    before: &Snapshot,
+    s: &Statement,
+    b: &Bindings<'_>,
+    options: &Options,
+    spill: Config,
+    depth: usize,
+) -> crate::Result<QueryResult> {
     let mut count = 0;
     let result = match s {
         Statement::Insert {
@@ -3092,24 +3105,90 @@ fn mutate_view(
     let view_columns = crate::exec::view_columns(&tx.state.catalog, view, b)?;
     let table = crate::exec::view_table(view, view_columns.clone());
     match s {
-        Statement::Insert {
-            columns,
-            rows,
-            or_conflict,
-            on_conflict,
-            returning,
-            ..
-        } => {
-            if or_conflict.is_some() || on_conflict.is_some() {
-                return Err(sql_error("conflict clauses are not supported on views"));
-            }
+        Statement::Insert { .. } => view_insert(
+            tx,
+            s,
+            view,
+            &view_columns,
+            &table,
+            b,
+            options,
+            spill,
+            depth,
+        ),
+        Statement::InsertSelect { .. } => view_insert_select(
+            tx,
+            before,
+            s,
+            view,
+            &view_columns,
+            &table,
+            b,
+            options,
+            spill,
+            depth,
+        ),
+        Statement::Update { .. } => view_update(
+            tx,
+            before,
+            s,
+            view,
+            &view_columns,
+            &table,
+            b,
+            options,
+            spill,
+            depth,
+        ),
+        Statement::Delete { .. } => view_delete(
+            tx,
+            before,
+            s,
+            view,
+            &view_columns,
+            &table,
+            b,
+            options,
+            spill,
+            depth,
+        ),
+        _ => Err(sql_error("view DML requires INSERT, UPDATE or DELETE")),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn view_insert(
+    tx: &mut Transaction,
+    s: &Statement,
+    view: &crate::catalog::ViewDef,
+    view_columns: &[ColumnDef],
+    table: &Table,
+    b: &Bindings<'_>,
+    options: &Options,
+    spill: Config,
+    depth: usize,
+) -> crate::Result<QueryResult> {
+    let Statement::Insert {
+        columns,
+        rows,
+        or_conflict,
+        on_conflict,
+        returning,
+        ..
+    } = s
+    else {
+        return Err(sql_error("view DML requires INSERT, UPDATE or DELETE"));
+    };
+    if or_conflict.is_some() || on_conflict.is_some() {
+        return Err(sql_error("conflict clauses are not supported on views"));
+    }
             view_requires_trigger(tx, view, &TriggerEvent::Insert)?;
-            let positions = crate::exec::view_column_positions(&view_columns, columns)?;
+            let positions = crate::exec::view_column_positions(view_columns, columns)?;
             let returning_plan = if returning.is_empty() {
                 None
             } else {
                 Some(crate::returning::ReturningPlan::compile(
-                    &table, returning, b,
+                    table, returning, b,
                 )?)
             };
             let triggers = crate::exec::matching_view_triggers(
@@ -3139,7 +3218,7 @@ fn mutate_view(
                 disk_fire_triggers(
                     tx,
                     &triggers,
-                    &view_columns,
+                    view_columns,
                     None,
                     Some(&row),
                     b,
@@ -3148,7 +3227,7 @@ fn mutate_view(
                     depth,
                 )?;
                 if let Some(plan) = &returning_plan {
-                    plan.evaluate(&table, &row, b, &mut returned_rows, &mut output_bytes)?;
+                    plan.evaluate(table, &row, b, &mut returned_rows, &mut output_bytes)?;
                 }
                 affected += 1;
             }
@@ -3158,20 +3237,37 @@ fn mutate_view(
                 returned_rows,
                 affected,
             ))
-        }
-        Statement::InsertSelect {
-            columns,
-            query,
-            or_conflict,
-            on_conflict,
-            returning,
-            ..
-        } => {
-            if or_conflict.is_some() || on_conflict.is_some() {
-                return Err(sql_error("conflict clauses are not supported on views"));
-            }
-            view_requires_trigger(tx, view, &TriggerEvent::Insert)?;
-            let positions = crate::exec::view_column_positions(&view_columns, columns)?;
+}
+
+#[allow(clippy::too_many_arguments)]
+fn view_insert_select(
+    tx: &mut Transaction,
+    before: &Snapshot,
+    s: &Statement,
+    view: &crate::catalog::ViewDef,
+    view_columns: &[ColumnDef],
+    table: &Table,
+    b: &Bindings<'_>,
+    options: &Options,
+    spill: Config,
+    depth: usize,
+) -> crate::Result<QueryResult> {
+    let Statement::InsertSelect {
+        columns,
+        query,
+        or_conflict,
+        on_conflict,
+        returning,
+        ..
+    } = s
+    else {
+        return Err(sql_error("view DML requires INSERT, UPDATE or DELETE"));
+    };
+    if or_conflict.is_some() || on_conflict.is_some() {
+        return Err(sql_error("conflict clauses are not supported on views"));
+    }
+    view_requires_trigger(tx, view, &TriggerEvent::Insert)?;
+            let positions = crate::exec::view_column_positions(view_columns, columns)?;
             let source = disk_query::relation(before, query, b, options.query_limits, spill)?;
             if source.columns.len() != positions.len() {
                 return Err(sql_error(
@@ -3182,7 +3278,7 @@ fn mutate_view(
                 None
             } else {
                 Some(crate::returning::ReturningPlan::compile(
-                    &table, returning, b,
+                    table, returning, b,
                 )?)
             };
             let triggers = crate::exec::matching_view_triggers(
@@ -3204,7 +3300,7 @@ fn mutate_view(
                 disk_fire_triggers(
                     tx,
                     &triggers,
-                    &view_columns,
+                    view_columns,
                     None,
                     Some(&row),
                     b,
@@ -3213,7 +3309,7 @@ fn mutate_view(
                     depth,
                 )?;
                 if let Some(plan) = &returning_plan {
-                    plan.evaluate(&table, &row, b, &mut returned_rows, &mut output_bytes)?;
+                    plan.evaluate(table, &row, b, &mut returned_rows, &mut output_bytes)?;
                 }
                 affected += 1;
             }
@@ -3223,22 +3319,39 @@ fn mutate_view(
                 returned_rows,
                 affected,
             ))
-        }
-        Statement::Update {
-            alias,
-            assignments,
-            from,
-            where_clause,
-            order_by,
-            limit,
-            offset,
-            returning,
-            ..
-        } => {
-            if from.is_some() {
-                return Err(sql_error("UPDATE ... FROM is not supported on views"));
-            }
-            view_requires_trigger(tx, view, &TriggerEvent::Update(Vec::new()))?;
+}
+
+#[allow(clippy::too_many_arguments)]
+fn view_update(
+    tx: &mut Transaction,
+    before: &Snapshot,
+    s: &Statement,
+    view: &crate::catalog::ViewDef,
+    view_columns: &[ColumnDef],
+    table: &Table,
+    b: &Bindings<'_>,
+    options: &Options,
+    spill: Config,
+    depth: usize,
+) -> crate::Result<QueryResult> {
+    let Statement::Update {
+        alias,
+        assignments,
+        from,
+        where_clause,
+        order_by,
+        limit,
+        offset,
+        returning,
+        ..
+    } = s
+    else {
+        return Err(sql_error("view DML requires INSERT, UPDATE or DELETE"));
+    };
+    if from.is_some() {
+        return Err(sql_error("UPDATE ... FROM is not supported on views"));
+    }
+    view_requires_trigger(tx, view, &TriggerEvent::Update(Vec::new()))?;
             let label = alias.clone().unwrap_or_else(|| view.name.clone());
             let mut resolved = Vec::with_capacity(assignments.len());
             for (name, expr) in assignments {
@@ -3251,7 +3364,7 @@ fn mutate_view(
                 }
                 resolved.push((position, expr));
             }
-            let binding = crate::validate::table_scope(&table, &label);
+            let binding = crate::validate::table_scope(table, &label);
             if let Some(expr) = where_clause {
                 crate::validate::expression(expr, &binding, false, b)?;
             }
@@ -3268,7 +3381,7 @@ fn mutate_view(
             for item in rows.rows.iter()? {
                 b.step(1)?;
                 let row = item?;
-                let scope = view_scope_row(&label, &view_columns, &row);
+                let scope = view_scope_row(&label, view_columns, &row);
                 let keep = match where_clause {
                     Some(expr) => sql_truthy(&eval_expr_bound(expr, &scope, None, b)?)?,
                     None => true,
@@ -3290,7 +3403,7 @@ fn mutate_view(
                 None
             } else {
                 Some(crate::returning::ReturningPlan::compile(
-                    &table, returning, b,
+                    table, returning, b,
                 )?)
             };
             let mut returned_rows = Vec::new();
@@ -3298,7 +3411,7 @@ fn mutate_view(
             let mut affected = 0usize;
             for old_row in &chosen {
                 b.step(1)?;
-                let scope = view_scope_row(&label, &view_columns, old_row);
+                let scope = view_scope_row(&label, view_columns, old_row);
                 let mut new_row = old_row.clone();
                 for (position, expr) in &resolved {
                     new_row[*position] = eval_expr_bound(expr, &scope, None, b)?;
@@ -3317,7 +3430,7 @@ fn mutate_view(
                 disk_fire_triggers(
                     tx,
                     &triggers,
-                    &view_columns,
+                    view_columns,
                     Some(old_row),
                     Some(&new_row),
                     b,
@@ -3326,7 +3439,7 @@ fn mutate_view(
                     depth,
                 )?;
                 if let Some(plan) = &returning_plan {
-                    plan.evaluate(&table, &new_row, b, &mut returned_rows, &mut output_bytes)?;
+                    plan.evaluate(table, &new_row, b, &mut returned_rows, &mut output_bytes)?;
                 }
                 affected += 1;
             }
@@ -3336,17 +3449,34 @@ fn mutate_view(
                 returned_rows,
                 affected,
             ))
-        }
-        Statement::Delete {
-            where_clause,
-            order_by,
-            limit,
-            offset,
-            returning,
-            ..
-        } => {
-            view_requires_trigger(tx, view, &TriggerEvent::Delete)?;
-            let binding = crate::validate::table_scope(&table, &view.name);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn view_delete(
+    tx: &mut Transaction,
+    before: &Snapshot,
+    s: &Statement,
+    view: &crate::catalog::ViewDef,
+    view_columns: &[ColumnDef],
+    table: &Table,
+    b: &Bindings<'_>,
+    options: &Options,
+    spill: Config,
+    depth: usize,
+) -> crate::Result<QueryResult> {
+    let Statement::Delete {
+        where_clause,
+        order_by,
+        limit,
+        offset,
+        returning,
+        ..
+    } = s
+    else {
+        return Err(sql_error("view DML requires INSERT, UPDATE or DELETE"));
+    };
+    view_requires_trigger(tx, view, &TriggerEvent::Delete)?;
+            let binding = crate::validate::table_scope(table, &view.name);
             if let Some(expr) = where_clause {
                 crate::validate::expression(expr, &binding, false, b)?;
             }
@@ -3360,7 +3490,7 @@ fn mutate_view(
             for item in rows.rows.iter()? {
                 b.step(1)?;
                 let row = item?;
-                let scope = view_scope_row(&view.name, &view_columns, &row);
+                let scope = view_scope_row(&view.name, view_columns, &row);
                 let keep = match where_clause {
                     Some(expr) => sql_truthy(&eval_expr_bound(expr, &scope, None, b)?)?,
                     None => true,
@@ -3382,7 +3512,7 @@ fn mutate_view(
                 None
             } else {
                 Some(crate::returning::ReturningPlan::compile(
-                    &table, returning, b,
+                    table, returning, b,
                 )?)
             };
             let triggers = crate::exec::matching_view_triggers(
@@ -3399,7 +3529,7 @@ fn mutate_view(
                 disk_fire_triggers(
                     tx,
                     &triggers,
-                    &view_columns,
+                    view_columns,
                     Some(old_row),
                     None,
                     b,
@@ -3408,7 +3538,7 @@ fn mutate_view(
                     depth,
                 )?;
                 if let Some(plan) = &returning_plan {
-                    plan.evaluate(&table, old_row, b, &mut returned_rows, &mut output_bytes)?;
+                    plan.evaluate(table, old_row, b, &mut returned_rows, &mut output_bytes)?;
                 }
                 affected += 1;
             }
@@ -3418,9 +3548,6 @@ fn mutate_view(
                 returned_rows,
                 affected,
             ))
-        }
-        _ => Err(sql_error("view DML requires INSERT, UPDATE or DELETE")),
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
