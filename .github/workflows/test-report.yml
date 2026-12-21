@@ -1,0 +1,15 @@
+name: test-report
+on:
+  push:
+permissions:
+  contents: read
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: |
+          set -o pipefail
+          cargo test --lib planner_ 2>&1 | tail -n 100
+          cargo test --test view_triggers 2>&1 | tail -n 240
