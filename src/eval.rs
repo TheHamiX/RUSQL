@@ -510,6 +510,13 @@ pub(crate) fn eval_expr_bound(
                 return Ok(Value::Boolean(true));
             }
             let r = eval_expr_bound(right, scope, group, bindings)?;
+            if matches!(op, BinaryOp::JsonArrow | BinaryOp::JsonArrowText) {
+                let result = crate::json::arrow(l, &r, *op == BinaryOp::JsonArrowText)?;
+                if let Value::Text(text) = &result {
+                    check_text_bytes(bindings, Some(text.len()))?;
+                }
+                return Ok(result);
+            }
             if *op == BinaryOp::Concat && !l.is_null() && !r.is_null() {
                 reject_blobs([&l, &r])?;
                 check_text_bytes(bindings, l.to_text().len().checked_add(r.to_text().len()))?;
@@ -822,6 +829,9 @@ pub(crate) fn eval_binary(op: &BinaryOp, l: &Value, r: &Value) -> Result<Value> 
         | BinaryOp::LtEq
         | BinaryOp::Gt
         | BinaryOp::GtEq => eval_comparison(op, l, r, Collation::Binary),
+        BinaryOp::JsonArrow | BinaryOp::JsonArrowText => {
+            crate::json::arrow(l.clone(), r, *op == BinaryOp::JsonArrowText)
+        }
         BinaryOp::Concat => {
             if l.is_null() || r.is_null() {
                 Ok(Value::Null)

@@ -547,6 +547,12 @@ fn parse_json_text(input: &str, json5: bool) -> std::result::Result<Json, ParseE
 }
 
 fn parse_path(text: &str) -> std::result::Result<Vec<PathStep>, ()> {
+    parse_path_mode(text, true)
+}
+fn parse_path_mode(
+    text: &str,
+    allow_bare_negative: bool,
+) -> std::result::Result<Vec<PathStep>, ()> {
     if !text.starts_with('$') {
         return Err(());
     }
@@ -624,6 +630,11 @@ fn parse_path(text: &str) -> std::result::Result<Vec<PathStep>, ()> {
                     .ok_or(())?
                     + index;
                 let inner = &text[index + 1..close];
+                // The scalar functions historically also accept [-1].
+                // Arrow selectors use negative integers or the [#-1] form.
+                if !allow_bare_negative && inner.starts_with('-') {
+                    return Err(());
+                }
                 steps.push(PathStep::Index(parse_path_index(inner)?));
                 index = close + 1;
             }
@@ -824,7 +835,52 @@ fn json_type(json: &Json) -> &'static str {
     }
 }
 
+/// The short selector syntax is a literal member label or an array index.
+/// Only full paths interpret dots and brackets inside a label.
+pub(crate) fn arrow(doc: Value, selector: &Value, scalar: bool) -> Result<Value> {
+    if doc.is_null() || selector.is_null() {
+        return Ok(Value::Null);
+    }
+    let json = json_input(doc)?;
+    let invalid = || Error::new("JSON path error");
+    let path = match selector {
+        Value::Integer(n) => {
+            let Ok(index) = usize::try_from(n.unsigned_abs()) else {
+                return Ok(Value::Null);
+            };
+            vec![PathStep::Index(if *n < 0 {
+                PathIndex::FromEnd(index)
+            } else {
+                PathIndex::At(index)
+            })]
+        }
+        Value::Text(text) if text.starts_with('$') => {
+            parse_path_mode(text, false).map_err(|_| invalid())?
+        }
+        Value::Text(text) if text.starts_with('[') => {
+            parse_path_mode(&format!("${text}"), false).map_err(|_| invalid())?
+        }
+        Value::Text(text) if text.is_empty() => return Err(invalid()),
+        Value::Blob(_) => return Err(invalid()),
+        other => vec![PathStep::Key(other.to_text())],
+    };
+    Ok(match get(&json, &path) {
+        Some(value) if scalar => sql_value(value),
+        Some(value) => Value::Text(render_compact(value)),
+        None => Value::Null,
+    })
+}
+
 fn direct_json_function(expr: &Expr) -> Option<&str> {
+    if matches!(
+        expr,
+        Expr::Binary {
+            op: crate::ast::BinaryOp::JsonArrow,
+            ..
+        }
+    ) {
+        return Some("->");
+    }
     let Expr::Function { name, .. } = expr else {
         return None;
     };

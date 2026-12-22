@@ -369,6 +369,8 @@ pub enum BinaryOp {
     Div,
     Mod,
     Concat,
+    JsonArrow,
+    JsonArrowText,
     Eq,
     Neq,
     Lt,

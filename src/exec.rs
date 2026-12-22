@@ -799,7 +799,8 @@ pub(crate) fn ctas_static_types(
                 | Expr::Exists(_)
                 | Expr::InSubquery { .. } => Some(crate::value::DataType::Boolean),
                 Expr::Binary { left, op, right } => match op {
-                    BinaryOp::Concat => Some(crate::value::DataType::Text),
+                    BinaryOp::Concat | BinaryOp::JsonArrow => Some(crate::value::DataType::Text),
+                    BinaryOp::JsonArrowText => None,
                     BinaryOp::Add
                     | BinaryOp::Sub
                     | BinaryOp::Mul

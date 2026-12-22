@@ -711,7 +711,7 @@ fn expression_precedence(expr: &Expr) -> u8 {
             op: UnaryOp::Not, ..
         } => 3,
         Expr::Binary {
-            op: BinaryOp::Add | BinaryOp::Sub | BinaryOp::Concat,
+            op: BinaryOp::Add | BinaryOp::Sub,
             ..
         } => 6,
         Expr::Binary {
@@ -722,6 +722,10 @@ fn expression_precedence(expr: &Expr) -> u8 {
             op: BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::Shl | BinaryOp::Shr,
             ..
         } => 5,
+        Expr::Binary {
+            op: BinaryOp::Concat | BinaryOp::JsonArrow | BinaryOp::JsonArrowText,
+            ..
+        } => 8,
         Expr::Binary { .. }
         | Expr::IsNull { .. }
         | Expr::Between { .. }
@@ -732,10 +736,10 @@ fn expression_precedence(expr: &Expr) -> u8 {
         Expr::Unary {
             op: UnaryOp::Neg | UnaryOp::BitNot,
             ..
-        } => 8,
-        Expr::Literal(Value::Integer(value)) if *value < 0 => 8,
-        Expr::Literal(Value::Real(value)) if value.is_sign_negative() && value.is_finite() => 8,
-        _ => 9,
+        } => 9,
+        Expr::Literal(Value::Integer(value)) if *value < 0 => 9,
+        Expr::Literal(Value::Real(value)) if value.is_sign_negative() && value.is_finite() => 9,
+        _ => 10,
     }
 }
 
@@ -785,6 +789,8 @@ fn expression_sql_at(expr: &Expr, minimum_precedence: u8) -> Result<String> {
                 BinaryOp::Div => "/",
                 BinaryOp::Mod => "%",
                 BinaryOp::Concat => "||",
+                BinaryOp::JsonArrow => "->",
+                BinaryOp::JsonArrowText => "->>",
                 BinaryOp::Eq => "=",
                 BinaryOp::Neq => "!=",
                 BinaryOp::Lt => "<",

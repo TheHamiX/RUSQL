@@ -16,6 +16,8 @@ pub enum Sym {
     Slash,
     Percent,
     Concat,
+    JsonArrow,
+    JsonArrowText,
     Amp,
     Pipe,
     Tilde,
@@ -57,6 +59,8 @@ pub fn sym_str(s: Sym) -> &'static str {
         Sym::Slash => "/",
         Sym::Percent => "%",
         Sym::Concat => "||",
+        Sym::JsonArrow => "->",
+        Sym::JsonArrowText => "->>",
         Sym::Amp => "&",
         Sym::Pipe => "|",
         Sym::Tilde => "~",
@@ -309,7 +313,17 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>> {
             }
             '-' => {
                 i += 1;
-                Sym::Minus
+                if chars.get(i) != Some(&'>') {
+                    Sym::Minus
+                } else {
+                    i += 1;
+                    if chars.get(i) == Some(&'>') {
+                        i += 1;
+                        Sym::JsonArrowText
+                    } else {
+                        Sym::JsonArrow
+                    }
+                }
             }
             '*' => {
                 i += 1;

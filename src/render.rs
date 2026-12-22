@@ -211,6 +211,8 @@ pub(crate) fn expr_sql(expr: &Expr) -> Result<String> {
                 BinaryOp::Div => "/",
                 BinaryOp::Mod => "%",
                 BinaryOp::Concat => "||",
+                BinaryOp::JsonArrow => "->",
+                BinaryOp::JsonArrowText => "->>",
                 BinaryOp::Eq => "=",
                 BinaryOp::Neq => "!=",
                 BinaryOp::Lt => "<",

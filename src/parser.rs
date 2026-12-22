@@ -1831,8 +1831,6 @@ impl Parser {
                 BinaryOp::Add
             } else if self.match_symbol(Sym::Minus) {
                 BinaryOp::Sub
-            } else if self.match_symbol(Sym::Concat) {
-                BinaryOp::Concat
             } else {
                 break;
             };
@@ -1847,7 +1845,7 @@ impl Parser {
     }
 
     fn parse_mul(&mut self) -> Result<Expr> {
-        let mut left = self.parse_unary()?;
+        let mut left = self.parse_concat()?;
         loop {
             let op = if self.match_symbol(Sym::Star) {
                 BinaryOp::Mul
@@ -1855,6 +1853,28 @@ impl Parser {
                 BinaryOp::Div
             } else if self.match_symbol(Sym::Percent) {
                 BinaryOp::Mod
+            } else {
+                break;
+            };
+            let right = self.parse_concat()?;
+            left = Self::checked_expr(Expr::Binary {
+                left: Box::new(left),
+                op,
+                right: Box::new(right),
+            })?;
+        }
+        Ok(left)
+    }
+
+    fn parse_concat(&mut self) -> Result<Expr> {
+        let mut left = self.parse_unary()?;
+        loop {
+            let op = if self.match_symbol(Sym::Concat) {
+                BinaryOp::Concat
+            } else if self.match_symbol(Sym::JsonArrowText) {
+                BinaryOp::JsonArrowText
+            } else if self.match_symbol(Sym::JsonArrow) {
+                BinaryOp::JsonArrow
             } else {
                 break;
             };

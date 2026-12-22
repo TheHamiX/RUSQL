@@ -369,3 +369,61 @@ fn json_errors_nulls_and_empty_inputs_match_between_engines() {
     drop(disk);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+#[test]
+fn json_arrows_distinguish_sql_from_json_and_survive_expression_indexes() {
+    let dir = temp_dir("arrows");
+    let mut disk = Database::open(dir.join("app.db")).unwrap();
+    let mut memory = MemoryDatabase::new();
+    let mut v2 = rusql::v2::MemoryDatabase::new();
+    for (sql, expected) in [
+        (
+            r#"SELECT '{"a":["x",false,7,null]}'->'a'->0, '[true]' ->> 0, '[1,2]' ->> -1, '[null]'->0, '[null]'->>0, '[0]'->4"#,
+            vec![t(r#""x""#), i(1), i(2), t("null"), Value::Null, Value::Null],
+        ),
+        (
+            r#"SELECT '{"a.b":4}' ->> 'a.b', '{"0":6}' ->> '0', '{"a":[1,2]}'->>'$.a[#-1]', jsonb('[1,2]')->'[0]', '[123]'->>NULL, NULL->>1"#,
+            vec![i(4), i(6), i(2), t("1"), Value::Null, Value::Null],
+        ),
+        (
+            r#"SELECT json_array('[{"x":2}]'->0,'[{"x":2}]'->>0,'["v"]'->0), json_set('{}','$.k','[true]'->0), 2*'[3]'->>0+1, 4-2 -- comment ->
+        "#,
+            vec![
+                t(r#"[{"x":2},"{\"x\":2}","v"]"#),
+                t(r#"{"k":true}"#),
+                i(7),
+                i(2),
+            ],
+        ),
+    ] {
+        assert_eq!(mem_rows(&mut memory, sql), vec![expected.clone()]);
+        assert_eq!(disk_rows(&disk, sql), vec![expected.clone()]);
+        let QueryResult::Select { rows, .. } = v2.execute_sql(sql).unwrap().pop().unwrap() else {
+            panic!()
+        };
+        assert_eq!(rows, vec![expected]);
+    }
+    for sql in [
+        "SELECT 'oops'->0",
+        "SELECT '{}'->'$.['",
+        "SELECT '{}'->",
+        "SELECT '[1]'->'[-1]'",
+    ] {
+        assert!(disk.query(sql).is_err(), "{sql}");
+    }
+    disk.execute_atomic(r#"CREATE TABLE t(id INT PRIMARY KEY, doc TEXT CHECK((doc->>'k')>0)); CREATE INDEX js ON t(doc->>'k'); INSERT INTO t VALUES(1,'{"k":2}'),(2,'{"k":7}')"#).unwrap();
+    drop(disk);
+    let mut disk = Database::open(dir.join("app.db")).unwrap();
+    assert_eq!(
+        disk_rows(&disk, "SELECT id FROM t WHERE doc->>'k'=7"),
+        vec![vec![i(2)]]
+    );
+    assert!(disk
+        .execute_sql(r#"INSERT INTO t VALUES(3,'{"k":0}')"#)
+        .is_err());
+    assert_eq!(
+        disk_rows(&disk, "PRAGMA integrity_check"),
+        vec![vec![t("ok")]]
+    );
+    drop(disk);
+    std::fs::remove_dir_all(dir).unwrap();
+}
