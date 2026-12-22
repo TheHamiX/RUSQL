@@ -130,9 +130,7 @@ pub(crate) fn access_rows<'a>(
                         None => return source.scan(table),
                     },
                     AccessPlan::Scan => return source.scan(table),
-                    AccessPlan::Union { .. } => {
-                        access_rows(source, table, branch)?
-                    }
+                    AccessPlan::Union { .. } => access_rows(source, table, branch)?,
                 };
                 for item in rows {
                     let (rid, row) = item?;
@@ -1051,12 +1049,9 @@ fn source(
                 Some(limit) => &remaining[..limit],
                 None => &remaining[..],
             };
-            let unqualified = candidates.iter().any(|&index| {
-                steps[index]
-                    .on
-                    .as_ref()
-                    .is_some_and(expr_has_unqualified)
-            });
+            let unqualified = candidates
+                .iter()
+                .any(|&index| steps[index].on.as_ref().is_some_and(expr_has_unqualified));
             if unqualified {
                 0
             } else {
@@ -1073,8 +1068,7 @@ fn source(
                     if !condition_ready(on, &joined, &step.key) {
                         continue;
                     }
-                    let pairs =
-                        join_equality_pairs(on, &step.label, &step.table.columns, &names);
+                    let pairs = join_equality_pairs(on, &step.label, &step.table.columns, &names);
                     let available: BTreeSet<String> = pairs
                         .iter()
                         .map(|(column, _)| column.to_ascii_lowercase())
@@ -1105,26 +1099,25 @@ fn source(
         // predicate still decides every match, so candidates may be a superset.
         let indexed = match &on {
             Some(condition) if context.local(&step.join.table)?.is_none() => {
-                let pairs = join_equality_pairs(condition, &right_label, &right.columns, &left_names);
+                let pairs =
+                    join_equality_pairs(condition, &right_label, &right.columns, &left_names);
                 let available: BTreeSet<String> = pairs
                     .iter()
                     .map(|(column, _)| column.to_ascii_lowercase())
                     .collect();
-                plan::choose_equality_prefix_plan(catalog, right, &available).map(
-                    |(columns, _)| {
-                        let exprs = columns
-                            .iter()
-                            .map(|column| {
-                                pairs
-                                    .iter()
-                                    .find(|(name, _)| name.eq_ignore_ascii_case(column))
-                                    .map(|(_, expr)| expr.clone())
-                                    .expect("planned join column")
-                            })
-                            .collect::<Vec<_>>();
-                        (columns, exprs)
-                    },
-                )
+                plan::choose_equality_prefix_plan(catalog, right, &available).map(|(columns, _)| {
+                    let exprs = columns
+                        .iter()
+                        .map(|column| {
+                            pairs
+                                .iter()
+                                .find(|(name, _)| name.eq_ignore_ascii_case(column))
+                                .map(|(_, expr)| expr.clone())
+                                .expect("planned join column")
+                        })
+                        .collect::<Vec<_>>();
+                    (columns, exprs)
+                })
             }
             _ => None,
         };
@@ -1235,7 +1228,10 @@ fn source(
         for row in rows.iter()? {
             bindings.step(1)?;
             let row = row?;
-            let row: Row = indices.iter().map(|&position| row[position].clone()).collect();
+            let row: Row = indices
+                .iter()
+                .map(|&position| row[position].clone())
+                .collect();
             reordered.push(&row)?;
         }
         rows = reordered.finish()?;

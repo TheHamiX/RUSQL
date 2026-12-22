@@ -422,28 +422,30 @@ impl Snapshot {
         let lookup = Self::main_name(name);
         let table = self.state.catalog.get_table(name)?;
         let definitions = super::plan::index_definitions(&self.state.catalog, table);
-        let Some((index_number, candidate)) = definitions.iter().enumerate().find(|(_, candidate)| {
-            if candidate.columns.len() != candidate.keys.len() {
-                return false;
-            }
-            match range_column {
-                None => {
-                    candidate.columns.len() >= columns.len()
-                        && candidate.columns[..columns.len()]
-                            .iter()
-                            .zip(columns)
-                            .all(|(a, b)| a.eq_ignore_ascii_case(b))
+        let Some((index_number, candidate)) =
+            definitions.iter().enumerate().find(|(_, candidate)| {
+                if candidate.columns.len() != candidate.keys.len() {
+                    return false;
                 }
-                Some(range) => {
-                    candidate.columns.len() > columns.len()
-                        && candidate.columns[..columns.len()]
-                            .iter()
-                            .zip(columns)
-                            .all(|(a, b)| a.eq_ignore_ascii_case(b))
-                        && candidate.columns[columns.len()].eq_ignore_ascii_case(range)
+                match range_column {
+                    None => {
+                        candidate.columns.len() >= columns.len()
+                            && candidate.columns[..columns.len()]
+                                .iter()
+                                .zip(columns)
+                                .all(|(a, b)| a.eq_ignore_ascii_case(b))
+                    }
+                    Some(range) => {
+                        candidate.columns.len() > columns.len()
+                            && candidate.columns[..columns.len()]
+                                .iter()
+                                .zip(columns)
+                                .all(|(a, b)| a.eq_ignore_ascii_case(b))
+                            && candidate.columns[columns.len()].eq_ignore_ascii_case(range)
+                    }
                 }
-            }
-        }) else {
+            })
+        else {
             return Ok(None);
         };
         let mut positions = Vec::with_capacity(candidate.keys.len());

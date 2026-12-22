@@ -139,10 +139,8 @@ fn plan_description(
             upper,
             ..
         } => {
-            let mut terms: Vec<String> = columns
-                .iter()
-                .map(|column| format!("{column}=?"))
-                .collect();
+            let mut terms: Vec<String> =
+                columns.iter().map(|column| format!("{column}=?")).collect();
             if let Some((_, inclusive)) = lower {
                 terms.push(format!(
                     "{range_column}{}?",

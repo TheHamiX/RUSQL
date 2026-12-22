@@ -396,7 +396,9 @@ fn scan_cost(rows: f64) -> f64 {
 
 /// Estimated full-scan cardinality/cost for one table.
 pub(crate) fn scan_cost_of(catalog: &Catalog, table: &Table) -> f64 {
-    scan_cost(table_rows(catalog.stats.get(&table.name.to_ascii_lowercase())))
+    scan_cost(table_rows(
+        catalog.stats.get(&table.name.to_ascii_lowercase()),
+    ))
 }
 
 fn probe_cost(rows: f64, estimated: f64) -> f64 {
