@@ -1245,12 +1245,8 @@ impl MemoryDatabase {
     fn execute_bound(&mut self, stmt: &Statement, bindings: &Bindings<'_>) -> Result<QueryResult> {
         if let Statement::Pragma { name, argument } = stmt {
             if argument.is_some() && crate::pragma::is_session_setter(name) {
-                return crate::pragma::set_session(
-                    name,
-                    argument.as_ref(),
-                    &mut self.pragmas,
-                )
-                .map_err(Error::from);
+                return crate::pragma::set_session(name, argument.as_ref(), &mut self.pragmas)
+                    .map_err(Error::from);
             }
         }
         let mut control = crate::execution::ExecutionControl::new(
@@ -1305,26 +1301,14 @@ impl MemoryDatabase {
                     } else {
                         let mut catalog = state.catalog.clone();
                         catalog.temp = self.temp.clone();
-                        read(
-                            &catalog,
-                            stmt,
-                            bindings,
-                            &self.shared.options,
-                            self.pragmas,
-                        )
+                        read(&catalog, stmt, bindings, &self.shared.options, self.pragmas)
                     }
                 } else {
                     let snapshot = self.snapshot()?;
                     if snapshot.state.catalog.temp.is_empty() && !self.temp.is_empty() {
                         let mut catalog = snapshot.state.catalog.clone();
                         catalog.temp = self.temp.clone();
-                        read(
-                            &catalog,
-                            stmt,
-                            bindings,
-                            &self.shared.options,
-                            self.pragmas,
-                        )
+                        read(&catalog, stmt, bindings, &self.shared.options, self.pragmas)
                     } else {
                         read(
                             &snapshot.state.catalog,

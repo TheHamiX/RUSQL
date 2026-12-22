@@ -52,7 +52,10 @@ fn pragma_setters_are_validated_and_transactional_in_memory() {
     )
     .unwrap();
 
-    assert_eq!(legacy_rows(&mut db, "PRAGMA foreign_keys"), vec![vec![i(1)]]);
+    assert_eq!(
+        legacy_rows(&mut db, "PRAGMA foreign_keys"),
+        vec![vec![i(1)]]
+    );
     assert_eq!(
         legacy_rows(&mut db, "PRAGMA case_sensitive_like"),
         vec![vec![i(0)]]
@@ -61,20 +64,36 @@ fn pragma_setters_are_validated_and_transactional_in_memory() {
         legacy_rows(&mut db, "PRAGMA busy_timeout"),
         vec![vec![i(0)]]
     );
-    assert_eq!(legacy_rows(&mut db, "PRAGMA user_version"), vec![vec![i(0)]]);
+    assert_eq!(
+        legacy_rows(&mut db, "PRAGMA user_version"),
+        vec![vec![i(0)]]
+    );
     assert_eq!(
         legacy_rows(&mut db, "PRAGMA journal_mode"),
         vec![vec![t("wal")]]
     );
 
-    empty_result(db.execute_sql("PRAGMA foreign_keys = OFF").unwrap().pop().unwrap());
-    assert_eq!(legacy_rows(&mut db, "PRAGMA foreign_keys"), vec![vec![i(0)]]);
+    empty_result(
+        db.execute_sql("PRAGMA foreign_keys = OFF")
+            .unwrap()
+            .pop()
+            .unwrap(),
+    );
+    assert_eq!(
+        legacy_rows(&mut db, "PRAGMA foreign_keys"),
+        vec![vec![i(0)]]
+    );
     db.execute_sql("INSERT INTO c VALUES(99)").unwrap();
     assert_eq!(
         legacy_rows(&mut db, "SELECT COUNT(*) FROM c"),
         vec![vec![i(1)]]
     );
-    empty_result(db.execute_sql("PRAGMA foreign_keys(ON)").unwrap().pop().unwrap());
+    empty_result(
+        db.execute_sql("PRAGMA foreign_keys(ON)")
+            .unwrap()
+            .pop()
+            .unwrap(),
+    );
     assert!(db.execute_sql("INSERT INTO c VALUES(100)").is_err());
     db.execute_sql("DELETE FROM c WHERE id = 99").unwrap();
 
@@ -132,20 +151,42 @@ fn pragma_setters_are_validated_and_transactional_in_memory() {
     assert_eq!(rows, vec![vec![i(250)]]);
     assert!(db.execute_sql("PRAGMA busy_timeout = -1").is_err());
 
-    empty_result(db.execute_sql("PRAGMA user_version = 9").unwrap().pop().unwrap());
-    assert_eq!(legacy_rows(&mut db, "PRAGMA user_version"), vec![vec![i(9)]]);
+    empty_result(
+        db.execute_sql("PRAGMA user_version = 9")
+            .unwrap()
+            .pop()
+            .unwrap(),
+    );
+    assert_eq!(
+        legacy_rows(&mut db, "PRAGMA user_version"),
+        vec![vec![i(9)]]
+    );
     db.execute_sql("BEGIN").unwrap();
-    empty_result(db.execute_sql("PRAGMA user_version = 10").unwrap().pop().unwrap());
-    assert_eq!(legacy_rows(&mut db, "PRAGMA user_version"), vec![vec![i(10)]]);
+    empty_result(
+        db.execute_sql("PRAGMA user_version = 10")
+            .unwrap()
+            .pop()
+            .unwrap(),
+    );
+    assert_eq!(
+        legacy_rows(&mut db, "PRAGMA user_version"),
+        vec![vec![i(10)]]
+    );
     db.execute_sql("ROLLBACK").unwrap();
-    assert_eq!(legacy_rows(&mut db, "PRAGMA user_version"), vec![vec![i(9)]]);
+    assert_eq!(
+        legacy_rows(&mut db, "PRAGMA user_version"),
+        vec![vec![i(9)]]
+    );
 
     db.execute_sql("CREATE TABLE uniq(n INT UNIQUE); INSERT INTO uniq VALUES(1)")
         .unwrap();
     assert!(db
         .execute_atomic("PRAGMA user_version = 12; INSERT INTO uniq VALUES(1)")
         .is_err());
-    assert_eq!(legacy_rows(&mut db, "PRAGMA user_version"), vec![vec![i(9)]]);
+    assert_eq!(
+        legacy_rows(&mut db, "PRAGMA user_version"),
+        vec![vec![i(9)]]
+    );
 
     empty_result(
         db.execute_sql("PRAGMA user_version = NULL")
@@ -153,7 +194,10 @@ fn pragma_setters_are_validated_and_transactional_in_memory() {
             .pop()
             .unwrap(),
     );
-    assert_eq!(legacy_rows(&mut db, "PRAGMA user_version"), vec![vec![i(0)]]);
+    assert_eq!(
+        legacy_rows(&mut db, "PRAGMA user_version"),
+        vec![vec![i(0)]]
+    );
 
     let QueryResult::Select { columns, rows } = db
         .execute_sql("PRAGMA journal_mode = WAL")
@@ -200,10 +244,7 @@ fn pragma_setters_are_validated_and_transactional_in_memory() {
 fn legacy_file_pragmas_persist_user_version_and_reset_connection_settings() {
     use rusql::OpenOptions;
 
-    let dir = std::env::temp_dir().join(format!(
-        "rusql-pragma-legacy-{}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("rusql-pragma-legacy-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir(&dir).unwrap();
     let path = dir.join("db");
@@ -214,8 +255,18 @@ fn legacy_file_pragmas_persist_user_version_and_reset_connection_settings() {
              CREATE TABLE c(id INT REFERENCES p(id));",
         )
         .unwrap();
-        empty_result(db.execute_sql("PRAGMA user_version = 42").unwrap().pop().unwrap());
-        empty_result(db.execute_sql("PRAGMA foreign_keys = OFF").unwrap().pop().unwrap());
+        empty_result(
+            db.execute_sql("PRAGMA user_version = 42")
+                .unwrap()
+                .pop()
+                .unwrap(),
+        );
+        empty_result(
+            db.execute_sql("PRAGMA foreign_keys = OFF")
+                .unwrap()
+                .pop()
+                .unwrap(),
+        );
         empty_result(
             db.execute_sql("PRAGMA case_sensitive_like = ON")
                 .unwrap()
@@ -226,8 +277,14 @@ fn legacy_file_pragmas_persist_user_version_and_reset_connection_settings() {
     }
     {
         let mut db = MemoryDatabase::open(&path).unwrap();
-        assert_eq!(legacy_rows(&mut db, "PRAGMA user_version"), vec![vec![i(42)]]);
-        assert_eq!(legacy_rows(&mut db, "PRAGMA foreign_keys"), vec![vec![i(1)]]);
+        assert_eq!(
+            legacy_rows(&mut db, "PRAGMA user_version"),
+            vec![vec![i(42)]]
+        );
+        assert_eq!(
+            legacy_rows(&mut db, "PRAGMA foreign_keys"),
+            vec![vec![i(1)]]
+        );
         assert_eq!(
             legacy_rows(&mut db, "PRAGMA case_sensitive_like"),
             vec![vec![i(0)]]
@@ -256,9 +313,15 @@ fn legacy_file_pragmas_persist_user_version_and_reset_connection_settings() {
             },
         )
         .unwrap();
-        assert_eq!(legacy_rows(&mut db, "PRAGMA user_version"), vec![vec![i(42)]]);
+        assert_eq!(
+            legacy_rows(&mut db, "PRAGMA user_version"),
+            vec![vec![i(42)]]
+        );
         db.execute_sql("PRAGMA foreign_keys = OFF").unwrap();
-        assert_eq!(legacy_rows(&mut db, "PRAGMA foreign_keys"), vec![vec![i(0)]]);
+        assert_eq!(
+            legacy_rows(&mut db, "PRAGMA foreign_keys"),
+            vec![vec![i(0)]]
+        );
         assert!(db.execute_sql("PRAGMA user_version = 43").is_err());
     }
     std::fs::remove_dir_all(&dir).unwrap();
@@ -279,7 +342,12 @@ fn pragma_setters_work_in_v2_memory_and_are_connection_local() {
     );
     assert_eq!(v2_rows(&mut db, "PRAGMA user_version"), vec![vec![i(0)]]);
 
-    empty_result(db.execute_sql("PRAGMA foreign_keys = OFF").unwrap().pop().unwrap());
+    empty_result(
+        db.execute_sql("PRAGMA foreign_keys = OFF")
+            .unwrap()
+            .pop()
+            .unwrap(),
+    );
     empty_result(
         db.execute_sql("PRAGMA case_sensitive_like = ON")
             .unwrap()
@@ -287,7 +355,12 @@ fn pragma_setters_work_in_v2_memory_and_are_connection_local() {
             .unwrap(),
     );
     db.execute_sql("PRAGMA busy_timeout = 77").unwrap();
-    empty_result(db.execute_sql("PRAGMA user_version = 17").unwrap().pop().unwrap());
+    empty_result(
+        db.execute_sql("PRAGMA user_version = 17")
+            .unwrap()
+            .pop()
+            .unwrap(),
+    );
     db.execute_sql("INSERT INTO c VALUES(1)").unwrap();
 
     assert_eq!(v2_rows(&mut db, "PRAGMA foreign_keys"), vec![vec![i(0)]]);
@@ -303,29 +376,33 @@ fn pragma_setters_work_in_v2_memory_and_are_connection_local() {
     );
 
     let mut other = db.connect().unwrap();
-    assert_eq!(
-        v2_rows(&mut other, "PRAGMA foreign_keys"),
-        vec![vec![i(1)]]
-    );
+    assert_eq!(v2_rows(&mut other, "PRAGMA foreign_keys"), vec![vec![i(1)]]);
     assert_eq!(
         v2_rows(&mut other, "PRAGMA case_sensitive_like"),
         vec![vec![i(0)]]
     );
-    assert_eq!(
-        v2_rows(&mut other, "PRAGMA busy_timeout"),
-        vec![vec![i(0)]]
-    );
+    assert_eq!(v2_rows(&mut other, "PRAGMA busy_timeout"), vec![vec![i(0)]]);
     assert_eq!(
         v2_rows(&mut other, "PRAGMA user_version"),
         vec![vec![i(17)]]
     );
 
     db.execute_sql("BEGIN").unwrap();
-    empty_result(db.execute_sql("PRAGMA user_version = 18").unwrap().pop().unwrap());
+    empty_result(
+        db.execute_sql("PRAGMA user_version = 18")
+            .unwrap()
+            .pop()
+            .unwrap(),
+    );
     assert_eq!(v2_rows(&mut db, "PRAGMA user_version"), vec![vec![i(18)]]);
     db.execute_sql("ROLLBACK").unwrap();
     assert_eq!(v2_rows(&mut db, "PRAGMA user_version"), vec![vec![i(17)]]);
-    empty_result(db.execute_sql("PRAGMA user_version = NULL").unwrap().pop().unwrap());
+    empty_result(
+        db.execute_sql("PRAGMA user_version = NULL")
+            .unwrap()
+            .pop()
+            .unwrap(),
+    );
     assert_eq!(v2_rows(&mut db, "PRAGMA user_version"), vec![vec![i(0)]]);
 }
 
@@ -334,10 +411,7 @@ fn pragma_setters_work_in_v2_memory_and_are_connection_local() {
 fn pragma_setters_persist_and_reopen_on_v2_and_disk_engines() {
     use rusql::v2::disk::Database as DiskDatabase;
 
-    let dir = std::env::temp_dir().join(format!(
-        "rusql-pragma-persistent-{}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("rusql-pragma-persistent-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir(&dir).unwrap();
 
@@ -357,10 +431,7 @@ fn pragma_setters_persist_and_reopen_on_v2_and_disk_engines() {
         let mut db = rusql::v2::MemoryDatabase::open(&v2_path).unwrap();
         assert_eq!(v2_rows(&mut db, "PRAGMA user_version"), vec![vec![i(33)]]);
         assert_eq!(v2_rows(&mut db, "PRAGMA foreign_keys"), vec![vec![i(1)]]);
-        assert_eq!(
-            v2_rows(&mut db, "SELECT COUNT(*) FROM c"),
-            vec![vec![i(1)]]
-        );
+        assert_eq!(v2_rows(&mut db, "SELECT COUNT(*) FROM c"), vec![vec![i(1)]]);
         db.execute_sql("DELETE FROM c").unwrap();
     }
 
@@ -433,9 +504,7 @@ fn pragma_setters_persist_and_reopen_on_v2_and_disk_engines() {
             panic!("expected rows");
         };
         assert_eq!(rows, vec![vec![Value::Boolean(false)]]);
-        assert!(snapshot
-            .execute_sql("PRAGMA foreign_keys = ON")
-            .is_err());
+        assert!(snapshot.execute_sql("PRAGMA foreign_keys = ON").is_err());
         drop(snapshot);
 
         let mut other = db.connect().unwrap();
@@ -584,7 +653,12 @@ fn cli_pragma_setters_work_and_report_errors() {
     assert!(output.status.success(), "{output:?}");
     let output = Command::new(env!("CARGO_BIN_EXE_rusql-memory"))
         .arg(&legacy)
-        .args(["--busy-timeout", "42", "-e", "PRAGMA user_version; PRAGMA busy_timeout"])
+        .args([
+            "--busy-timeout",
+            "42",
+            "-e",
+            "PRAGMA user_version; PRAGMA busy_timeout",
+        ])
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");

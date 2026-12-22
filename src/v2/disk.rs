@@ -1367,12 +1367,8 @@ impl Database {
     ) -> Result<QueryResult> {
         if let Statement::Pragma { name, argument } = s {
             if argument.is_some() && crate::pragma::is_session_setter(name) {
-                return crate::pragma::set_session(
-                    name,
-                    argument.as_ref(),
-                    &mut self.pragmas,
-                )
-                .map_err(Error::from);
+                return crate::pragma::set_session(name, argument.as_ref(), &mut self.pragmas)
+                    .map_err(Error::from);
             }
         }
         match s {

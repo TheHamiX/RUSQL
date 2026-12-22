@@ -356,8 +356,7 @@ impl Database {
         if let Statement::Pragma { name, argument } = statement {
             if argument.is_some() && crate::pragma::is_session_setter(name) {
                 let mut settings = self.pragma_settings();
-                let result =
-                    crate::pragma::set_session(name, argument.as_ref(), &mut settings)?;
+                let result = crate::pragma::set_session(name, argument.as_ref(), &mut settings)?;
                 self.apply_pragma_settings(settings);
                 return Ok(Some(result));
             }

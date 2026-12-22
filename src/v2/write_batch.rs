@@ -11,10 +11,7 @@ use crate::{
 use std::collections::{BTreeMap, HashSet};
 
 /// Mirror `PRAGMA user_version` into metadata so WAL/checkpoints retain it.
-pub(crate) fn sync_user_version(
-    catalog: &Catalog,
-    metadata: &mut BTreeMap<String, Vec<u8>>,
-) {
+pub(crate) fn sync_user_version(catalog: &Catalog, metadata: &mut BTreeMap<String, Vec<u8>>) {
     if catalog.user_version == 0 {
         metadata.remove(USER_VERSION_KEY);
     } else {

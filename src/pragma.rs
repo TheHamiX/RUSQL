@@ -31,9 +31,7 @@ fn empty_select() -> QueryResult {
 fn timeout_select(millis: u64) -> QueryResult {
     QueryResult::Select {
         columns: vec!["timeout".into()],
-        rows: vec![vec![Value::Integer(
-            millis.min(i64::MAX as u64) as i64
-        )]],
+        rows: vec![vec![Value::Integer(millis.min(i64::MAX as u64) as i64)]],
     }
 }
 
@@ -60,16 +58,11 @@ fn boolean_value(name: &str, value: &Value) -> Result<bool> {
 }
 
 fn timeout_value(value: &Value) -> Result<u64> {
-    let invalid = || {
-        Error::new(
-            "PRAGMA busy_timeout requires a non-negative integer number of milliseconds",
-        )
-    };
+    let invalid =
+        || Error::new("PRAGMA busy_timeout requires a non-negative integer number of milliseconds");
     match value {
         Value::Integer(value) if *value >= 0 => Ok(*value as u64),
-        Value::Text(text)
-            if !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()) =>
-        {
+        Value::Text(text) if !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()) => {
             text.parse().map_err(|_| invalid())
         }
         _ => Err(invalid()),
@@ -485,7 +478,9 @@ pub(crate) fn rows(
         }
         "integrity_check" => vec![vec![Value::Text("ok".into())]],
         "foreign_keys" => vec![vec![Value::Integer(i64::from(settings.foreign_keys))]],
-        "case_sensitive_like" => vec![vec![Value::Integer(i64::from(settings.case_sensitive_like))]],
+        "case_sensitive_like" => vec![vec![Value::Integer(i64::from(
+            settings.case_sensitive_like,
+        ))]],
         "busy_timeout" => vec![vec![Value::Integer(
             settings.busy_timeout_ms.min(i64::MAX as u64) as i64,
         )]],
