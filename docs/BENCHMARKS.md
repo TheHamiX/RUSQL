@@ -28,8 +28,8 @@ temporary trees.
 
 | Profile | Rows per table | Warmup | Samples | Batch | Use |
 | --- | ---: | ---: | ---: | ---: | --- |
-| `smoke` | 500 | 2 | 9 | 20 | a quick local check |
-| `ci` | 2,000 | 3 | 21 | 50 | the published dated report |
+| `smoke` | 400 | 1 | 5 | 10 | a quick local check |
+| `ci` | 1,000 | 2 | 11 | 25 | the published dated report |
 | `local` | 10,000 | 5 | 31 | 100 | a longer local run |
 
 `--rows`, `--samples`, `--warmup` and `--batch` override any field

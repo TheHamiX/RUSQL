@@ -113,17 +113,17 @@ impl Profile {
         match name {
             "smoke" => Some(Self {
                 name: "smoke",
-                rows: 500,
-                samples: 9,
-                warmup: 2,
-                batch: 20,
+                rows: 400,
+                samples: 5,
+                warmup: 1,
+                batch: 10,
             }),
             "ci" => Some(Self {
                 name: "ci",
-                rows: 2_000,
-                samples: 21,
-                warmup: 3,
-                batch: 50,
+                rows: 1_000,
+                samples: 11,
+                warmup: 2,
+                batch: 25,
             }),
             "local" => Some(Self {
                 name: "local",
@@ -1087,11 +1087,25 @@ fn parse_samples(value: &str) -> std::result::Result<Vec<u64>, Fail> {
 
 // ------------------------------------------------------------------ filesystem
 
+/// Copy the files that carry committed state: the log, its checkpoint root and
+/// the page projection the published roots point into. Locks are left behind.
 fn copy_authoritative(source: &Path, destination: &Path) {
-    fs::copy(source, destination).expect("copy database");
-    let checkpoint = sidecar(source, ".checkpoint");
-    if checkpoint.exists() {
-        fs::copy(&checkpoint, sidecar(destination, ".checkpoint")).expect("copy checkpoint");
+    const STATEFUL: [&str; 4] = ["", ".checkpoint", ".pages", ".pages.root"];
+    for suffix in STATEFUL {
+        let from = if suffix.is_empty() {
+            source.to_path_buf()
+        } else {
+            sidecar(source, suffix)
+        };
+        if !from.exists() {
+            continue;
+        }
+        let to = if suffix.is_empty() {
+            destination.to_path_buf()
+        } else {
+            sidecar(destination, suffix)
+        };
+        fs::copy(&from, &to).expect("copy database state");
     }
 }
 
