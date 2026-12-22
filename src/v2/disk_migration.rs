@@ -37,6 +37,10 @@ impl Crc {
         Self(!0, 0xedb8_8320)
     }
     fn add(&mut self, bytes: &[u8]) {
+        if self.1 == 0x82f63b78 {
+            self.0 = !crate::storage::wal::extend_checksum(!self.0, bytes);
+            return;
+        }
         for &b in bytes {
             self.0 ^= b as u32;
             for _ in 0..8 {

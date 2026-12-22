@@ -1538,14 +1538,13 @@ fn encode_page(
     page[24..32].copy_from_slice(&lsn.to_le_bytes());
     page[36..40].copy_from_slice(&(payload.len() as u32).to_le_bytes());
     page[48..48 + payload.len()].copy_from_slice(payload);
-    let crc = page_checksum(&page);
+    let crc = checksum(&page); // The checksum field is still zero.
     page[40..44].copy_from_slice(&crc.to_le_bytes());
     Ok(page)
 }
 fn page_checksum(b: &[u8; PAGE]) -> u32 {
-    let mut copy = *b;
-    copy[40..44].fill(0);
-    checksum(&copy)
+    let head = super::wal::extend_checksum(checksum(&b[..40]), &[0; 4]);
+    super::wal::extend_checksum(head, &b[44..])
 }
 fn u32at(b: &[u8], i: usize) -> u32 {
     u32::from_le_bytes(b[i..i + 4].try_into().expect("checked page layout"))

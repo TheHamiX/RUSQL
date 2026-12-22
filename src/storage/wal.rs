@@ -651,19 +651,54 @@ fn observe_recovery(observer: Option<&Observer>, barrier: WalBarrier) -> Storage
     }
 }
 pub fn checksum(bytes: &[u8]) -> u32 {
-    checksum_parts(&[bytes])
+    extend_checksum(0, bytes)
 }
 fn checksum_parts(parts: &[&[u8]]) -> u32 {
-    let mut crc = !0u32;
-    for part in parts {
-        for &byte in *part {
-            crc ^= byte as u32;
-            for _ in 0..8 {
-                crc = (crc >> 1) ^ ((0u32.wrapping_sub(crc & 1)) & 0x82f63b78);
+    parts
+        .iter()
+        .fold(0, |prior, bytes| extend_checksum(prior, bytes))
+}
+
+// Reflected CRC-32C, slicing by eight. Generate the tables at compile time
+// from the same Castagnoli polynomial used in all existing WAL/page formats.
+static CRC_TABLE: [[u32; 256]; 8] = {
+    let mut table = [[0; 256]; 8];
+    let mut byte = 0;
+    while byte < 256 {
+        let mut state = byte as u32;
+        let mut slice = 0;
+        while slice < 8 {
+            let mut bit = 0;
+            while bit < 8 {
+                state = (state >> 1) ^ ((0u32.wrapping_sub(state & 1)) & 0x82f63b78);
+                bit += 1;
             }
+            table[slice][byte] = state;
+            slice += 1;
         }
+        byte += 1;
     }
-    !crc
+    table
+};
+
+pub(crate) fn extend_checksum(prior: u32, bytes: &[u8]) -> u32 {
+    let mut state = !prior;
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        let [a, b, c, d] = state.to_le_bytes();
+        state = CRC_TABLE[7][(a ^ chunk[0]) as usize]
+            ^ CRC_TABLE[6][(b ^ chunk[1]) as usize]
+            ^ CRC_TABLE[5][(c ^ chunk[2]) as usize]
+            ^ CRC_TABLE[4][(d ^ chunk[3]) as usize]
+            ^ CRC_TABLE[3][chunk[4] as usize]
+            ^ CRC_TABLE[2][chunk[5] as usize]
+            ^ CRC_TABLE[1][chunk[6] as usize]
+            ^ CRC_TABLE[0][chunk[7] as usize];
+    }
+    for &byte in tail {
+        state = (state >> 8) ^ CRC_TABLE[0][(state as u8 ^ byte) as usize];
+    }
+    !state
 }
 pub fn sidecar(path: &Path, suffix: &str) -> PathBuf {
     let mut p = path.as_os_str().to_os_string();
@@ -929,4 +964,33 @@ pub(crate) fn reject_file_alias(file: &File) -> StorageResult<()> {
     #[cfg(not(unix))]
     let _ = file;
     Ok(())
+}
+
+#[cfg(test)]
+mod checksum_tests {
+    use super::*;
+
+    #[test]
+    fn streaming_crc32c_matches_old_disk_bytes_at_every_alignment() {
+        assert_eq!(checksum(b"123456789"), 0xe306_9283);
+        assert_eq!(checksum(&[]), 0);
+        let data: Vec<_> = (0..4104).map(|i| (i * 197 + i / 7) as u8).collect();
+        let mut state = u32::MAX;
+        for (i, &byte) in data.iter().enumerate() {
+            state ^= u32::from(byte);
+            for _ in 0..8 {
+                state = if state & 1 == 1 {
+                    (state >> 1) ^ 0x82f63b78
+                } else {
+                    state >> 1
+                };
+            }
+            if !(65..4090).contains(&i) {
+                let split = i / 3;
+                let prior = checksum(&data[..split]);
+                assert_eq!(extend_checksum(prior, &data[split..=i]), !state);
+                assert_eq!(checksum(&data[..=i]), !state);
+            }
+        }
+    }
 }
