@@ -1,3 +1,76 @@
+# Deterministic fuzz, differential and corruption suites (2026-12-22)
+
+The final tree at commit `373fc6db8dce2bff3cd4b9dd6191dac8196506b6` on `main`
+(including the formatted test state from `e8060ec`) passed the complete GitHub
+Actions matrix
+([run 51061781988](https://github.com/TheHamiX/RUSQL/actions/runs/51061781988)):
+
+| Job | Measured result |
+| --- | --- |
+| `msrv` (`cargo +1.89.0 check --all-targets`) | passed — 16s |
+| `check (ubuntu-latest)` | passed — 13m44s: fmt, denied-warning Clippy, debug/doc/release all-target tests, examples and CLI smoke |
+| `check (windows-latest)` | passed — 21m36s: fmt, Clippy, debug/doc/release tests and examples; Unix-only cases compiled out |
+| `check (macos-latest)` | passed — 23m9s: same steps as Ubuntu |
+| `fuzz` | passed — 44s: all six fuzz/differential test binaries with default seeds and alternate seeds `20261222` and `424242` |
+| `optional (accelerated\|bwtree\|replication\|uring)` | all passed — 36s/52s/44s/33s |
+| `disk-memory` | skipped — manual `workflow_dispatch` 512 MiB/128 MiB acceptance |
+
+The temporary quick-fuzz workflow was removed after this validation without
+changing source or tests.
+
+Deterministic suites added in this change (16 tests across six test binaries,
+no new dependencies):
+
+- `tests/fuzz_support/mod.rs` provides SplitMix64, documented default target
+  seeds, `RUSQL_FUZZ_SEED` (decimal or `0x` hex), `RUSQL_FUZZ_CASES` scaling,
+  temp directories and failure diagnostics carrying target, seed, case and the
+  mutation/query recipe.
+- `tests/fuzz_targets.rs`: lexer/parser corpus mutations, random character
+  soup and structured SQL check deterministic tokenization, EOF and parse
+  outcomes across default and alternate seeds; SQLite import mutations across
+  the checked-in fixtures check source immutability and usable accepted
+  imports.
+- `tests/fuzz_storage.rs` (Unix): WAL truncation/bit-flip/torn-tail mutations
+  recover a stable committed prefix or return errors; page-store random
+  put/remove/snapshot operations match a model, reopen exactly and mutated
+  page/root manifests either scan in sorted order or fail cleanly.
+- `tests/differential_fuzz.rs`: generated expressions, predicates, aggregates,
+  grouping, DISTINCT, ORDER BY/LIMIT, joins, compounds and invalid SQL match
+  across legacy memory, v2 memory and disk; every SQLite fixture dump-replays
+  into the legacy reference and matches fixture queries; randomized
+  transaction/savepoint/DML sequences match the v2 resident reference after
+  every step and across disk reopen.
+- `tests/fuzz_stress.rs`: seeded SQL, query row/byte/join-pair, output
+  row/byte, work-step, WAL payload and metadata limits plus cancellation/reset
+  keep databases usable; a writer connection commits paired increments while
+  three reader threads verify committed-range invariants and exact final state.
+- `tests/fuzz_security.rs`: malformed and corrupted disk database files
+  (main/checkpoint/page/manifest truncation, flips, zeroing, appends) open or
+  fail without panics; on Unix a child process exits at shuffled WAL commit
+  barriers and reopen must recover the complete old or new state and accept
+  further writes.
+- `tests/fuzz_paths.rs`: directory/missing-parent rejection, `..` normalization
+  and spaced/Unicode/dotted names; malformed SQLite headers, random bytes,
+  directory sources and existing destinations preserve sources; Unix symlink
+  checks cover database, lock and page sidecars, SQLite import source and
+  destination, plus a hardlinked main-file alias.
+
+The `fuzz` job in `.github/workflows/ci.yml` runs the default seeds and seeds
+`20261222` and `424242`; the regular `check` jobs also run the portable targets
+on Ubuntu, macOS and Windows through `cargo test --all-targets`. Default seeds,
+reproduction commands and scope limits are documented in
+[docs/FUZZING.md](FUZZING.md); README, READINESS, ROADMAP and CHANGELOG link
+the suites. No disk format, metadata or SQL evaluation rules changed.
+
+Explicit limits: these are bounded deterministic properties and mutation
+samples, not exhaustive fuzzing, full SQL coverage or a proof of SQLite
+compatibility. WAL/page/crash/symlink/hardlink targets are Unix-only (Windows
+runs the portable path, malformed-file, SQL, import, limit and concurrency
+targets); crash tests exercise process exit at hosted filesystem WAL barriers
+and make no hardware power-loss claim; concurrency checks invariants without
+timing guarantees; `RUSQL_FUZZ_CASES` is capped at 100000 and CI uses the
+documented default counts.
+
 # Planner OR/IN index unions, covering scans and join ordering (2026-12-22)
 
 Code and test commit `763cea20e787771d9d27c9b8685ac02971e458b9` on `main`
