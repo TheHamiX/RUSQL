@@ -498,67 +498,75 @@ impl Snapshot {
         }
         let expected_len = 3 + candidate.keys.len() + 1;
         let base = index_prefix(tid, index_number, wanted);
-        let key_len = base.len();
-        let ranged = range_column.is_some();
-        let start = match (ranged, lower) {
-            (true, Some((value, _))) => {
-                let mut start = base.clone();
-                start.push(value.clone());
-                start
-            }
-            _ => base.clone(),
-        };
-        let lower = lower.cloned();
-        let upper = upper.cloned();
         let width = table.columns.len();
-        let cursor = self.pages.scan(Some(start), None);
-        let mut done = false;
-        Ok(Some(Box::new(cursor.filter_map(move |item| {
-            if done {
+        let cursor = self.ordered_entries(base, expected_len, lower, upper);
+        Ok(Some(Box::new(cursor.map(move |item| {
+            let k = item?;
+            let rid = id(k.last().expect("index key has a row id"))?;
+            let mut row = vec![Value::Null; width];
+            for (component, position) in positions.iter().enumerate() {
+                row[*position] = k[3 + component].clone();
+            }
+            Ok((rid, row))
+        }))))
+    }
+
+    /// Stop the underlying pager at the first nonmatching key. Filtering the
+    /// rest of the tree would turn a single equality probe into a suffix scan.
+    fn ordered_entries(
+        &self,
+        prefix: Vec<Value>,
+        width: usize,
+        lower: Option<&(Value, bool)>,
+        upper: Option<&(Value, bool)>,
+    ) -> impl Iterator<Item = crate::Result<Vec<Value>>> + use<> {
+        let mut start = prefix.clone();
+        if let Some((value, _)) = lower {
+            start.push(value.clone());
+        }
+        let (lower, upper) = (lower.cloned(), upper.cloned());
+        let mut cursor = self.pages.scan(Some(start), None);
+        std::iter::from_fn(move || loop {
+            let k = match cursor.next()? {
+                Ok((key, _)) => key,
+                Err(e) => return Some(Err(sql_error(e))),
+            };
+            if !k.starts_with(&prefix) {
                 return None;
             }
-            let result = (|| -> crate::Result<Option<(u64, Row)>> {
-                let (k, _) = item.map_err(sql_error)?;
-                if k.len() != expected_len || k.len() < key_len || k[..key_len] != base[..] {
-                    done = true;
-                    return Ok(None);
-                }
-                if ranged {
-                    let value = &k[key_len];
-                    if let Some((low, inclusive)) = &lower {
-                        let ordering = value.cmp(low);
-                        if ordering == std::cmp::Ordering::Less
-                            || (ordering == std::cmp::Ordering::Equal && !*inclusive)
-                        {
-                            return Ok(None);
-                        }
-                    }
-                    if let Some((high, inclusive)) = &upper {
-                        let ordering = value.cmp(high);
-                        if ordering == std::cmp::Ordering::Greater
-                            || (ordering == std::cmp::Ordering::Equal && !*inclusive)
-                        {
-                            done = true;
-                            return Ok(None);
-                        }
-                    }
-                }
-                let rid = id(k.last().expect("index key has a row id"))?;
-                let mut row = vec![Value::Null; width];
-                for (component, position) in positions.iter().enumerate() {
-                    row[*position] = k[3 + component].clone();
-                }
-                Ok(Some((rid, row)))
-            })();
-            match result {
-                Ok(Some(value)) => Some(Ok(value)),
-                Ok(None) => None,
-                Err(e) => {
-                    done = true;
-                    Some(Err(e))
-                }
+            if k.len() != width || k.len() <= prefix.len() {
+                return Some(Err(sql_error("invalid disk index key")));
             }
-        }))))
+            let value = &k[prefix.len()];
+            if lower
+                .as_ref()
+                .is_some_and(|(v, inclusive)| value < v || (!inclusive && value == v))
+            {
+                continue;
+            }
+            if upper
+                .as_ref()
+                .is_some_and(|(v, inclusive)| value > v || (!inclusive && value == v))
+            {
+                return None;
+            }
+            return Some(Ok(k));
+        })
+        .fuse()
+    }
+
+    fn fetch_entries<'a>(
+        &'a self,
+        tid: TableId,
+        entries: impl Iterator<Item = crate::Result<Vec<Value>>> + 'a,
+    ) -> disk_query::RowScan<'a> {
+        Box::new(entries.map(move |entry| {
+            let k = entry?;
+            let rid = id(k.last().expect("index key has a row id"))?;
+            let row =
+                get_row(self, tid, RowId(rid))?.ok_or_else(|| sql_error("dangling disk index"))?;
+            Ok((rid, row))
+        }))
     }
 }
 
@@ -660,38 +668,9 @@ impl DiskRead for Snapshot {
         }
         // Ordered layout: keys are [INDEX, table, index, key..., rowid], so a
         // leading column prefix is a contiguous range in Value order.
-        let prefix_len = 3 + wanted.len();
-        let expected_len = 3 + candidate.keys.len() + 1;
         let prefix = index_prefix(tid, index, wanted);
-        let cursor = self.pages.scan(Some(prefix.clone()), None);
-        let pages = self.pages.clone();
-        let mut done = false;
-        Ok(Some(Box::new(cursor.filter_map(move |item| {
-            if done {
-                return None;
-            }
-            let result = (|| -> crate::Result<Option<(u64, Row)>> {
-                let (k, _) = item.map_err(sql_error)?;
-                if k.len() != expected_len || k[..prefix_len] != prefix[..] {
-                    done = true;
-                    return Ok(None);
-                }
-                let rid = id(&k[expected_len - 1])?;
-                let bytes = pages
-                    .get(&row_key(tid, RowId(rid)))
-                    .map_err(sql_error)?
-                    .ok_or_else(|| sql_error("dangling disk index"))?;
-                Ok(Some((rid, decode_row(&bytes)?)))
-            })();
-            match result {
-                Ok(Some(value)) => Some(Ok(value)),
-                Ok(None) => None,
-                Err(e) => {
-                    done = true;
-                    Some(Err(e))
-                }
-            }
-        }))))
+        let entries = self.ordered_entries(prefix, 4 + candidate.keys.len(), None, None);
+        Ok(Some(self.fetch_entries(tid, entries)))
     }
     fn range_probe(
         &self,
@@ -720,7 +699,7 @@ impl DiskRead for Snapshot {
         let lookup = Self::main_name(name);
         let table = self.state.catalog.get_table(name)?;
         let definitions = super::plan::index_definitions(&self.state.catalog, table);
-        let Some((index, _candidate)) = definitions.iter().enumerate().find(|(_, candidate)| {
+        let Some((index, candidate)) = definitions.iter().enumerate().find(|(_, candidate)| {
             candidate.columns.len() > columns.len()
                 && candidate.columns.len() == candidate.keys.len()
                 && candidate.columns[..columns.len()]
@@ -749,64 +728,9 @@ impl DiskRead for Snapshot {
         {
             return Ok(None);
         }
-        let key_len = 3 + wanted.len();
-        let base = index_prefix(tid, index, wanted);
-        let start = match lower {
-            Some((value, _)) => {
-                let mut start = base.clone();
-                start.push(value.clone());
-                start
-            }
-            None => base.clone(),
-        };
-        let (lower, upper) = (lower.cloned(), upper.cloned());
-        let cursor = self.pages.scan(Some(start), None);
-        let pages = self.pages.clone();
-        let mut done = false;
-        Ok(Some(Box::new(cursor.filter_map(move |item| {
-            if done {
-                return None;
-            }
-            let result = (|| -> crate::Result<Option<(u64, Row)>> {
-                let (k, _) = item.map_err(sql_error)?;
-                if k.len() < key_len + 2 || k[..key_len] != base[..] {
-                    done = true;
-                    return Ok(None);
-                }
-                let value = &k[key_len];
-                if let Some((low, inclusive)) = &lower {
-                    let ordering = value.cmp(low);
-                    if ordering == std::cmp::Ordering::Less
-                        || (ordering == std::cmp::Ordering::Equal && !*inclusive)
-                    {
-                        return Ok(None);
-                    }
-                }
-                if let Some((high, inclusive)) = &upper {
-                    let ordering = value.cmp(high);
-                    if ordering == std::cmp::Ordering::Greater
-                        || (ordering == std::cmp::Ordering::Equal && !*inclusive)
-                    {
-                        done = true;
-                        return Ok(None);
-                    }
-                }
-                let rid = id(k.last().expect("index key has a row id"))?;
-                let bytes = pages
-                    .get(&row_key(tid, RowId(rid)))
-                    .map_err(sql_error)?
-                    .ok_or_else(|| sql_error("dangling disk index"))?;
-                Ok(Some((rid, decode_row(&bytes)?)))
-            })();
-            match result {
-                Ok(Some(value)) => Some(Ok(value)),
-                Ok(None) => None,
-                Err(e) => {
-                    done = true;
-                    Some(Err(e))
-                }
-            }
-        }))))
+        let prefix = index_prefix(tid, index, wanted);
+        let entries = self.ordered_entries(prefix, 4 + candidate.keys.len(), lower, upper);
+        Ok(Some(self.fetch_entries(tid, entries)))
     }
     fn catalog(&self) -> &Catalog {
         &self.state.catalog
