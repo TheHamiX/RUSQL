@@ -140,6 +140,15 @@ readers, WAL and page projection have their own documented semantics and limits.
   layout marker `3` replaces marker `2` (old marker-2 and unmarked hash files
   remain readable through scans and rebuild on first write). Dumps, restores and
   schema export preserve column COLLATE, expression keys and partial WHERE.
+- `ANALYZE [table]` persists main-table row counts and per-index equality-prefix
+  cardinalities in legacy `STATS` records (`FORMAT 3`) and v2/disk `stats:`
+  metadata; DDL removes affected table statistics and DML clears statistics for
+  the catalog (including trigger and cascade targets), while transactions and
+  savepoints restore them on rollback. The planner uses fresh statistics when
+  present and fixed selectivity defaults otherwise. `EXPLAIN QUERY PLAN` reports
+  top-level access paths and `EXPLAIN` a compact plan trace without executing
+  the inner statement; neither itemizes scalar/IN/EXISTS subquery plans, and
+  `EXPLAIN` is not SQLite VM bytecode.
 - `INSTEAD OF INSERT|UPDATE|DELETE` triggers can target views in the memory,
   v2 and disk engines. `BEFORE`/`AFTER` require tables and `INSTEAD OF`
   requires existing views; `UPDATE OF` and `WHEN` validate against view output

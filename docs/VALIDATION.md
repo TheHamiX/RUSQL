@@ -1,3 +1,53 @@
+# Persisted ANALYZE statistics and EXPLAIN plans (2026-12-22)
+
+Code and tests landed in commit `e052dff25c2798ecb913e25130c7b97ccd0c57d1`.
+The full CI matrix
+([run 50976094397](https://github.com/TheHamiX/RUSQL/actions/runs/50976094397))
+passed:
+
+| Job | Measured result |
+| --- | --- |
+| `check (ubuntu-latest)` | passed — 15m47s: fmt, denied-warning Clippy, debug tests, doc tests, release tests, examples and disk CLI smoke |
+| `check (windows-latest)` | passed — 23m54s: fmt, Clippy, debug/doc/release tests and examples |
+| `check (macos-latest)` | passed — 23m0s: same steps as Ubuntu |
+| `msrv` | passed — 14s: Rust 1.89 `cargo check --all-targets` |
+| `optional (accelerated\|bwtree\|replication\|uring)` | all passed — 48s/40s/56s/37s |
+
+New deterministic tests in `tests/analyze_explain.rs` (5 tests) cover
+`EXPLAIN` and `EXPLAIN QUERY PLAN` access-path output without executing the
+inner statement, `ANALYZE` statistics driving scan/probe path choices,
+DDL/DML invalidation, transaction and savepoint rollback, legacy
+`FORMAT 3`/`STATS` and v2/disk `stats:` reopen persistence, snapshot
+read-only behavior, explicit errors, and differential plans across the legacy
+memory, v2 memory and disk engines. Existing planner, persistence, WAL, disk
+and interchange suites remain green.
+
+Behavior added in this change:
+
+- `ANALYZE [table]` computes and persists main-table row counts and, for every
+  declared or constraint-backed index, indexed row counts plus per-leading-
+  prefix non-NULL and distinct normalized key cardinalities. Legacy catalog
+  storage emits `STATS` records with `FORMAT 3`; v2/disk WAL and checkpoints
+  carry `stats:` metadata keys. Older files without statistics load unchanged
+  and use fixed defaults. Temporary and attached tables are rejected
+  explicitly.
+- Statistics are transactional: transactions and savepoints restore prior
+  statistics on rollback. DDL removes affected table statistics; DML clears
+  statistics for the catalog (including triggers and cascades) so stale
+  cardinalities are never used.
+- The shared cost planner uses fresh row counts and prefix cardinalities for
+  scan, probe, unique-probe and range costs and falls back to the previous
+  fixed selectivity defaults for missing statistics. Plans still recheck the
+  full predicate.
+- `EXPLAIN QUERY PLAN` returns `(id, parent, notused, detail)` rows describing
+  scans, index searches/ranges, constant rows, UPDATE/DELETE target paths and
+  command descriptions; `EXPLAIN` returns an eight-column plan trace (`Init`,
+  `Rewind`, `SeekGE`, `Result`, `Halt`). Neither executes the inner statement.
+  `EXPLAIN` is a compact plan trace, not SQLite VM bytecode, and subquery
+  plans are not itemized.
+- No SQL evaluation or result ordering changed; catalog `STATS`/`FORMAT 3`
+  records and `stats:` metadata are additive and old files remain readable.
+
 # GitHub Pages site, release archive and discoverability (2026-12-22)
 
 The static site under `site/` was deployed by the `Deploy GitHub Pages` workflow
