@@ -95,7 +95,7 @@ tar -xzf rusql-v0.5.0-x86_64-unknown-linux-gnu.tar.gz
 ./rusql-v0.5.0-x86_64-unknown-linux-gnu/rusql --help
 ```
 
-Older releases such as [v0.4.0](https://github.com/TheHamiX/RUSQL/releases/tag/v0.4.0) stay available.
+Older releases such as [v0.3.0](https://github.com/TheHamiX/RUSQL/releases/tag/v0.3.0) stay available.
 
 To build and install from the tagged source on any supported target, use Rust 1.89 or newer:
 

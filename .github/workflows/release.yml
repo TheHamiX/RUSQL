@@ -1,0 +1,81 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'Cargo.toml'
+      - '.github/workflows/release.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Read package version
+        id: version
+        run: |
+          version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)
+          test -n "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=v${version}" >> "$GITHUB_OUTPUT"
+      - name: Build Linux x86_64 release binary
+        run: cargo build --release --locked --bin rusql
+      - name: Smoke-test the binary
+        run: ./target/release/rusql --help >/dev/null
+      - name: Package archive and checksums
+        id: package
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          name="rusql-v${VERSION}-x86_64-unknown-linux-gnu"
+          mkdir -p "dist/${name}"
+          install -m 0755 target/release/rusql "dist/${name}/rusql"
+          cp README.md LICENSE "dist/${name}/"
+          tar -C dist -czf "dist/${name}.tar.gz" "${name}"
+          (cd dist && sha256sum "${name}.tar.gz" > SHA256SUMS && sha256sum -c SHA256SUMS)
+          echo "name=${name}" >> "$GITHUB_OUTPUT"
+      - name: Write release notes
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          awk -v heading="## ${VERSION}" '
+            $0 == heading || index($0, heading " ") == 1 {found=1; next}
+            found && /^## / {exit}
+            found {print}
+          ' CHANGELOG.md > release-notes.md
+          {
+            echo "Linux x86_64 GNU prebuilt archive built from \`${GITHUB_SHA}\` by GitHub Actions."
+            echo ""
+            cat release-notes.md
+            echo ""
+            echo "See [CHANGELOG.md](https://github.com/${GITHUB_REPOSITORY}/blob/main/CHANGELOG.md) for the full history and remaining gaps."
+          } > final-notes.md
+      - name: Create or update GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+          TAG: ${{ steps.version.outputs.tag }}
+          NAME: ${{ steps.package.outputs.name }}
+        run: |
+          tarball="dist/${NAME}.tar.gz"
+          sums="dist/SHA256SUMS"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $TAG already exists; updating assets."
+            gh release upload "$TAG" "$tarball" "$sums" --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$TAG" "$tarball" "$sums" \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
+              --title "RUSQL ${VERSION}" \
+              --notes-file final-notes.md
+          fi
