@@ -15,7 +15,7 @@ use crate::storage::{
 use crate::Value;
 use std::{
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
 const RECORD_BYTES: usize = 44;
@@ -65,7 +65,9 @@ pub struct DiskSnapshot {
 
 pub struct DiskTxn {
     path: Arc<PathBuf>,
-    pages: PagerWrite,
+    // A SQL snapshot may need to materialize buffered changes through &self.
+    // Other writes still require exclusive access to the transaction.
+    pages: Mutex<PagerWrite>,
     durable_lsn: u64,
 }
 
@@ -194,24 +196,28 @@ impl DiskStore {
         }
         Ok(DiskTxn {
             path: self.path.clone(),
-            pages: self.pages.begin_shadow()?,
+            pages: Mutex::new(self.pages.begin_shadow()?),
             durable_lsn: self.log.durable_lsn(),
         })
     }
-    pub fn commit(&mut self, mut txn: DiskTxn) -> StorageResult<CommitReceipt> {
+    pub fn commit(&mut self, txn: DiskTxn) -> StorageResult<CommitReceipt> {
         if self.is_poisoned() {
             return Err(error(
                 StorageErrorKind::OutcomeUnknown,
                 "disk store requires reopen",
             ));
         }
-        if txn.pages.base() != self.pages.root_descriptor()? {
+        let mut pages = txn
+            .pages
+            .into_inner()
+            .map_err(|_| error(StorageErrorKind::NotCommitted, "page writer poisoned"))?;
+        if pages.base() != self.pages.root_descriptor()? {
             return Err(error(
                 StorageErrorKind::NotCommitted,
                 "stale disk transaction root",
             ));
         }
-        let root = txn.pages.prepare()?;
+        let root = pages.prepare()?;
         if root.generation
             != self
                 .log
@@ -230,7 +236,7 @@ impl DiskStore {
         let receipt = self.log.append(root.generation, &encode(root))?;
         // The root descriptor is durable, so pages orphaned by this transaction
         // can return to the free list when no snapshot reader is alive.
-        txn.pages.release_freed();
+        pages.release_freed();
         // Nothing after the synced WAL append may report this commit as failed.
         // install_shadow sets the live root before its fallible manifest I/O.
         self.manifest_error = self.pages.install_shadow(root).err();
@@ -241,12 +247,16 @@ impl DiskStore {
         txn: DiskTxn,
         sequence: u64,
     ) -> StorageResult<CommitReceipt> {
+        let pages = txn
+            .pages
+            .into_inner()
+            .map_err(|_| error(StorageErrorKind::NotCommitted, "page writer poisoned"))?;
         let base = self.pages.root_descriptor()?;
         if self.is_poisoned()
             || base.generation != 0
             || base.root != 0
             || self.log.last_commit_seq() != 0
-            || txn.pages.base() != base
+            || pages.base() != base
             || sequence == 0
         {
             return Err(error(
@@ -254,7 +264,7 @@ impl DiskStore {
                 "migration requires a fresh empty store and positive sequence",
             ));
         }
-        let mut root = txn.pages.prepare()?;
+        let mut root = pages.prepare()?;
         // Imported nodes have generation 1, below the adopted positive frontier.
         root.generation = sequence;
         self.log.initialize_checkpoint(sequence, &encode(root))?;
@@ -344,33 +354,36 @@ impl DiskSnapshot {
     }
 }
 impl DiskTxn {
+    fn writer(&self) -> std::sync::MutexGuard<'_, PagerWrite> {
+        self.pages.lock().unwrap_or_else(|e| e.into_inner())
+    }
     pub fn get(&self, key: &[Value]) -> StorageResult<Option<Vec<u8>>> {
-        self.pages.snapshot().get(key)
+        self.writer().snapshot().get(key)
     }
     pub fn scan(&self, lower: Option<Vec<Value>>, upper: Option<Vec<Value>>) -> RangeCursor {
-        self.pages.snapshot().scan(lower, upper)
+        self.writer().snapshot().scan(lower, upper)
     }
     pub fn snapshot(&self) -> DiskSnapshot {
         DiskSnapshot {
             path: self.path.clone(),
-            pages: self.pages.snapshot(),
+            pages: self.writer().snapshot(),
             durable_lsn: self.durable_lsn,
         }
     }
     pub fn put(&mut self, key: Vec<Value>, value: Vec<u8>) -> StorageResult<()> {
-        self.pages.change(key, Some(value))
+        self.writer().change(key, Some(value))
     }
     pub fn remove(&mut self, key: Vec<Value>) -> StorageResult<()> {
-        self.pages.change(key, None)
+        self.writer().change(key, None)
     }
     pub(crate) fn statement_savepoint(&self) -> DiskSavepoint {
-        DiskSavepoint(self.pages.statement_savepoint())
+        DiskSavepoint(self.writer().statement_savepoint())
     }
     pub fn savepoint(&self) -> DiskSavepoint {
-        DiskSavepoint(self.pages.savepoint())
+        DiskSavepoint(self.writer().savepoint())
     }
     pub fn restore(&mut self, savepoint: &DiskSavepoint) -> StorageResult<()> {
-        self.pages.restore(&savepoint.0)
+        self.writer().restore(&savepoint.0)
     }
 }
 
@@ -380,8 +393,18 @@ impl DiskTxn {
 pub(crate) struct PageBatch {
     entries: std::collections::BTreeMap<Vec<Value>, Option<Vec<u8>>>,
     bytes: usize,
+    failed: bool,
 }
 impl PageBatch {
+    pub(crate) fn ensure_valid(&self) -> StorageResult<()> {
+        if self.failed {
+            return Err(error(
+                StorageErrorKind::NotCommitted,
+                "failed insert buffer requires rollback",
+            ));
+        }
+        Ok(())
+    }
     pub(crate) fn get(&self, tx: &DiskTxn, key: &[Value]) -> StorageResult<Option<Vec<u8>>> {
         match self.entries.get(key) {
             Some(value) => Ok(value.clone()),
@@ -420,7 +443,29 @@ impl PageBatch {
         Ok(())
     }
     pub(crate) fn flush(&mut self, tx: &mut DiskTxn) -> StorageResult<()> {
+        self.flush_shared(tx)
+    }
+    pub(crate) fn flush_shared(&mut self, tx: &DiskTxn) -> StorageResult<()> {
+        self.ensure_valid()?;
+        if self.entries.is_empty() {
+            return Ok(());
+        }
         self.bytes = 0;
-        tx.pages.change_many(std::mem::take(&mut self.entries))
+        // An I/O failure may have consumed edits that cannot be retried from
+        // the old private root. Never expose it as a successful SQL snapshot.
+        self.failed = true;
+        tx.writer().change_many(std::mem::take(&mut self.entries))?;
+        self.failed = false;
+        Ok(())
+    }
+    /// Used for pending, insert-only indexes. No tombstones in this batch.
+    pub(crate) fn contains_prefix(&self, prefix: &[Value]) -> bool {
+        self.entries
+            .range::<[Value], _>((
+                std::ops::Bound::Included(prefix),
+                std::ops::Bound::Unbounded,
+            ))
+            .next()
+            .is_some_and(|(key, _)| key.starts_with(prefix))
     }
 }

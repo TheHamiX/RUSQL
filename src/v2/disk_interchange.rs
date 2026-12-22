@@ -120,6 +120,7 @@ impl Database {
                                 self.begin()?;
                             }
                             let tx = self.tx.as_ref().unwrap();
+                            tx.flush_inserts()?;
                             saved = Some((tx.rows.savepoint(), tx.state.clone()));
                         }
                         self.execute_inner(&statement, true)?;

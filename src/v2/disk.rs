@@ -24,6 +24,9 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+#[path = "disk_insert.rs"]
+mod insert;
+use insert::{insert_positions, insert_values};
 #[path = "disk_interchange.rs"]
 pub mod interchange;
 #[path = "disk_migration.rs"]
@@ -850,6 +853,7 @@ impl Iterator for Cursor {
 struct Transaction {
     state: State,
     rows: DiskTxn,
+    inserts: Mutex<PageBatch>,
     savepoints: Vec<SavepointEntry>,
     // A partial FAIL statement can leave changes pending even after an error.
     // Conservatively recheck at every boundary for the rest of this transaction.
@@ -1110,6 +1114,7 @@ impl Database {
             self.begin()?
         }
         let tx = self.tx.as_mut().unwrap();
+        tx.flush_inserts()?;
         let save = tx.rows.statement_savepoint();
         let old = tx.state.clone();
         let result = (|| -> Result<usize> {
@@ -1266,6 +1271,7 @@ impl Database {
     }
     pub fn snapshot(&self) -> Result<Snapshot> {
         if let Some(tx) = &self.tx {
+            tx.flush_inserts()?;
             return Ok(Snapshot {
                 state: Arc::new(tx.state.clone()),
                 pages: tx.rows.snapshot(),
@@ -1314,6 +1320,7 @@ impl Database {
         self.tx = Some(Transaction {
             state,
             rows,
+            inserts: Mutex::default(),
             savepoints: Vec::new(),
             recheck: false,
         });
@@ -1329,6 +1336,7 @@ impl Database {
             self.begin()?;
         }
         let tx = self.tx.as_mut().expect("transaction started");
+        tx.flush_inserts()?;
         let rows = tx.rows.savepoint();
         let state = tx.state.clone();
         tx.savepoints.push(SavepointEntry {
@@ -1493,6 +1501,7 @@ impl Database {
         if own {
             self.begin()?
         }
+        self.tx.as_ref().unwrap().flush_inserts()?;
         let save = self.tx.as_ref().unwrap().rows.statement_savepoint();
         let state = self.tx.as_ref().unwrap().state.clone();
         let result = (|| {
@@ -1681,6 +1690,18 @@ impl Database {
                 self.options.query_limits,
                 self.spill,
             )?);
+        }
+        if !defer {
+            if let Some(tx) = &mut self.tx {
+                if let Some(rowid) = tx.stage_insert(s, &bindings, &self.options)? {
+                    self.changes = 1;
+                    self.last_insert_rowid = rowid;
+                    return Ok(QueryResult::Command {
+                        tag: "INSERT".into(),
+                        affected: 1,
+                    });
+                }
+            }
         }
         let own = self.tx.is_none();
         if own {
@@ -2456,18 +2477,7 @@ fn mutate_table(
                 Some(ci) => autoincrement_base(tx, before, &table_key, &definition, ci)?,
                 None => 0,
             };
-            let positions = if columns.is_empty() {
-                (0..definition.columns.len()).collect()
-            } else {
-                resolve_columns(&definition.columns, columns)?
-            };
-            if positions
-                .iter()
-                .enumerate()
-                .any(|(i, p)| positions[..i].contains(p))
-            {
-                return Err(sql_error("duplicate INSERT target column"));
-            }
+            let positions = insert_positions(&definition, columns)?;
             let keys = crate::conflict::unique_keys_in(&tx.state.catalog, &definition, false)?;
             let key_indexes = conflict_index_numbers(&tx.state.catalog, &definition, &keys)?;
             let upsert = match on_conflict {
@@ -2493,20 +2503,7 @@ fn mutate_table(
             let mut returned_rows = Vec::new();
             let mut output_bytes = 0usize;
             for exprs in rows {
-                b.step(1)?;
-                if exprs.len() != positions.len() {
-                    return Err(sql_error("INSERT column/value count mismatch"));
-                }
-                let mut row = definition
-                    .columns
-                    .iter()
-                    .map(|c| c.default.clone().unwrap_or(Value::Null))
-                    .collect::<Row>();
-                for (&i, e) in positions.iter().zip(exprs) {
-                    crate::validate::expression(e, &crate::eval::Scope::default(), false, b)?;
-                    row[i] = eval_expr_bound(e, &crate::eval::Scope::default(), None, b)?
-                        .coerce_to(definition.columns[i].data_type)?;
-                }
+                let row = insert_values(&definition, &positions, exprs, b)?;
                 match insert_disk_candidate(
                     tx,
                     &table_key,
