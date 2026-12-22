@@ -2112,6 +2112,7 @@ fn disk_conflicts(
     key_indexes: &[usize],
     candidate: &Row,
     skip: Option<u64>,
+    mut pending: Option<&mut PageBatch>,
     b: &Bindings<'_>,
 ) -> crate::Result<Vec<(usize, u64, Row)>> {
     let mut out = Vec::new();
@@ -2122,7 +2123,16 @@ fn disk_conflicts(
         let index_no = key_indexes[index];
         let prefix = index_prefix(tid, index_no, &values);
         let prefix_len = prefix.len();
-        for item in tx.rows.scan(Some(prefix.clone()), None) {
+        // A previous row in this SQL statement may still be buffered. Flush
+        // a matching prefix for the ordinary full-value collision check.
+        if let Some(batch) = pending.as_deref_mut() {
+            if batch.contains_prefix(&prefix) {
+                batch.flush_shared(&tx.rows).map_err(sql_error)?;
+            }
+        }
+        let mut upper = prefix.clone();
+        upper.extend([number(u64::MAX), Value::Null]);
+        for item in tx.rows.scan(Some(prefix.clone()), Some(upper)) {
             b.step(1)?;
             let (stored, _) = item.map_err(sql_error)?;
             if stored.len() != prefix_len + 1 || stored[..prefix_len] != prefix[..] {
@@ -2132,11 +2142,14 @@ fn disk_conflicts(
             if skip == Some(rid) {
                 continue;
             }
-            let bytes = tx
-                .rows
-                .get(&row_key(tid, RowId(rid)))
-                .map_err(sql_error)?
-                .ok_or_else(|| sql_error("dangling disk index"))?;
+            // A flush can split the index and row across two batches.
+            let row_key = row_key(tid, RowId(rid));
+            let bytes = match pending.as_deref() {
+                Some(batch) => batch.get(&tx.rows, &row_key),
+                None => tx.rows.get(&row_key),
+            }
+            .map_err(sql_error)?
+            .ok_or_else(|| sql_error("dangling disk index"))?;
             let row = decode_row(&bytes)?;
             if crate::conflict::matches(table, key, candidate, &row)? {
                 out.push((index, rid, row));
@@ -2166,6 +2179,7 @@ fn insert_disk_candidate(
     algorithm: ConflictAlgorithm,
     auto_col: Option<usize>,
     auto_base: &mut i64,
+    mut writer: Option<&mut RowWriter<'_>>,
     mut row: Row,
     b: &Bindings<'_>,
     options: &Options,
@@ -2193,9 +2207,31 @@ fn insert_disk_candidate(
     let matches = if keys.is_empty() {
         Vec::new()
     } else {
-        disk_conflicts(tx, definition, tid, keys, key_indexes, &row, None, b)?
+        disk_conflicts(
+            tx,
+            definition,
+            tid,
+            keys,
+            key_indexes,
+            &row,
+            None,
+            writer.as_mut().map(|w| &mut w.batch),
+            b,
+        )?
     };
     if matches.is_empty() {
+        if let Some(writer) = writer {
+            let rid = RowId(next(&mut tx.state.next_row)?);
+            writer.change(
+                &mut tx.rows,
+                rid,
+                None,
+                Some(&row),
+                options.pager_options.max_value_bytes,
+            )?;
+            commit_autoincrement(&row, auto_col, auto_base);
+            return Ok(Some(row));
+        }
         let before = crate::exec::matching_triggers(
             &tx.state.catalog,
             table,
@@ -2282,6 +2318,7 @@ fn insert_disk_candidate(
                 key_indexes,
                 &updated,
                 Some(rid),
+                None,
                 b,
             )?;
             if let Some((index, _, _)) = conflicts.first() {
@@ -2501,6 +2538,11 @@ fn mutate_table(
                 )?)
             };
             let algorithm = or_conflict.unwrap_or(ConflictAlgorithm::Abort);
+            let mut writer = (tx.state.catalog.triggers.is_empty()
+                && upsert.is_none()
+                && algorithm == ConflictAlgorithm::Abort
+                && returning.is_empty())
+            .then(|| RowWriter::new(&tx.state.catalog, &definition, tid));
             let mut failure = None;
             let mut returned_rows = Vec::new();
             let mut output_bytes = 0usize;
@@ -2517,6 +2559,7 @@ fn mutate_table(
                     algorithm,
                     auto_col,
                     &mut auto_base,
+                    writer.as_mut(),
                     row,
                     b,
                     options,
@@ -2540,6 +2583,11 @@ fn mutate_table(
                         failure = Some(error);
                         break;
                     }
+                }
+            }
+            if let Some(writer) = writer {
+                if failure.is_none() {
+                    writer.finish(&mut tx.rows)?;
                 }
             }
             if auto_col.is_some() {
@@ -2577,18 +2625,7 @@ fn mutate_table(
             let definition = tx.state.catalog.get_table(table)?.clone();
             let table_key = definition.name.clone();
             let tid = table_id(&tx.state, &table_key)?;
-            let positions = if columns.is_empty() {
-                (0..definition.columns.len()).collect()
-            } else {
-                resolve_columns(&definition.columns, columns)?
-            };
-            if positions
-                .iter()
-                .enumerate()
-                .any(|(i, p)| positions[..i].contains(p))
-            {
-                return Err(sql_error("duplicate INSERT target column"));
-            }
+            let positions = insert_positions(&definition, columns)?;
             let auto_col = definition.columns.iter().position(|c| c.autoincrement);
             let mut auto_base = match auto_col {
                 Some(ci) => autoincrement_base(tx, before, &table_key, &definition, ci)?,
@@ -2621,6 +2658,11 @@ fn mutate_table(
                     "INSERT query width does not match target columns",
                 ));
             }
+            let mut writer = (tx.state.catalog.triggers.is_empty()
+                && upsert.is_none()
+                && algorithm == ConflictAlgorithm::Abort
+                && returning.is_empty())
+            .then(|| RowWriter::new(&tx.state.catalog, &definition, tid));
             let mut failure = None;
             let mut returned_rows = Vec::new();
             let mut output_bytes = 0usize;
@@ -2646,6 +2688,7 @@ fn mutate_table(
                     algorithm,
                     auto_col,
                     &mut auto_base,
+                    writer.as_mut(),
                     row,
                     b,
                     options,
@@ -2669,6 +2712,11 @@ fn mutate_table(
                         failure = Some(error);
                         break;
                     }
+                }
+            }
+            if let Some(writer) = writer {
+                if failure.is_none() {
+                    writer.finish(&mut tx.rows)?;
                 }
             }
             if auto_col.is_some() {
@@ -2941,6 +2989,7 @@ fn mutate_table(
                             &indexes,
                             &row,
                             Some(rid),
+                            None,
                             b,
                         )?;
                         if let Some((index, _, _)) = conflicts.first() {

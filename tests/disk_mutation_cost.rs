@@ -20,6 +20,24 @@ fn ordered_mutations_spill_and_batch_without_losing_matching_source_rows() {
         }),
     )
     .unwrap();
+    db.execute_batch("CREATE TABLE copied(id INT PRIMARY KEY, v INT, body TEXT); CREATE INDEX cv ON copied(v); CREATE UNIQUE INDEX cf ON copied(lower(body)) WHERE v=9").unwrap();
+    reset_io_counters();
+    db.execute_batch("INSERT INTO copied SELECT * FROM t")
+        .unwrap();
+    let copied = io_counters().write_bytes;
+    assert_eq!(
+        db.query("SELECT id FROM copied WHERE v=2").unwrap().count(),
+        205
+    );
+    assert!(db
+        .execute_batch(
+            "INSERT INTO copied SELECT id+1024,v,body FROM t UNION ALL SELECT id,v,body FROM t"
+        )
+        .is_err());
+    assert!(db
+        .execute_batch("INSERT INTO copied VALUES (2000,9,'One'), (2001,9,'one')")
+        .is_err());
+    assert_eq!(db.query("SELECT id FROM copied").unwrap().count(), 1024);
     let before = db.snapshot().unwrap();
     db.set_spill_config(Config {
         run_bytes: 2048,
@@ -59,6 +77,10 @@ fn ordered_mutations_spill_and_batch_without_losing_matching_source_rows() {
     assert_eq!(before.query("SELECT id FROM t").unwrap().count(), 1024);
     drop((db, before));
     std::fs::remove_dir_all(dir).unwrap();
+    assert!(
+        copied < 2 * 1024 * 1024,
+        "INSERT SELECT wrote {copied} bytes"
+    );
     assert!(
         updated < 4 * 1024 * 1024 && removed < 4 * 1024 * 1024,
         "update wrote {updated}, delete wrote {removed}"
