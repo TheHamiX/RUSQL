@@ -17,11 +17,18 @@ concurrency:
   group: pages
   cancel-in-progress: false
 
+env:
+  PAGES_ADMIN_TOKEN: ${{ secrets.PAGES_ADMIN_TOKEN }}
+  REPO_DESCRIPTION: "A disk-first embedded SQL database engine in safe Rust with SQLite-shaped SQL and zero core dependencies"
+  SITE_URL: "https://thehamix.github.io/RUSQL/"
+
 jobs:
   build:
     runs-on: ubuntu-latest
+    outputs:
+      pages-enabled: ${{ steps.pages.outputs.enabled }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Validate the static site bundle
         run: |
           python3 - <<'PY'
@@ -75,39 +82,76 @@ jobs:
               assert (root / 'assets' / url).resolve().exists(), f'CSS missing {url}'
           print(f'validated {len(list(root.glob("*.html")))} HTML pages and local assets')
           PY
-      - name: Try to enable Pages with the workflow token
+      - name: Resolve GitHub Pages availability
+        id: pages
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set +e
-          gh api --method POST "repos/${GITHUB_REPOSITORY}/pages" \
-            -f build_type=workflow >/tmp/pages.json 2>/tmp/pages.err
-          status=$?
-          if [ "$status" -ne 0 ]; then
-            cat /tmp/pages.err
-            echo "Pages may already exist or require the repository administrator to enable GitHub Actions as the Pages source."
+          if gh api "repos/${GITHUB_REPOSITORY}/pages" >/dev/null 2>&1; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
-      - name: Update repository description and topics (best effort)
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ github.token }}
+          echo "enabled=false" >> "$GITHUB_OUTPUT"
+          if [ -n "${PAGES_ADMIN_TOKEN:-}" ]; then
+            echo "Pages is missing; trying to enable it with PAGES_ADMIN_TOKEN..."
+            if GH_TOKEN="$PAGES_ADMIN_TOKEN" gh api --method POST \
+              "repos/${GITHUB_REPOSITORY}/pages" -f build_type=workflow \
+              >/dev/null 2>/tmp/pages-create.err; then
+              echo "enabled=true" >> "$GITHUB_OUTPUT"
+            else
+              cat /tmp/pages-create.err
+              if GH_TOKEN="$PAGES_ADMIN_TOKEN" gh api "repos/${GITHUB_REPOSITORY}/pages" >/dev/null 2>&1; then
+                echo "enabled=true" >> "$GITHUB_OUTPUT"
+              fi
+            fi
+            GH_TOKEN="$PAGES_ADMIN_TOKEN" gh repo edit "${GITHUB_REPOSITORY}" \
+              --description "$REPO_DESCRIPTION" \
+              --homepage "$SITE_URL" \
+              --add-topic rust \
+              --add-topic sql \
+              --add-topic database \
+              --add-topic embedded-database \
+              --add-topic sqlite \
+              --add-topic sqlite-alternative \
+              --add-topic zero-dependencies \
+              || echo "::warning::Could not update repository metadata; set the About fields manually."
+          else
+            echo "No PAGES_ADMIN_TOKEN secret; the workflow token cannot create the Pages site."
+          fi
+      - name: Explain how to enable Pages
+        if: steps.pages.outputs.enabled != 'true'
         run: |
-          gh repo edit "${GITHUB_REPOSITORY}" \
-            --description "A disk-first embedded SQL database engine in safe Rust with SQLite-shaped SQL and zero core dependencies" \
-            --homepage "https://thehamix.github.io/RUSQL/" \
-            --add-topic rust \
-            --add-topic sql \
-            --add-topic database \
-            --add-topic embedded-database \
-            --add-topic sqlite \
-            --add-topic sqlite-alternative \
-            --add-topic zero-dependencies
-      - uses: actions/configure-pages@v5
-      - uses: actions/upload-pages-artifact@v3
+          {
+            echo "### GitHub Pages is not enabled yet"
+            echo ""
+            echo "The static site bundle passed validation, but deployment was skipped because this repository has no Pages site."
+            echo ""
+            echo "1. Open [Settings → Pages](https://github.com/${GITHUB_REPOSITORY}/settings/pages)."
+            echo "2. Under **Build and deployment → Source**, choose **GitHub Actions**."
+            echo "3. Re-run this workflow, or push any change under \`site/\`."
+            echo ""
+            echo "The workflow token cannot create a Pages site or edit repository metadata; GitHub requires repository administrator permission."
+            echo "To automate both, add a fine-grained PAT with **Pages: write** and **Administration: write** as the repository secret \`PAGES_ADMIN_TOKEN\`."
+            echo ""
+            echo "**Suggested repository metadata:**"
+            echo ""
+            echo "- **Description:** \`${REPO_DESCRIPTION}\`"
+            echo "- **Website:** ${SITE_URL}"
+            echo "- **Topics:** \`rust\`, \`sql\`, \`database\`, \`embedded-database\`, \`sqlite\`, \`sqlite-alternative\`, \`zero-dependencies\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Configure Pages
+        if: steps.pages.outputs.enabled == 'true'
+        uses: actions/configure-pages@v6
+      - name: Upload Pages artifact
+        if: steps.pages.outputs.enabled == 'true'
+        uses: actions/upload-pages-artifact@v5
         with:
           path: site
+          include-hidden-files: true
 
   deploy:
+    if: needs.build.outputs.pages-enabled == 'true'
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
@@ -116,4 +160,4 @@ jobs:
     steps:
       - name: Deploy to GitHub Pages
         id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5
