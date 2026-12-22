@@ -240,7 +240,8 @@ fn sqlite_import_fuzz_target() {
     for case in 0..count {
         let name = names[rng.below(names.len())];
         let original = std::fs::read(fixture(name)).unwrap();
-        let (mutated, mutation) = mutate_import_bytes(&mut rng, original.clone(), rng.below(5));
+        let kind = rng.below(5);
+        let (mutated, mutation) = mutate_import_bytes(&mut rng, original.clone(), kind);
         let diag = diagnostic(
             seed,
             target,

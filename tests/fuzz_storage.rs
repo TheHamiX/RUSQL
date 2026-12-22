@@ -17,7 +17,7 @@ fn wal_decoder_fuzz_target() {
     let count = cases(12);
     let temp = TempDir::new("wal-decoder");
     let base = temp.path("base.wal");
-    let expected = vec![
+    let expected = [
         b"one".to_vec(),
         b"two-longer-payload".to_vec(),
         b"three".to_vec(),
