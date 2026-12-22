@@ -1,3 +1,81 @@
+# GROUPS/EXCLUDE, FILTER and date/time/JSON functions (2026-12-22)
+
+Commit `c7c14da22954668437bd6addd5fe674d795d59ec` on `main` passed the
+complete GitHub Actions matrix
+([run 50935640412](https://github.com/TheHamiX/RUSQL/actions/runs/50935640412)):
+
+| Job | Measured result |
+| --- | --- |
+| `msrv` (`cargo +1.89.0 check --all-targets`) | passed — 18s |
+| `check (ubuntu-latest)` | passed — 18m9s: fmt, denied-warning Clippy, debug/release all-target tests, doc tests, examples and CLI smoke |
+| `check (windows-latest)` | passed — 21m5s: same steps with Unix-only disk CLI/example steps skipped |
+| `check (macos-latest)` | passed — 21m37s: same steps as Ubuntu |
+| `optional (accelerated\|bwtree\|replication\|uring)` | all passed — 35s/39s/25s/35s: locked fmt, Clippy, tests, bench check, doc tests and Rust 1.89 checks |
+| `disk-memory` | skipped — manual `workflow_dispatch` 512 MiB/128 MiB acceptance |
+
+The targeted diagnostic jobs on the same commit also passed: check-report
+reported `CLIPPY_STATUS=0` and test-report ran the completion suite (15/15),
+step6 suite (7/7), window_frames_filter (3/3) and date_time_json (3/3).
+Those temporary workflows were removed after this run; the final docs commit
+only records this validation.
+
+SQL behavior added in this change:
+
+- `GROUPS` window frames count peer groups and `EXCLUDE NO OTHERS`,
+  `EXCLUDE CURRENT ROW`, `EXCLUDE GROUP` and `EXCLUDE TIES` filter frame rows
+  after boundary calculation. Peers use all ORDER BY values (or the whole
+  partition without ORDER BY), including for ROWS frames; ranking functions
+  ignore frames as before.
+- `FILTER (WHERE expr)` applies to aggregate calls and aggregate window
+  functions in the memory, v2 and disk engines. Only rows whose predicate is
+  true enter the aggregate; NULL and false rows are skipped. Scalar and
+  ranking calls reject FILTER explicitly, and FILTER expressions reject
+  aggregate or window calls. Grouped and empty-input aggregates return
+  0/NULL as appropriate.
+- `date`, `time`, `datetime`, `julianday`, `unixepoch`, `strftime` and
+  `timediff` parse ISO-8601/Julian/Unix time values, timezone suffixes and
+  documented modifiers (field shifts, `±HH:MM`, `±YYYY-MM-DD[ HH:MM...]`,
+  `start of`/`end of` month/year/day, `weekday`, `subsec`, `unixepoch`,
+  `julianday`, `auto`, `floor`, `ceiling` and timediff output). Invalid
+  values, out-of-range components and unknown modifiers return NULL; `now`
+  and omitted time values use UTC. `timediff` uses reversible calendar
+  month/day/time differences.
+- JSON scalar functions `json`, `jsonb`, `json_array`, `jsonb_array`,
+  `json_object`, `jsonb_object`, `json_extract`, `jsonb_extract`,
+  `json_insert`, `jsonb_insert`, `json_replace`, `jsonb_replace`, `json_set`,
+  `jsonb_set`, `json_array_insert`, `jsonb_array_insert`, `json_remove`,
+  `jsonb_remove`, `json_patch`, `jsonb_patch`, `json_pretty`, `json_quote`,
+  `json_type`, `json_valid`, `json_error_position` and `json_array_length`
+  parse RFC-8259/JSON5 input, preserve duplicate object labels, quote value
+  arguments, embed direct JSON-function results as JSON, and return
+  SQLite-style SQL values/NULLs. Malformed JSON, invalid paths, non-JSONB
+  BLOBs and invalid flags throw explicit errors. `jsonb_*` variants use a
+  private RUSQL BLOB envelope. JSON `->`/`->>` operators, aggregate JSON
+  functions, table-valued JSON functions and timezone-aware `localtime`
+  remain outside this change. No disk format or metadata fields changed.
+
+New deterministic tests in `tests/window_frames_filter.rs` (3 tests) cover
+GROUPS/EXCLUDE results (including NULLs and ties), aggregate and window
+FILTER success/NULL/empty/rollback behavior, grouping, explicit rejection of
+scalar/ranking FILTER and parser errors for malformed frames/EXCLUDE. New
+tests in `tests/date_time_json.rs` (3 tests) cover date/time conversions,
+timezone offsets, modifiers, `strftime` fields, timediff examples and the
+roundtrip invariant, JSON arrays/objects/extraction/edits/patch/pretty/quote,
+JSON5 input, JSONB envelope roundtrips, NULL and empty inputs, error cases
+and memory-vs-disk equality. Existing `tests/completion.rs` window
+expectations were updated for GROUPS; completion 15/15, step6 7/7 and the
+new suites passed. Disk cases ran on Ubuntu, macOS and Windows.
+
+Explicit limits: JSONB is a private RUSQL envelope rather than SQLite's
+binary JSONB format; JSON `->`/`->>` operators, aggregate/table-valued JSON
+functions and timezone-aware `localtime` are not implemented; `json_valid`
+flags cover 1/2/4/8 combinations; date/time results outside years 0000-9999
+return NULL; ranking functions still ignore frames; FILTER remains limited
+to aggregate and aggregate window calls. `disk-memory` manual acceptance was
+not run.
+
+---
+
 # INSTEAD OF view triggers and 0.5.0 release docs (2026-12-22)
 
 Commit `805a9315ed5278537aba2d799b930a9e208b21e5` on `main` passed the
