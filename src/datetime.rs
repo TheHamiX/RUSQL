@@ -708,7 +708,7 @@ fn format_julian(julian: f64) -> String {
     }
 }
 
-fn week_of_year(year: i64, day_of_year: i64, weekday: i64, first_weekday: i64) -> Option<i64> {
+fn week_of_year(year: i64, day_of_year: i64, _weekday: i64, first_weekday: i64) -> Option<i64> {
     let jan1 = days_from_civil(year, 1, 1);
     let jan1_weekday = weekday_sunday0(jan1);
     let offset = (first_weekday - jan1_weekday).rem_euclid(7);

@@ -564,8 +564,9 @@ fn parse_path(text: &str) -> std::result::Result<Vec<PathStep>, ()> {
                                 b'u' => {
                                     let mut value = 0u32;
                                     for _ in 0..4 {
-                                        let digit =
-                                            (*bytes.get(index).ok_or(())? as char).to_digit(16)?;
+                                        let digit = (*bytes.get(index).ok_or(())? as char)
+                                        .to_digit(16)
+                                        .ok_or(())?;
                                         value = value * 16 + digit;
                                         index += 1;
                                     }
