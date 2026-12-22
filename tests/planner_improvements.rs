@@ -255,13 +255,13 @@ fn join_ordering_and_column_layout_match_reference_and_measure_cost() {
 CREATE TABLE a(k INT, id INT);
 CREATE TABLE b(k INT);
 CREATE INDEX ix_b ON b(k);
-CREATE TABLE c(k INT);
+CREATE TABLE c(k INT, n INT);
 ";
     let mut inserts = String::from(schema);
-    let a_values: Vec<String> = (1..=100).map(|n| format!("({n}, {n})")).collect();
+    let a_values: Vec<String> = (1..=100).map(|n| format!("({n}, {})", n * 10)).collect();
     inserts.push_str(&format!("INSERT INTO a VALUES {};", a_values.join(",")));
     inserts.push_str("INSERT INTO b VALUES(1);");
-    let c_values: Vec<String> = (1..=50).map(|n| format!("({n})")).collect();
+    let c_values: Vec<String> = (1..=50).map(|n| format!("({n}, {})", n + 1000)).collect();
     inserts.push_str(&format!("INSERT INTO c VALUES {};", c_values.join(",")));
     legacy.execute_atomic(&inserts).unwrap();
     resident.execute_atomic(&inserts).unwrap();
@@ -276,7 +276,7 @@ CREATE TABLE c(k INT);
         "SELECT a.k FROM a LEFT JOIN c ON c.k = a.k LEFT JOIN b ON b.k = a.k ORDER BY a.k LIMIT 10",
         "SELECT a.k FROM a JOIN b ON b.k = a.k ORDER BY a.k",
     ];
-    let expected_star_columns = ["a.k", "a.id", "c.k", "b.k"];
+    let expected_star_columns = ["k", "id", "k", "n", "k"];
     let mut disk = rusql::v2::disk::Database::open(&path).unwrap();
     for query in queries {
         let expected = legacy::rows(&mut legacy, query);
