@@ -98,20 +98,40 @@ fn command_detail(statement: &Statement) -> Detail {
     }
 }
 
-fn using_index(index: Option<&IndexInfo>) -> String {
+fn using_index(index: Option<&IndexInfo>, covering: bool) -> String {
+    let kind = if covering { "COVERING INDEX" } else { "INDEX" };
     match index.and_then(|index| index.name.as_deref()) {
-        Some(name) => format!("USING INDEX {name} "),
-        None => "USING INDEX ".to_string(),
+        Some(name) => format!("USING {kind} {name} "),
+        None => format!("USING {kind} "),
     }
 }
 
-fn search_detail(label: &str, choice: &AccessChoice) -> Detail {
-    let terms = match &choice.plan {
-        AccessPlan::Scan => return scan_detail(label),
-        AccessPlan::Probe { columns, .. } => columns
-            .iter()
-            .map(|column| format!("{column}=?"))
-            .collect::<Vec<_>>(),
+fn plan_description(
+    label: &str,
+    plan: &AccessPlan,
+    index: Option<&IndexInfo>,
+    covering: bool,
+) -> Option<String> {
+    match plan {
+        AccessPlan::Scan => None,
+        AccessPlan::Union { branches } => {
+            let mut parts = Vec::new();
+            for branch in branches {
+                parts.push(plan_description(label, branch, None, false)?);
+            }
+            Some(parts.join(" OR "))
+        }
+        AccessPlan::Probe { columns, .. } => {
+            let terms = columns
+                .iter()
+                .map(|column| format!("{column}=?"))
+                .collect::<Vec<_>>()
+                .join(" AND ");
+            Some(format!(
+                "SEARCH {label} {}({terms})",
+                using_index(index, covering)
+            ))
+        }
         AccessPlan::Range {
             columns,
             range_column,
@@ -119,8 +139,10 @@ fn search_detail(label: &str, choice: &AccessChoice) -> Detail {
             upper,
             ..
         } => {
-            let mut terms: Vec<String> =
-                columns.iter().map(|column| format!("{column}=?")).collect();
+            let mut terms: Vec<String> = columns
+                .iter()
+                .map(|column| format!("{column}=?"))
+                .collect();
             if let Some((_, inclusive)) = lower {
                 terms.push(format!(
                     "{range_column}{}?",
@@ -133,17 +155,23 @@ fn search_detail(label: &str, choice: &AccessChoice) -> Detail {
                     if *inclusive { "<=" } else { "<" }
                 ));
             }
-            terms
+            let terms = terms.join(" AND ");
+            Some(format!(
+                "SEARCH {label} {}({terms})",
+                using_index(index, covering)
+            ))
         }
-    };
-    let terms = terms.join(" AND ");
-    Detail {
-        opcode: "SeekGE",
-        table: label.to_string(),
-        text: format!(
-            "SEARCH {label} {}({terms})",
-            using_index(choice.index.as_ref())
-        ),
+    }
+}
+
+fn search_detail(label: &str, choice: &AccessChoice, covering: bool) -> Detail {
+    match plan_description(label, &choice.plan, choice.index.as_ref(), covering) {
+        Some(text) => Detail {
+            opcode: "SeekGE",
+            table: label.to_string(),
+            text,
+        },
+        None => scan_detail(label),
     }
 }
 
@@ -161,6 +189,7 @@ fn plan_detail(
     allow_unqualified: bool,
     predicate: Option<&Expr>,
     bindings: &Bindings<'_>,
+    covering_columns: Option<&BTreeSet<String>>,
     memory: bool,
 ) -> Detail {
     let choice = if memory {
@@ -187,7 +216,18 @@ fn plan_detail(
             bindings,
         )
     };
-    search_detail(label, &choice)
+    let covering = !memory
+        && matches!(
+            &choice.plan,
+            AccessPlan::Probe { .. } | AccessPlan::Range { .. }
+        )
+        && covering_columns.is_some_and(|required| {
+            choice
+                .index
+                .as_ref()
+                .is_some_and(|index| plan::covering_index(index, table, required))
+        });
+    search_detail(label, &choice, covering)
 }
 
 fn join_detail(
@@ -246,6 +286,11 @@ fn describe_select(
     } else {
         select.where_clause.as_ref()
     };
+    let covering_columns = if !memory && from.joins.is_empty() {
+        crate::v2::plan::required_columns_for_covering(select, table, &label)
+    } else {
+        None
+    };
     details.push(plan_detail(
         catalog,
         table,
@@ -254,6 +299,7 @@ fn describe_select(
         from.joins.is_empty(),
         predicate,
         bindings,
+        covering_columns.as_ref(),
         memory,
     ));
     let mut left_names = crate::exec::column_names(&label, &table.columns);
@@ -329,6 +375,7 @@ fn describe_dml(
                     true,
                     where_clause.as_ref(),
                     bindings,
+                    None,
                     memory,
                 ));
             }
@@ -361,6 +408,7 @@ fn describe_dml(
                 true,
                 where_clause.as_ref(),
                 bindings,
+                None,
                 memory,
             ));
         }

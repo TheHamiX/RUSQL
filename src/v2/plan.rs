@@ -45,6 +45,8 @@ pub(crate) enum AccessPlan {
         lower: Option<(Value, bool)>,
         upper: Option<(Value, bool)>,
     },
+    /// Union of equality/range index probes for disjunctions or `IN` lists.
+    Union { branches: Vec<AccessPlan> },
 }
 
 #[derive(Clone, Debug)]
@@ -134,6 +136,7 @@ struct Term {
     equality: Option<Value>,
     lower: Option<(Value, bool)>,
     upper: Option<(Value, bool)>,
+    in_values: Option<Vec<Value>>,
 }
 
 fn constant(expr: &Expr, bindings: &Bindings<'_>) -> Option<Value> {
@@ -219,6 +222,7 @@ impl TermCollector<'_> {
                     equality: None,
                     lower: None,
                     upper: None,
+                    in_values: None,
                 });
                 self.terms.len() - 1
             }
@@ -263,6 +267,41 @@ impl TermCollector<'_> {
     }
 
     fn visit(&mut self, expr: &Expr) {
+        if let Expr::InList {
+            expr: target,
+            list,
+            negated: false,
+        } = expr
+        {
+            if self.refs_target(target) {
+                let collation = crate::collation::comparison_collation(
+                    target,
+                    list.first().unwrap_or(target),
+                    &|candidate| self.column_collation(candidate),
+                );
+                let mut values = Vec::new();
+                let mut constant_list = true;
+                for item in list {
+                    match constant(item, self.bindings) {
+                        Some(Value::Null) => {}
+                        Some(value) => values.push(collation.normalize(value)),
+                        None => {
+                            constant_list = false;
+                            break;
+                        }
+                    }
+                }
+                if constant_list && !values.is_empty() {
+                    values.sort();
+                    values.dedup();
+                    let term = self.term(target, collation);
+                    if term.in_values.is_none() {
+                        term.in_values = Some(values);
+                    }
+                }
+            }
+            return;
+        }
         let Expr::Binary { left, op, right } = expr else {
             if let Expr::Between {
                 expr,
@@ -355,6 +394,11 @@ fn scan_cost(rows: f64) -> f64 {
     rows
 }
 
+/// Estimated full-scan cardinality/cost for one table.
+pub(crate) fn scan_cost_of(catalog: &Catalog, table: &Table) -> f64 {
+    scan_cost(table_rows(catalog.stats.get(&table.name.to_ascii_lowercase())))
+}
+
 fn probe_cost(rows: f64, estimated: f64) -> f64 {
     rows.max(1.0).log2() + estimated
 }
@@ -367,11 +411,12 @@ fn range_cost(rows: f64, estimated_prefix: f64) -> f64 {
     rows.max(1.0).log2() + estimated_prefix * RANGE_SELECTIVITY
 }
 
-/// Chosen access path plus the index descriptor used to describe it.
+/// Chosen access path plus the index descriptor and estimated cost.
 #[derive(Clone, Debug)]
 pub(crate) struct AccessChoice {
     pub plan: AccessPlan,
     pub index: Option<IndexInfo>,
+    pub cost: f64,
 }
 
 fn choose(
@@ -383,6 +428,25 @@ fn choose(
     if best.as_ref().is_none_or(|(old, _, _)| cost < *old) {
         *best = Some((cost, plan, index));
     }
+}
+
+fn or_branches(expr: &Expr) -> Option<Vec<&Expr>> {
+    let Expr::Binary {
+        left,
+        op: BinaryOp::Or,
+        right,
+    } = expr
+    else {
+        return None;
+    };
+    let mut branches = Vec::new();
+    for side in [left.as_ref(), right.as_ref()] {
+        match or_branches(side) {
+            Some(mut nested) => branches.append(&mut nested),
+            None => branches.push(side),
+        }
+    }
+    Some(branches)
 }
 
 fn plan_terms(
@@ -443,6 +507,56 @@ fn plan_terms(
         }
         let range_key = &index.keys[prefix];
         if let Some(term) = collector.find(&range_key.expr, range_key.collation) {
+            if let Some(values) = &term.in_values {
+                let mut normalized: Vec<Value> = values
+                    .iter()
+                    .map(|value| range_key.collation.normalize(value.clone()))
+                    .collect();
+                normalized.sort();
+                normalized.dedup();
+                if !normalized.is_empty() {
+                    let branch_columns = index.columns[..=prefix].to_vec();
+                    let mut branches = Vec::with_capacity(normalized.len());
+                    let mut union_cost = 0.0;
+                    for value in &normalized {
+                        let mut branch_key = key.clone();
+                        branch_key.push(value.clone());
+                        union_cost += if index.unique && prefix + 1 == index.keys.len() {
+                            unique_probe_cost(rows)
+                        } else {
+                            probe_cost(rows, prefix_rows(rows, stats, &index, prefix + 1))
+                        };
+                        branches.push(AccessPlan::Probe {
+                            columns: branch_columns.clone(),
+                            key: branch_key,
+                        });
+                    }
+                    choose(
+                        &mut best,
+                        union_cost,
+                        AccessPlan::Union { branches },
+                        Some(index.clone()),
+                    );
+                    let bounds_short = key.iter().all(inline_range_value)
+                        && normalized.iter().all(inline_range_value);
+                    if bounds_short {
+                        let lower = normalized.first().expect("nonempty").clone();
+                        let upper = normalized.last().expect("nonempty").clone();
+                        choose(
+                            &mut best,
+                            range_cost(rows, prefix_rows(rows, stats, &index, prefix)),
+                            AccessPlan::Range {
+                                columns: index.columns[..prefix].to_vec(),
+                                key: key.clone(),
+                                range_column: index.columns[prefix].clone(),
+                                lower: Some((lower, true)),
+                                upper: Some((upper, true)),
+                            },
+                            Some(index.clone()),
+                        );
+                    }
+                }
+            }
             let lower = term.lower.as_ref().map(|(value, inclusive)| {
                 (range_key.collation.normalize(value.clone()), *inclusive)
             });
@@ -469,12 +583,71 @@ fn plan_terms(
         }
     }
     match best {
-        Some((cost, plan, index)) if cost < scan_cost(rows) => AccessChoice { plan, index },
+        Some((cost, plan, index)) if cost < scan_cost(rows) => AccessChoice { plan, index, cost },
         _ => AccessChoice {
             plan: AccessPlan::Scan,
             index: None,
+            cost: scan_cost(rows),
         },
     }
+}
+
+fn plan_indexes(
+    table: &Table,
+    labels: &[String],
+    allow_unqualified: bool,
+    predicate: &Expr,
+    bindings: &Bindings<'_>,
+    indexes: Vec<IndexInfo>,
+    stats: Option<&TableStats>,
+) -> AccessChoice {
+    if let Some(branches) = or_branches(predicate) {
+        let rows = table_rows(stats);
+        let mut union = Vec::new();
+        let mut cost = 0.0;
+        let mut usable = true;
+        for branch in branches {
+            let mut collector = TermCollector {
+                table,
+                labels,
+                allow_unqualified,
+                bindings,
+                terms: Vec::new(),
+            };
+            collector.visit(branch);
+            let choice = plan_terms(indexes.clone(), &collector, branch, stats);
+            match choice.plan {
+                AccessPlan::Scan => {
+                    usable = false;
+                    break;
+                }
+                AccessPlan::Union { branches } => {
+                    cost += choice.cost;
+                    union.extend(branches);
+                }
+                plan => {
+                    cost += choice.cost;
+                    union.push(plan);
+                }
+            }
+        }
+        if usable && !union.is_empty() && cost < scan_cost(rows) {
+            return AccessChoice {
+                plan: AccessPlan::Union { branches: union },
+                index: None,
+                cost,
+            };
+        }
+    }
+    let mut collector = TermCollector {
+        table,
+        labels,
+        allow_unqualified,
+        bindings,
+        terms: Vec::new(),
+    };
+    collector.visit(predicate);
+    plan_terms(indexes, &collector, predicate, stats)
 }
 
 /// Choose an access path and its index descriptor for one table.
@@ -486,23 +659,24 @@ pub(crate) fn plan_access_details(
     predicate: Option<&Expr>,
     bindings: &Bindings<'_>,
 ) -> AccessChoice {
+    let stats = catalog.stats.get(&table.name.to_ascii_lowercase());
     let Some(predicate) = predicate else {
         return AccessChoice {
             plan: AccessPlan::Scan,
             index: None,
+            cost: scan_cost(table_rows(stats)),
         };
     };
-    let mut collector = TermCollector {
+    let indexes = index_definitions(catalog, table);
+    plan_indexes(
         table,
         labels,
         allow_unqualified,
+        predicate,
         bindings,
-        terms: Vec::new(),
-    };
-    collector.visit(predicate);
-    let indexes = index_definitions(catalog, table);
-    let stats = catalog.stats.get(&table.name.to_ascii_lowercase());
-    plan_terms(indexes, &collector, predicate, stats)
+        indexes,
+        stats,
+    )
 }
 
 /// Choose an access path for one table under a WHERE/ON predicate.
@@ -539,16 +713,9 @@ pub(crate) fn plan_table_indexes_details(
         return AccessChoice {
             plan: AccessPlan::Scan,
             index: None,
+            cost: scan_cost(table_rows(stats)),
         };
     };
-    let mut collector = TermCollector {
-        table,
-        labels,
-        allow_unqualified,
-        bindings,
-        terms: Vec::new(),
-    };
-    collector.visit(predicate);
     let indexes = table
         .indexes
         .values()
@@ -560,7 +727,15 @@ pub(crate) fn plan_table_indexes_details(
             where_clause: index.where_clause.clone(),
         })
         .collect();
-    plan_terms(indexes, &collector, predicate, stats)
+    plan_indexes(
+        table,
+        labels,
+        allow_unqualified,
+        predicate,
+        bindings,
+        indexes,
+        stats,
+    )
 }
 
 /// Plan using only table-owned indexes (no catalog constraints).
@@ -575,13 +750,12 @@ pub(crate) fn plan_table_indexes(
     plan_table_indexes_details(table, labels, allow_unqualified, predicate, bindings, stats).plan
 }
 
-/// Choose the longest useful equality prefix of an index from plain columns
-/// that are all bound by equality terms (used for index joins and DML reuse).
-pub(crate) fn choose_equality_prefix(
+/// Choose the longest useful equality prefix and its estimated probe cost.
+pub(crate) fn choose_equality_prefix_plan(
     catalog: &Catalog,
     table: &Table,
     available: &BTreeSet<String>,
-) -> Option<Vec<String>> {
+) -> Option<(Vec<String>, f64)> {
     let stats = catalog.stats.get(&table.name.to_ascii_lowercase());
     let rows = table_rows(stats);
     let mut best: Option<(f64, Vec<String>)> = None;
@@ -617,7 +791,113 @@ pub(crate) fn choose_equality_prefix(
             best = Some((cost, index.columns[..prefix].to_vec()));
         }
     }
-    best.map(|(_, columns)| columns)
+    best.map(|(cost, columns)| (columns, cost))
+}
+
+/// Choose the longest useful equality prefix of an index from plain columns
+/// that are all bound by equality terms (used for index joins and DML reuse).
+pub(crate) fn choose_equality_prefix(
+    catalog: &Catalog,
+    table: &Table,
+    available: &BTreeSet<String>,
+) -> Option<Vec<String>> {
+    choose_equality_prefix_plan(catalog, table, available).map(|(columns, _)| columns)
+}
+
+/// Column names referenced by one single-table SELECT, or `None` when the
+/// query shape cannot be answered from an index entry alone.
+pub(crate) fn required_columns_for_covering(
+    select: &crate::ast::Select,
+    table: &Table,
+    label: &str,
+) -> Option<BTreeSet<String>> {
+    let mut required = BTreeSet::new();
+    let mut pending: Vec<&Expr> = Vec::new();
+    for item in &select.projections {
+        match item {
+            crate::ast::SelectItem::Star => {
+                for column in &table.columns {
+                    required.insert(column.name.to_ascii_lowercase());
+                }
+            }
+            crate::ast::SelectItem::QualifiedStar(name) => {
+                if !name.eq_ignore_ascii_case(label)
+                    && !crate::eval::table_label_matches(label, name)
+                    && !crate::eval::table_label_matches(name, label)
+                {
+                    return None;
+                }
+                for column in &table.columns {
+                    required.insert(column.name.to_ascii_lowercase());
+                }
+            }
+            crate::ast::SelectItem::Expr { expr, .. } => pending.push(expr),
+        }
+    }
+    pending.extend(select.where_clause.iter());
+    pending.extend(select.group_by.iter());
+    pending.extend(select.having.iter());
+    pending.extend(select.order_by.iter().map(|order| &order.expr));
+    pending.extend(select.limit.iter());
+    pending.extend(select.offset.iter());
+    if let Some(from) = &select.from {
+        for join in &from.joins {
+            pending.extend(join.on.iter());
+        }
+    }
+    while let Some(expr) = pending.pop() {
+        match expr {
+            Expr::Column {
+                table: qualifier,
+                name,
+            } => {
+                if let Some(qualifier) = qualifier {
+                    if !qualifier.eq_ignore_ascii_case(label)
+                        && !crate::eval::table_label_matches(qualifier, label)
+                        && !crate::eval::table_label_matches(label, qualifier)
+                    {
+                        return None;
+                    }
+                }
+                let position = table.column_index(name)?;
+                required.insert(table.columns[position].name.to_ascii_lowercase());
+            }
+            Expr::ScalarSubquery(_) | Expr::Exists(_) | Expr::InSubquery { .. } => return None,
+            Expr::Star => {}
+            other => pending.extend(crate::validate::children(other)),
+        }
+    }
+    Some(required)
+}
+
+/// Whether a simple BINARY-column index can answer this projection without
+/// reading the table row.
+pub(crate) fn covering_index(
+    index: &IndexInfo,
+    table: &Table,
+    required: &BTreeSet<String>,
+) -> bool {
+    if index.keys.is_empty() || index.keys.len() != index.columns.len() {
+        return false;
+    }
+    let mut covered = BTreeSet::new();
+    for key in &index.keys {
+        if !key.collation.is_binary() {
+            return false;
+        }
+        let Expr::Column { table: None, name } = &key.expr else {
+            return false;
+        };
+        let Some(position) = table.column_index(name) else {
+            return false;
+        };
+        let column = &table.columns[position];
+        if !column.collation.unwrap_or_default().is_binary() {
+            return false;
+        }
+        covered.insert(column.name.to_ascii_lowercase());
+    }
+    required.iter().all(|column| covered.contains(column))
 }
 
 #[cfg(test)]
@@ -690,7 +970,36 @@ mod tests {
                 key: vec![Value::Text("x".into())],
             }
         );
-        assert_eq!(plan(&catalog, "a IN (1, 2)"), AccessPlan::Scan);
+        assert_eq!(
+            plan(&catalog, "a IN (1, 2)"),
+            AccessPlan::Union {
+                branches: vec![
+                    AccessPlan::Probe {
+                        columns: vec!["a".into()],
+                        key: vec![Value::Integer(1)],
+                    },
+                    AccessPlan::Probe {
+                        columns: vec!["a".into()],
+                        key: vec![Value::Integer(2)],
+                    },
+                ],
+            }
+        );
+        assert_eq!(
+            plan(&catalog, "a = 1 OR c = 'x'"),
+            AccessPlan::Union {
+                branches: vec![
+                    AccessPlan::Probe {
+                        columns: vec!["a".into()],
+                        key: vec![Value::Integer(1)],
+                    },
+                    AccessPlan::Probe {
+                        columns: vec!["c".into()],
+                        key: vec![Value::Text("x".into())],
+                    },
+                ],
+            }
+        );
         assert_eq!(plan(&catalog, "a = 1 OR b = 2"), AccessPlan::Scan);
     }
 

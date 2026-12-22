@@ -3829,6 +3829,14 @@ pub(crate) fn lookup_index(
             .as_ref()
             .is_none_or(|where_clause| crate::index::predicate_implies(predicate, where_clause))
     };
+    positions_for_plan(table, &plan, &safe)
+}
+
+fn positions_for_plan(
+    table: &Table,
+    plan: &crate::v2::plan::AccessPlan,
+    safe: &dyn Fn(&crate::catalog::IndexDef) -> bool,
+) -> Option<Vec<usize>> {
     match plan {
         crate::v2::plan::AccessPlan::Scan => None,
         crate::v2::plan::AccessPlan::Probe { columns, key } => {
@@ -3836,11 +3844,11 @@ pub(crate) fn lookup_index(
                 if index.columns.len() >= columns.len()
                     && index.columns[..columns.len()]
                         .iter()
-                        .zip(&columns)
+                        .zip(columns)
                         .all(|(left, right)| left.eq_ignore_ascii_case(right))
                     && safe(index)
                 {
-                    let mut positions = index_prefix_positions(index, &key, None, None);
+                    let mut positions = index_prefix_positions(index, key, None, None);
                     positions.sort_unstable();
                     positions.dedup();
                     return Some(positions);
@@ -3859,19 +3867,29 @@ pub(crate) fn lookup_index(
                 if index.columns.len() > columns.len()
                     && index.columns[..columns.len()]
                         .iter()
-                        .zip(&columns)
+                        .zip(columns)
                         .all(|(left, right)| left.eq_ignore_ascii_case(right))
-                    && index.columns[columns.len()].eq_ignore_ascii_case(&range_column)
+                    && index.columns[columns.len()].eq_ignore_ascii_case(range_column)
                     && safe(index)
                 {
                     let mut positions =
-                        index_prefix_positions(index, &key, lower.as_ref(), upper.as_ref());
+                        index_prefix_positions(index, key, lower.as_ref(), upper.as_ref());
                     positions.sort_unstable();
                     positions.dedup();
                     return Some(positions);
                 }
             }
             None
+        }
+        crate::v2::plan::AccessPlan::Union { branches } => {
+            let mut out = Vec::new();
+            for branch in branches {
+                let mut positions = positions_for_plan(table, branch, safe)?;
+                out.append(&mut positions);
+            }
+            out.sort_unstable();
+            out.dedup();
+            Some(out)
         }
     }
 }

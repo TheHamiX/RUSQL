@@ -47,6 +47,29 @@ pub trait DiskRead {
     ) -> Result<Option<RowScan<'_>>> {
         Ok(None)
     }
+    /// Optional covering equality probe: the same rows as `probe`, built only
+    /// from index key entries when the index covers the needed columns.
+    fn covering_probe(
+        &self,
+        _table: &str,
+        _columns: &[String],
+        _key: &[Value],
+    ) -> Result<Option<RowScan<'_>>> {
+        Ok(None)
+    }
+    /// Optional covering range probe, built without reading table rows.
+    #[allow(clippy::too_many_arguments)]
+    fn covering_range_probe(
+        &self,
+        _table: &str,
+        _columns: &[String],
+        _key: &[Value],
+        _range_column: &str,
+        _lower: Option<&(Value, bool)>,
+        _upper: Option<&(Value, bool)>,
+    ) -> Result<Option<RowScan<'_>>> {
+        Ok(None)
+    }
 }
 
 /// Run a planner access path against a disk read source, falling back to a
@@ -79,6 +102,45 @@ pub(crate) fn access_rows<'a>(
             Some(rows) => Ok(rows),
             None => source.scan(table),
         },
+        AccessPlan::Union { branches } => {
+            let mut merged: BTreeMap<u64, Row> = BTreeMap::new();
+            for branch in branches {
+                let rows = match branch {
+                    AccessPlan::Probe { columns, key } => {
+                        match source.probe(table, columns, key)? {
+                            Some(rows) => rows,
+                            None => return source.scan(table),
+                        }
+                    }
+                    AccessPlan::Range {
+                        columns,
+                        key,
+                        range_column,
+                        lower,
+                        upper,
+                    } => match source.range_probe(
+                        table,
+                        columns,
+                        key,
+                        range_column,
+                        lower.as_ref(),
+                        upper.as_ref(),
+                    )? {
+                        Some(rows) => rows,
+                        None => return source.scan(table),
+                    },
+                    AccessPlan::Scan => return source.scan(table),
+                    AccessPlan::Union { .. } => {
+                        access_rows(source, table, branch)?
+                    }
+                };
+                for item in rows {
+                    let (rid, row) = item?;
+                    merged.insert(rid, row);
+                }
+            }
+            Ok(Box::new(merged.into_iter().map(Ok::<_, Error>)))
+        }
     }
 }
 
@@ -838,6 +900,43 @@ fn values_rows(
         rows: result.finish()?,
     })
 }
+struct JoinStep<'a> {
+    join: &'a crate::ast::Join,
+    table: &'a Table,
+    label: String,
+    key: String,
+    on: Option<Expr>,
+    slot: usize,
+}
+
+fn expr_has_unqualified(expr: &Expr) -> bool {
+    let mut pending = vec![expr];
+    while let Some(expr) = pending.pop() {
+        if matches!(expr, Expr::Column { table: None, .. }) {
+            return true;
+        }
+        pending.extend(crate::validate::children(expr));
+    }
+    false
+}
+
+fn condition_ready(expr: &Expr, joined: &BTreeSet<String>, candidate: &str) -> bool {
+    let mut pending = vec![expr];
+    while let Some(expr) = pending.pop() {
+        if let Expr::Column {
+            table: Some(label), ..
+        } = expr
+        {
+            let key = label.to_ascii_lowercase();
+            if key != candidate && !joined.contains(&key) {
+                return false;
+            }
+        }
+        pending.extend(crate::validate::children(expr));
+    }
+    true
+}
+
 fn source(
     context: &Context<'_>,
     select: &Select,
@@ -860,7 +959,7 @@ fn source(
     } else {
         let table = context.table(&from.name)?;
         let label = &label;
-        let access = plan::plan_access(
+        let choice = plan::plan_access_details(
             context.source.catalog(),
             table,
             &[label.to_string(), from.name.clone()],
@@ -868,7 +967,45 @@ fn source(
             select.where_clause.as_ref(),
             bindings,
         );
-        access_rows(context.source, &from.name, &access)?
+        let covered = from.joins.is_empty()
+            && plan::required_columns_for_covering(select, table, label).is_some_and(|required| {
+                choice
+                    .index
+                    .as_ref()
+                    .is_some_and(|index| plan::covering_index(index, table, &required))
+            });
+        if covered {
+            match &choice.plan {
+                AccessPlan::Probe { columns, key } => {
+                    match context.source.covering_probe(&from.name, columns, key)? {
+                        Some(rows) => rows,
+                        None => access_rows(context.source, &from.name, &choice.plan)?,
+                    }
+                }
+                AccessPlan::Range {
+                    columns,
+                    key,
+                    range_column,
+                    lower,
+                    upper,
+                } => {
+                    match context.source.covering_range_probe(
+                        &from.name,
+                        columns,
+                        key,
+                        range_column,
+                        lower.as_ref(),
+                        upper.as_ref(),
+                    )? {
+                        Some(rows) => rows,
+                        None => access_rows(context.source, &from.name, &choice.plan)?,
+                    }
+                }
+                _ => access_rows(context.source, &from.name, &choice.plan)?,
+            }
+        } else {
+            access_rows(context.source, &from.name, &choice.plan)?
+        }
     };
     for row in candidates {
         bindings.step(1)?;
@@ -878,32 +1015,103 @@ fn source(
         count += 1;
         out.push(&row)?;
     }
+    let catalog = context.source.catalog();
+    let mut steps: Vec<JoinStep<'_>> = Vec::with_capacity(from.joins.len());
+    {
+        let mut left_scope = crate::validate::table_scope(table, &label);
+        for (position, join) in from.joins.iter().enumerate() {
+            let right = context.table(&join.table)?;
+            let right_label = crate::query::table_label(&join.table, &join.alias);
+            let on = crate::validate::join_condition(join, &left_scope, right, &right_label)?;
+            steps.push(JoinStep {
+                join,
+                table: right,
+                label: right_label.clone(),
+                key: right_label.to_ascii_lowercase(),
+                on,
+                slot: position + 1,
+            });
+            let right_scope = crate::validate::table_scope(right, &right_label);
+            left_scope.entries.extend(right_scope.entries);
+        }
+    }
+    let mut blocks: Vec<(usize, usize, usize)> = vec![(0, 0, table.columns.len())];
+    let mut joined: BTreeSet<String> = BTreeSet::new();
+    joined.insert(label.to_ascii_lowercase());
+    let mut remaining: Vec<usize> = (0..steps.len()).collect();
     let mut rows = out.finish()?;
-    for join in &from.joins {
-        let right = context.table(&join.table)?;
-        let right_label = crate::query::table_label(&join.table, &join.alias);
-        let left_names = names.clone();
-        let left_scope = Scope {
-            entries: left_names
-                .iter()
-                .map(|(t, c, collation)| (t.clone(), c.clone(), Value::Null, *collation))
-                .collect(),
+    while !remaining.is_empty() {
+        let first_left = remaining
+            .iter()
+            .position(|&index| steps[index].join.kind == JoinKind::Left);
+        let chosen = if first_left == Some(0) {
+            0
+        } else {
+            let candidates = match first_left {
+                Some(limit) => &remaining[..limit],
+                None => &remaining[..],
+            };
+            let unqualified = candidates.iter().any(|&index| {
+                steps[index]
+                    .on
+                    .as_ref()
+                    .is_some_and(expr_has_unqualified)
+            });
+            if unqualified {
+                0
+            } else {
+                let mut best: Option<(f64, usize)> = None;
+                for (position, &index) in candidates.iter().enumerate() {
+                    let step = &steps[index];
+                    let Some(on) = &step.on else {
+                        let cost = plan::scan_cost_of(catalog, step.table);
+                        if best.as_ref().is_none_or(|(old, _)| cost < *old) {
+                            best = Some((cost, position));
+                        }
+                        continue;
+                    };
+                    if !condition_ready(on, &joined, &step.key) {
+                        continue;
+                    }
+                    let pairs =
+                        join_equality_pairs(on, &step.label, &step.table.columns, &names);
+                    let available: BTreeSet<String> = pairs
+                        .iter()
+                        .map(|(column, _)| column.to_ascii_lowercase())
+                        .collect();
+                    let cost = if context.local(&step.join.table)?.is_some() {
+                        plan::scan_cost_of(catalog, step.table)
+                    } else {
+                        match plan::choose_equality_prefix_plan(catalog, step.table, &available) {
+                            Some((_, cost)) => cost,
+                            None => plan::scan_cost_of(catalog, step.table),
+                        }
+                    };
+                    if best.as_ref().is_none_or(|(old, _)| cost < *old) {
+                        best = Some((cost, position));
+                    }
+                }
+                best.map_or(0, |(_, position)| position)
+            }
         };
-        let on = crate::validate::join_condition(join, &left_scope, right, &right_label)?;
-        names.extend(crate::exec::column_names(&right_label, &right.columns));
+        let step_index = remaining.remove(chosen);
+        let step = &steps[step_index];
+        let right = step.table;
+        let right_label = step.label.clone();
+        let on = step.on.clone();
+        let left_names = names.clone();
         // Planner join probe: equalities between left expressions and leading
         // indexed right columns choose an index prefix. The complete ON
         // predicate still decides every match, so candidates may be a superset.
         let indexed = match &on {
-            Some(condition) if context.local(&join.table)?.is_none() => {
-                let pairs =
-                    join_equality_pairs(condition, &right_label, &right.columns, &left_names);
+            Some(condition) if context.local(&step.join.table)?.is_none() => {
+                let pairs = join_equality_pairs(condition, &right_label, &right.columns, &left_names);
                 let available: BTreeSet<String> = pairs
                     .iter()
                     .map(|(column, _)| column.to_ascii_lowercase())
                     .collect();
-                plan::choose_equality_prefix(context.source.catalog(), right, &available).map(
-                    |columns| {
+                plan::choose_equality_prefix_plan(catalog, right, &available).map(
+                    |(columns, _)| {
                         let exprs = columns
                             .iter()
                             .map(|column| {
@@ -955,7 +1163,7 @@ fn source(
                     // A required equality with NULL never matches any row.
                     Some(Box::new(std::iter::empty::<Result<(u64, Row)>>()) as RowScan<'_>)
                 } else {
-                    match context.source.probe(&join.table, columns, &values)? {
+                    match context.source.probe(&step.join.table, columns, &values)? {
                         Some(rows) => Some(rows),
                         None => {
                             use_index = false;
@@ -968,7 +1176,7 @@ fn source(
             };
             let candidates: RowScan<'_> = match probed {
                 Some(rows) => rows,
-                None => context.scan(&join.table)?,
+                None => context.scan(&step.join.table)?,
             };
             for row in candidates {
                 bindings.step(1)?;
@@ -992,7 +1200,7 @@ fn source(
                     next.push(&row)?;
                 }
             }
-            if !matched && join.kind == JoinKind::Left {
+            if !matched && step.join.kind == JoinKind::Left {
                 let mut row = left;
                 row.resize(row.len() + right.columns.len(), Value::Null);
                 budget.check_row_push(count)?;
@@ -1002,6 +1210,36 @@ fn source(
             }
         }
         rows = next.finish()?;
+        let right_names = crate::exec::column_names(&right_label, &right.columns);
+        let start = names.len();
+        names.extend(right_names);
+        blocks.push((step.slot, start, right.columns.len()));
+        joined.insert(step.key.clone());
+    }
+    let mut ordered = blocks.clone();
+    ordered.sort_by_key(|(slot, _, _)| *slot);
+    let mut indices = Vec::with_capacity(names.len());
+    let mut final_names: Names = Vec::with_capacity(names.len());
+    for (_, start, len) in &ordered {
+        for position in *start..*start + *len {
+            indices.push(position);
+            final_names.push(names[position].clone());
+        }
+    }
+    if indices
+        .iter()
+        .enumerate()
+        .any(|(position, &source)| position != source)
+    {
+        let mut reordered = builder(context.config, bindings)?;
+        for row in rows.iter()? {
+            bindings.step(1)?;
+            let row = row?;
+            let row: Row = indices.iter().map(|&position| row[position].clone()).collect();
+            reordered.push(&row)?;
+        }
+        rows = reordered.finish()?;
+        names = final_names;
     }
     Ok((rows, names))
 }

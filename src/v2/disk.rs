@@ -390,7 +390,183 @@ pub(crate) fn attached_catalog_from_paged(
     Ok(catalog)
 }
 
+impl Snapshot {
+    /// Rebuild requested rows from simple BINARY index entries without
+    /// fetching table rows. Uncovered columns are NULL and must not be read
+    /// by the caller; returns `None` when the layout cannot cover safely.
+    #[allow(clippy::too_many_arguments)]
+    fn covering_rows<'a>(
+        &'a self,
+        name: &str,
+        columns: &[String],
+        wanted: &[Value],
+        range_column: Option<&str>,
+        lower: Option<&(Value, bool)>,
+        upper: Option<&(Value, bool)>,
+    ) -> crate::Result<Option<disk_query::RowScan<'a>>> {
+        if self.temp_table(name).is_some()
+            || (name.contains('.') && Catalog::main_qualified(name).is_none())
+            || columns.len() != wanted.len()
+        {
+            return Ok(None);
+        }
+        if self
+            .pages
+            .get(&layout_marker())
+            .map_err(sql_error)?
+            .as_deref()
+            != Some(INDEX_LAYOUT)
+        {
+            return Ok(None);
+        }
+        let lookup = Self::main_name(name);
+        let table = self.state.catalog.get_table(name)?;
+        let definitions = super::plan::index_definitions(&self.state.catalog, table);
+        let Some((index_number, candidate)) = definitions.iter().enumerate().find(|(_, candidate)| {
+            if candidate.columns.len() != candidate.keys.len() {
+                return false;
+            }
+            match range_column {
+                None => {
+                    candidate.columns.len() >= columns.len()
+                        && candidate.columns[..columns.len()]
+                            .iter()
+                            .zip(columns)
+                            .all(|(a, b)| a.eq_ignore_ascii_case(b))
+                }
+                Some(range) => {
+                    candidate.columns.len() > columns.len()
+                        && candidate.columns[..columns.len()]
+                            .iter()
+                            .zip(columns)
+                            .all(|(a, b)| a.eq_ignore_ascii_case(b))
+                        && candidate.columns[columns.len()].eq_ignore_ascii_case(range)
+                }
+            }
+        }) else {
+            return Ok(None);
+        };
+        let mut positions = Vec::with_capacity(candidate.keys.len());
+        for key in &candidate.keys {
+            if !key.collation.is_binary() {
+                return Ok(None);
+            }
+            let Expr::Column { table: None, name } = &key.expr else {
+                return Ok(None);
+            };
+            let Some(position) = table.column_index(name) else {
+                return Ok(None);
+            };
+            if !table.columns[position]
+                .collation
+                .unwrap_or_default()
+                .is_binary()
+            {
+                return Ok(None);
+            }
+            positions.push(position);
+        }
+        let tid = table_id(&self.state, &lookup)?;
+        let short = wanted
+            .iter()
+            .all(|value| value.encode().len() <= super::plan::INLINE_KEY_BYTES)
+            && lower.is_none_or(|(value, _)| value.encode().len() <= super::plan::INLINE_KEY_BYTES)
+            && upper.is_none_or(|(value, _)| value.encode().len() <= super::plan::INLINE_KEY_BYTES);
+        if !short
+            || self
+                .pages
+                .get(&index_flag_key(tid, index_number))
+                .map_err(sql_error)?
+                .is_some()
+        {
+            return Ok(None);
+        }
+        let expected_len = 3 + candidate.keys.len() + 1;
+        let base = index_prefix(tid, index_number, wanted);
+        let key_len = base.len();
+        let ranged = range_column.is_some();
+        let start = match (ranged, lower) {
+            (true, Some((value, _))) => {
+                let mut start = base.clone();
+                start.push(value.clone());
+                start
+            }
+            _ => base.clone(),
+        };
+        let lower = lower.cloned();
+        let upper = upper.cloned();
+        let width = table.columns.len();
+        let cursor = self.pages.scan(Some(start), None);
+        let mut done = false;
+        Ok(Some(Box::new(cursor.filter_map(move |item| {
+            if done {
+                return None;
+            }
+            let result = (|| -> crate::Result<Option<(u64, Row)>> {
+                let (k, _) = item.map_err(sql_error)?;
+                if k.len() != expected_len || k.len() < key_len || k[..key_len] != base[..] {
+                    done = true;
+                    return Ok(None);
+                }
+                if ranged {
+                    let value = &k[key_len];
+                    if let Some((low, inclusive)) = &lower {
+                        let ordering = value.cmp(low);
+                        if ordering == std::cmp::Ordering::Less
+                            || (ordering == std::cmp::Ordering::Equal && !*inclusive)
+                        {
+                            return Ok(None);
+                        }
+                    }
+                    if let Some((high, inclusive)) = &upper {
+                        let ordering = value.cmp(high);
+                        if ordering == std::cmp::Ordering::Greater
+                            || (ordering == std::cmp::Ordering::Equal && !*inclusive)
+                        {
+                            done = true;
+                            return Ok(None);
+                        }
+                    }
+                }
+                let rid = id(k.last().expect("index key has a row id"))?;
+                let mut row = vec![Value::Null; width];
+                for (component, position) in positions.iter().enumerate() {
+                    row[*position] = k[3 + component].clone();
+                }
+                Ok(Some((rid, row)))
+            })();
+            match result {
+                Ok(Some(value)) => Some(Ok(value)),
+                Ok(None) => None,
+                Err(e) => {
+                    done = true;
+                    Some(Err(e))
+                }
+            }
+        }))))
+    }
+}
+
 impl DiskRead for Snapshot {
+    fn covering_probe(
+        &self,
+        name: &str,
+        columns: &[String],
+        wanted: &[Value],
+    ) -> crate::Result<Option<disk_query::RowScan<'_>>> {
+        self.covering_rows(name, columns, wanted, None, None, None)
+    }
+    fn covering_range_probe(
+        &self,
+        name: &str,
+        columns: &[String],
+        wanted: &[Value],
+        range_column: &str,
+        lower: Option<&(Value, bool)>,
+        upper: Option<&(Value, bool)>,
+    ) -> crate::Result<Option<disk_query::RowScan<'_>>> {
+        self.covering_rows(name, columns, wanted, Some(range_column), lower, upper)
+    }
     fn probe(
         &self,
         name: &str,
