@@ -64,16 +64,17 @@ readers, WAL and page projection have their own documented semantics and limits.
 - `PRAGMA` setters accept `= value` and `(value)` forms for `foreign_keys`,
   `case_sensitive_like`, `busy_timeout`, `user_version` and `journal_mode`.
   `foreign_keys` (default ON) and `case_sensitive_like` (default OFF) are
-  connection-local booleans; OFF/LIKE semantics cover ASCII case folding and
-  write enforcement without rescanning existing rows. `busy_timeout` stores a
+  connection-local booleans; `OFF` disables write enforcement without
+  rescanning existing rows, and `LIKE` folds ASCII letters unless
+  case-sensitivity is enabled. `busy_timeout` stores a
   non-negative millisecond timeout (NULL leaves it unchanged); `journal_mode`
   reports fixed `wal` and rejects other modes. `user_version` is a 32-bit
   signed, transactional, persisted value (NULL clears to zero), surviving
   rollback/savepoints/atomic batches and writable reopen in the legacy, v2 and
   disk engines and CLI. Connection-local settings reset on reopen/connect;
   unsupported values and unsupported pragmas fail explicitly. Legacy catalog
-  storage emits an optional `USER_VERSION` record when nonzero; v2/disk retain
-  it in WAL/checkpoint metadata.
+  serialization emits an optional `USER_VERSION` record when nonzero; v2/disk
+  retain it in WAL/checkpoint metadata.
 - INSERT SELECT and correlated DML read a statement-start snapshot. Schema
   replay emits foreign references after all tables/indexes; atomic dump restore
   can therefore recreate cyclic relationships before final data validation.

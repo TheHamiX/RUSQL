@@ -274,7 +274,7 @@ Triggers run per row in the memory, v2 and disk engines. `CREATE TRIGGER [IF NOT
 
 Read-only introspection statements return rows: `PRAGMA table_info(table)` (cid, name, type, notnull, dflt_value, pk), `table_xinfo(table)`, `table_list`, `index_list(table)`, `index_info(index)`, `foreign_key_list(table)`, `integrity_check`, `database_list`, `encoding`, `page_size` and `collation_list`. Unknown pragmas and missing/extra arguments are rejected.
 
-Setters accept both `PRAGMA name = value` and `PRAGMA name(value)` forms in the memory, v2 and disk engines and the CLI:
+Setters accept both `PRAGMA name = value` and `PRAGMA name(value)` forms in the memory, v2 and disk engines and the CLI; omitting the argument queries the current value of `foreign_keys`, `case_sensitive_like`, `busy_timeout`, `user_version` or `journal_mode`:
 
 - `foreign_keys = ON|OFF` (connection-local, default `ON`) controls foreign-key checks and cascades. `OFF` allows unmatched child rows; existing rows are not rescanned when enabling, while later mutations and commits enforce references when `ON`. Reloads validate local/unique/CHECK constraints; foreign-key row links are checked by connection mutations and commits while enforcement is enabled.
 - `case_sensitive_like = ON|OFF` (connection-local, default `OFF`) selects ASCII case-sensitive `LIKE` matching; the `like()` function follows it, while `GLOB` stays case-sensitive.

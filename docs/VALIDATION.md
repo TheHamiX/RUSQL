@@ -842,3 +842,23 @@ file writes. Parse-included/prepared 2,000 PK queries had identical checksums.
 whole-file journal/snapshot writes; reopen of the resulting 1,500 rows took
 1.08 ms. These measurements include final prepublication validation. Rerun after
 implementation or host changes.
+
+## PRAGMA setter validation (2026-12-22)
+
+`tests/pragmas.rs` adds six integration cases covering success, validation
+errors, NULL behavior, transaction/savepoint/atomic rollback, connection-local
+reset, writable reopen and read-only legacy connections across the legacy
+memory, v2 memory, persistent v2, disk, snapshot and CLI paths, plus
+`USER_VERSION` catalog roundtrips and malformed records. `tests/step3.rs`
+now expects `PRAGMA foreign_keys = OFF` to succeed and verifies the
+query/set/query cycle.
+
+Code/test commit `75265af` passed the quick all-target job `157297231919`
+(4m50s: check, Clippy with `-D warnings`, `cargo test --all-targets`,
+`cargo test --doc`) and full CI run
+[50953148986](https://github.com/TheHamiX/RUSQL/actions/runs/50953148986):
+MSRV `157297231767` (20s); optional accelerated `157297232387` (41s), BwTree
+`157297232292` (28s), replication `157297232144` (31s), io_uring
+`157297232284` (35s); Ubuntu `157297232109` (14m13s), Windows
+`157297232299` (17m0s), macOS `157297232318` (22m49s). The temporary quick
+workflow is removed after this validation without changing source or tests.
