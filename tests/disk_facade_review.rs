@@ -206,3 +206,60 @@ fn cached_syntax_rebinds_on_schema_change_and_does_not_capture_values_or_temps()
         .unwrap();
     assert_eq!(read(&peer, 1), vec![Value::Integer(1), Value::Integer(42)]);
 }
+
+#[test]
+fn indexed_writes_validate_only_changes_under_a_small_work_budget() {
+    let temp = Temp::new();
+    {
+        let mut db = Database::open(temp.file()).unwrap();
+        db.execute_atomic("CREATE TABLE t(id INT PRIMARY KEY, n INT UNIQUE, note TEXT NOT NULL, CHECK(n > 0)); CREATE TABLE unrelated(v INT)").unwrap();
+        db.bulk_insert(
+            "unrelated",
+            &[],
+            (0..250).map(|n| Ok(vec![Value::Integer(n)])),
+        )
+        .unwrap();
+    }
+    let mut options = Database::default_options();
+    options.execution_limits.max_work_steps = 80;
+    let mut db = Database::open_with_options(temp.file(), options).unwrap();
+    db.execute_atomic("INSERT INTO t VALUES(1,3,'A'),(2,4,'B'); UPDATE t SET n=7-n")
+        .unwrap();
+    db.begin().unwrap();
+    for bad in [
+        "UPDATE t SET n=0 WHERE id=1",
+        "UPDATE t SET n=3 WHERE id=1",
+        "UPDATE t SET note=NULL WHERE id=1",
+        "UPDATE t SET n=5",
+        "INSERT INTO t VALUES(3,3,'C')",
+    ] {
+        assert!(db.execute_sql(bad).is_err(), "{bad}");
+    }
+    db.execute_sql("UPDATE t SET note='C' WHERE id=1; DELETE FROM t WHERE id=2")
+        .unwrap();
+    db.commit().unwrap();
+    drop(db);
+    let db = Database::open(temp.file()).unwrap();
+    assert_eq!(
+        db.query("SELECT * FROM t")
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap(),
+        vec![vec![
+            Value::Integer(1),
+            Value::Integer(4),
+            Value::Text("C".into())
+        ]]
+    );
+}
+
+#[test]
+fn redundant_nonunique_index_cannot_disable_a_composite_unique_constraint() {
+    let temp = Temp::new();
+    let mut db = Database::open(temp.file()).unwrap();
+    db.execute_atomic("CREATE TABLE t(a INT,b INT,UNIQUE(a,b)); CREATE INDEX ix ON t(a,b); INSERT INTO t VALUES (1,2),(1,3)").unwrap();
+    assert!(db.execute_sql("UPDATE t SET b=2").is_err());
+    assert!(db
+        .bulk_insert("t", &[], [Ok(vec![Value::Integer(1), Value::Integer(3)])])
+        .is_err());
+}

@@ -190,7 +190,7 @@ fn decode_flag(flag: &str) -> Result<bool> {
 }
 
 impl Table {
-    fn validate_schema(&self) -> Result<()> {
+    pub(crate) fn validate_schema(&self) -> Result<()> {
         if self.name.is_empty() || self.columns.is_empty() {
             return Err(Error::new("table needs a name and at least one column"));
         }
@@ -245,7 +245,7 @@ impl Table {
         Ok(())
     }
 
-    fn validate_row(&self, row: &Row) -> Result<()> {
+    pub(crate) fn validate_row(&self, row: &Row) -> Result<()> {
         if row.len() != self.columns.len() {
             return Err(Error::new(format!(
                 "row in table '{}' has {} values, expected {}",

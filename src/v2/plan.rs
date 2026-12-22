@@ -113,10 +113,14 @@ pub(crate) fn index_definitions(catalog: &Catalog, table: &Table) -> Vec<IndexIn
         if let TableConstraint::PrimaryKey { columns } | TableConstraint::Unique { columns } =
             unwrap_constraint(constraint)
         {
-            if !out.iter().any(|existing| {
+            if let Some(existing) = out.iter_mut().find(|existing| {
                 existing.where_clause.is_none()
                     && same_simple_columns(table, &existing.keys, columns)
             }) {
+                // A redundant user index can provide the physical keys, but
+                // must retain the constraint's uniqueness during validation.
+                existing.unique = true;
+            } else {
                 out.push(IndexInfo {
                     name: None,
                     columns: columns.clone(),

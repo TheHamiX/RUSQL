@@ -791,6 +791,9 @@ struct Transaction {
     state: State,
     rows: DiskTxn,
     savepoints: Vec<SavepointEntry>,
+    // A partial FAIL statement can leave changes pending even after an error.
+    // Conservatively recheck at every boundary for the rest of this transaction.
+    recheck: bool,
 }
 struct SavepointEntry {
     name: String,
@@ -1233,6 +1236,7 @@ impl Database {
             state,
             rows,
             savepoints: Vec::new(),
+            recheck: false,
         });
         Ok(())
     }
@@ -1303,6 +1307,13 @@ impl Database {
         }
         Ok(())
     }
+    fn validate_boundary(&self, view: &Snapshot, bindings: &Bindings<'_>) -> Result<()> {
+        bindings.step(0)?;
+        if self.tx.as_ref().is_some_and(|tx| tx.recheck) || !local_writes(&view.state.catalog) {
+            validate(view, bindings, self.spill, true)?;
+        }
+        Ok(())
+    }
     fn commit_owned(&mut self) -> Result<CommitReceipt> {
         match self.commit() {
             Ok(receipt) => Ok(receipt),
@@ -1326,7 +1337,7 @@ impl Database {
             bindings: &empty,
             control: &control,
         };
-        validate(&view, &b, self.spill, true)?;
+        self.validate_boundary(&view, &b)?;
         // Release the validation snapshot before commit so in-place page reuse
         // can proceed when no caller snapshot is alive.
         drop(view);
@@ -1421,7 +1432,7 @@ impl Database {
                 bindings: &empty,
                 control: &control,
             };
-            validate(&view, &b, self.spill, true)?;
+            self.validate_boundary(&view, &b)?;
             Ok(out)
         })();
         match result {
@@ -1612,9 +1623,26 @@ impl Database {
         )
         .map_err(Error::from)
         .and_then(|r| {
-            let after = self.snapshot()?;
-            validate(&after, &bindings, spill, !defer)?;
-            after.state.catalog.save_attached().map_err(Error::from)?;
+            // Base-table INSERT/UPSERT validates each candidate. UPDATE
+            // validates the final keys after all swaps. Deletes introduce no
+            // new local values. Keep the full path for cross-table effects.
+            let tx = self.tx.as_ref().expect("active write");
+            if !tx.recheck
+                && local_writes(&tx.state.catalog)
+                && matches!(
+                    s,
+                    Statement::Insert { .. }
+                        | Statement::InsertSelect { .. }
+                        | Statement::Update { .. }
+                        | Statement::Delete { .. }
+                )
+            {
+                bindings.step(0)?;
+            } else {
+                let after = self.snapshot()?;
+                validate(&after, &bindings, spill, !defer)?;
+                after.state.catalog.save_attached().map_err(Error::from)?;
+            }
             Ok(r)
         });
         // The statement-start read snapshot must not survive into commit, or
@@ -1661,6 +1689,9 @@ impl Database {
                 Err(e)
             }
             Err(e) if partial => {
+                if let Some(tx) = &mut self.tx {
+                    tx.recheck = true;
+                }
                 if own {
                     self.commit_owned()?;
                 }
@@ -2709,6 +2740,9 @@ fn mutate_table(
                 });
             }
             let chosen: Vec<_> = matched.into_iter().skip(offset).take(limit).collect();
+            let incremental = local_writes(&tx.state.catalog);
+            let mut modified = Vec::new();
+            let full_check = chosen.len() > 256;
             for (_, rid, old, chosen_scope) in chosen {
                 let scope =
                     chosen_scope.unwrap_or_else(|| labeled_scope(&definition, &old, &label));
@@ -2744,6 +2778,11 @@ fn mutate_table(
                 if let Some(plan) = &returning_plan {
                     plan.evaluate(&definition, &row, b, &mut returned_rows, &mut output_bytes)?;
                 }
+                if incremental && !full_check {
+                    definition.validate_row(&row)?;
+                    crate::conflict::check_row_in(&tx.state.catalog, &definition, &row, b, false)?;
+                    modified.push(rid);
+                }
                 put_row(tx, tid, RowId(rid), &row, options)?;
                 let after_trigger = crate::exec::matching_triggers(
                     &tx.state.catalog,
@@ -2764,6 +2803,35 @@ fn mutate_table(
                     depth,
                 )?;
                 count += 1;
+            }
+            if incremental && full_check {
+                validate(&view(tx, options, spill), b, spill, false).map_err(sql_error)?;
+            } else if !modified.is_empty() {
+                let keys = crate::conflict::unique_keys_in(&tx.state.catalog, &definition, false)?;
+                if !keys.is_empty() {
+                    let indexes = conflict_index_numbers(&tx.state.catalog, &definition, &keys)?;
+                    for rid in modified {
+                        let bytes = tx
+                            .rows
+                            .get(&row_key(tid, RowId(rid)))
+                            .map_err(sql_error)?
+                            .ok_or_else(|| sql_error("updated row is missing"))?;
+                        let row = decode_row(&bytes)?;
+                        let conflicts = disk_conflicts(
+                            tx,
+                            &definition,
+                            tid,
+                            &keys,
+                            &indexes,
+                            &row,
+                            Some(rid),
+                            b,
+                        )?;
+                        if let Some((index, _, _)) = conflicts.first() {
+                            return Err(crate::conflict::unique_error(&keys[*index]));
+                        }
+                    }
+                }
             }
             if let Some(plan) = returning_plan {
                 QueryResult::Select {
@@ -4161,6 +4229,7 @@ fn validate(source: &Snapshot, b: &Bindings<'_>, spill: Config, foreign: bool) -
         crate::constraints::validate_local_bound(&source.state.catalog, b)?;
     }
     for (name, table) in &source.state.catalog.tables {
+        table.validate_schema()?;
         let unique = super::plan::index_definitions(&source.state.catalog, table)
             .into_iter()
             .filter(|index| index.unique)
@@ -4190,9 +4259,7 @@ fn validate(source: &Snapshot, b: &Bindings<'_>, spill: Config, foreign: bool) -
         for item in source.scan_main(name)? {
             b.step(1)?;
             let (_, row) = item?;
-            let mut local = table.clone();
-            local.rows = vec![row.clone()];
-            local.rebuild_indexes()?;
+            table.validate_row(&row)?;
             for positions in &primary_positions {
                 let k = key(&row, positions);
                 if k.iter().any(Value::is_null) {
@@ -4287,10 +4354,10 @@ fn cascade(
     if !b.foreign_keys() {
         return Ok(());
     }
-    let direct = view(tx, options, spill);
     if !definitions_have_foreign_keys(&before.state.catalog) {
         return Ok(());
     }
+    let direct = view(tx, options, spill);
     let temporary = TemporaryStore::new()?;
     let demands = super::disk_store::DiskStore::create_new(&temporary.0, options.pager_options)
         .map_err(sql_error)?;
@@ -4487,6 +4554,13 @@ fn temporary_path() -> crate::Result<std::path::PathBuf> {
         .unwrap_or_else(std::env::temp_dir);
     let path = parent.join(format!("rusql-disk-work-{}-{n}", std::process::id()));
     Ok(path)
+}
+
+fn local_writes(cat: &Catalog) -> bool {
+    cat.triggers.is_empty()
+        && cat.attached.is_empty()
+        && cat.temp.is_empty()
+        && !definitions_have_foreign_keys(cat)
 }
 
 fn definitions_have_foreign_keys(cat: &Catalog) -> bool {
