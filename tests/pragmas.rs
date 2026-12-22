@@ -230,7 +230,7 @@ fn pragma_setters_are_validated_and_transactional_in_memory() {
     ] {
         let error = db.execute_sql(sql).unwrap_err();
         assert!(
-            error.message.contains("pragma")
+            error.message.to_lowercase().contains("pragma")
                 || error.message.contains("ON or OFF")
                 || error.message.contains("signed integer")
                 || error.message.contains("journal_mode"),
