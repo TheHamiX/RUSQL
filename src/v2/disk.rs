@@ -2,7 +2,7 @@
 use super::{
     codec,
     disk_query::{self, DiskRead},
-    disk_store::{DiskSnapshot, DiskStore, DiskTxn},
+    disk_store::{DiskSnapshot, DiskStore, DiskTxn, PageBatch},
     spill::{buffered::RelationBuilder, Config},
     write_batch::{Identity, State},
     ColumnId, CommitReceipt, Error, ErrorKind, Options, Result, RowId, TableId, WriteBatch,
@@ -1079,6 +1079,16 @@ impl Database {
                 self.options.cancellation.clone(),
             );
             control.set_pragmas(self.pragmas);
+            let empty = Bindings::empty();
+            let b = Bindings::Controlled {
+                bindings: &empty,
+                control: &control,
+            };
+            if tx.rows.get(&layout_marker())?.as_deref() != Some(INDEX_LAYOUT) {
+                rebuild_indexes(tx, &self.options, self.spill, &b)?;
+            }
+            let definitions = super::plan::index_definitions(&tx.state.catalog, &definition);
+            let mut batch = PageBatch::default();
             let mut count = 0;
             for source in rows {
                 control.step(1)?;
@@ -1095,14 +1105,23 @@ impl Database {
                     row[i] = value.coerce_to(definition.columns[i].data_type)?;
                 }
                 let rid = RowId(next(&mut tx.state.next_row)?);
-                put_row(tx, tid, rid, &row, &self.options)?;
+                batch_indexes(
+                    &mut batch,
+                    &mut tx.rows,
+                    tid,
+                    rid,
+                    &definition,
+                    &definitions,
+                    &row,
+                )?;
+                batch.put(
+                    &mut tx.rows,
+                    row_key(tid, rid),
+                    encode_row(&row, self.options.pager_options.max_value_bytes)?,
+                )?;
                 count += 1;
             }
-            let empty = Bindings::empty();
-            let b = Bindings::Controlled {
-                bindings: &empty,
-                control: &control,
-            };
+            batch.flush(&mut tx.rows)?;
             validate(&view(tx, &self.options, self.spill), &b, self.spill, true)?;
             Ok(count)
         })();
@@ -4734,14 +4753,15 @@ fn rebuild_indexes(
     tx.rows
         .put(layout_marker(), INDEX_LAYOUT.to_vec())
         .map_err(sql_error)?;
+    let mut batch = PageBatch::default();
     let cursor = tx.rows.scan(
         Some(vec![Value::Integer(INDEX)]),
         Some(vec![Value::Integer(INDEX + 1)]),
     );
     for entry in cursor {
         b.step(1)?;
-        tx.rows
-            .remove(entry.map_err(sql_error)?.0)
+        batch
+            .set(&mut tx.rows, entry.map_err(sql_error)?.0, None)
             .map_err(sql_error)?;
     }
     let flags = tx
@@ -4749,10 +4769,11 @@ fn rebuild_indexes(
         .scan(Some(vec![Value::Integer(4)]), Some(vec![Value::Integer(5)]));
     for entry in flags {
         b.step(1)?;
-        tx.rows
-            .remove(entry.map_err(sql_error)?.0)
+        batch
+            .set(&mut tx.rows, entry.map_err(sql_error)?.0, None)
             .map_err(sql_error)?;
     }
+    batch.flush(&mut tx.rows).map_err(sql_error)?;
     let snapshot = view(tx, options, spill);
     for (name, table) in &snapshot.state.catalog.tables {
         let t = table_id(&snapshot.state, name)?;
@@ -4760,25 +4781,38 @@ fn rebuild_indexes(
         for item in snapshot.scan_main(name)? {
             b.step(1)?;
             let (rid, row) = item?;
-            for (index, definition) in defs.iter().enumerate() {
-                let Some(row_key_values) = crate::index::key_for_parts(
-                    table,
-                    &definition.keys,
-                    definition.where_clause.as_ref(),
-                    &row,
-                )?
-                else {
-                    continue;
-                };
-                let (index_key, digested) = index_key(t, index, RowId(rid), &row_key_values);
-                tx.rows.put(index_key, Vec::new()).map_err(sql_error)?;
-                if digested {
-                    let flag = index_flag_key(t, index);
-                    if tx.rows.get(&flag).map_err(sql_error)?.is_none() {
-                        tx.rows.put(flag, vec![1]).map_err(sql_error)?;
-                    }
-                }
-            }
+            batch_indexes(&mut batch, &mut tx.rows, t, RowId(rid), table, &defs, &row)?;
+        }
+    }
+    batch.flush(&mut tx.rows).map_err(sql_error)?;
+    Ok(())
+}
+
+fn batch_indexes(
+    batch: &mut PageBatch,
+    tx: &mut DiskTxn,
+    t: TableId,
+    rid: RowId,
+    table: &Table,
+    definitions: &[super::plan::IndexInfo],
+    row: &Row,
+) -> crate::Result<()> {
+    for (index, definition) in definitions.iter().enumerate() {
+        let Some(values) = crate::index::key_for_parts(
+            table,
+            &definition.keys,
+            definition.where_clause.as_ref(),
+            row,
+        )?
+        else {
+            continue;
+        };
+        let (key, digested) = index_key(t, index, rid, &values);
+        batch.put(tx, key, Vec::new()).map_err(sql_error)?;
+        if digested {
+            batch
+                .put(tx, index_flag_key(t, index), vec![1])
+                .map_err(sql_error)?;
         }
     }
     Ok(())

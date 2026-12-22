@@ -16,6 +16,7 @@ use std::ops::Bound as RangeBound;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
+mod batch;
 mod packed_nodes;
 const PAGE: usize = 4096;
 const PAYLOAD: usize = PAGE - 48;

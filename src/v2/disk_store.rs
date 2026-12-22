@@ -373,3 +373,50 @@ impl DiskTxn {
         self.pages.restore(&savepoint.0)
     }
 }
+
+/// Bounded pending edits for streaming writes. A large single record can
+/// exceed the batch budget, in which case it goes directly to the pager.
+#[derive(Default)]
+pub(crate) struct PageBatch {
+    entries: std::collections::BTreeMap<Vec<Value>, Option<Vec<u8>>>,
+    bytes: usize,
+}
+impl PageBatch {
+    pub(crate) fn put(
+        &mut self,
+        tx: &mut DiskTxn,
+        key: Vec<Value>,
+        value: Vec<u8>,
+    ) -> StorageResult<()> {
+        self.set(tx, key, Some(value))
+    }
+    pub(crate) fn set(
+        &mut self,
+        tx: &mut DiskTxn,
+        key: Vec<Value>,
+        value: Option<Vec<u8>>,
+    ) -> StorageResult<()> {
+        const BUDGET: usize = 1024 * 1024;
+        let cost = super::spill::resident_bytes(&key)
+            .saturating_add(128)
+            .saturating_add(value.as_ref().map_or(0, Vec::capacity));
+        if cost > BUDGET.saturating_sub(self.bytes) {
+            self.flush(tx)?;
+        }
+        self.bytes = self.bytes.saturating_add(cost);
+        // Numeric SQL equivalence can join distinct physical key encodings.
+        // Keep the latest actual key as well as the latest value.
+        if self.entries.insert(key.clone(), value).is_some() {
+            let value = self.entries.remove(&key).unwrap();
+            self.entries.insert(key, value);
+        }
+        if self.bytes >= BUDGET {
+            self.flush(tx)?;
+        }
+        Ok(())
+    }
+    pub(crate) fn flush(&mut self, tx: &mut DiskTxn) -> StorageResult<()> {
+        self.bytes = 0;
+        tx.pages.change_many(std::mem::take(&mut self.entries))
+    }
+}

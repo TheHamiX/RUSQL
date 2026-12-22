@@ -416,7 +416,7 @@ impl Iterator for RowIter {
 }
 impl std::iter::FusedIterator for RowIter {}
 
-fn resident_bytes(row: &[Value]) -> usize {
+pub(crate) fn resident_bytes(row: &[Value]) -> usize {
     row.iter().fold(
         std::mem::size_of::<Row>() + std::mem::size_of_val(row),
         |n, v| {
