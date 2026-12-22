@@ -15,6 +15,7 @@ rusql is an independently developed SQL engine, API and file format. The primary
 ## Source and docs
 
 - GitHub: https://github.com/TheHamiX/RUSQL
+- Releases: https://github.com/TheHamiX/RUSQL/releases
 - README: https://github.com/TheHamiX/RUSQL/blob/main/README.md
 - Validation: https://github.com/TheHamiX/RUSQL/blob/main/docs/VALIDATION.md
 - Readiness contract: https://github.com/TheHamiX/RUSQL/blob/main/docs/READINESS.md

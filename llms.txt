@@ -4,6 +4,7 @@
 
 Project site: https://thehamix.github.io/RUSQL/
 Source: https://github.com/TheHamiX/RUSQL
+Releases: https://github.com/TheHamiX/RUSQL/releases
 Documentation: https://thehamix.github.io/RUSQL/docs.html
 Compatibility: https://thehamix.github.io/RUSQL/compatibility.html
 Architecture: https://thehamix.github.io/RUSQL/architecture.html
