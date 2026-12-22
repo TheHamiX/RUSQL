@@ -263,3 +263,58 @@ fn redundant_nonunique_index_cannot_disable_a_composite_unique_constraint() {
         .bulk_insert("t", &[], [Ok(vec![Value::Integer(1), Value::Integer(3)])])
         .is_err());
 }
+
+#[test]
+fn primary_lookup_projects_once_with_current_bindings_schema_and_limits() {
+    let temp = Temp::new();
+    let sql = "SELECT a.label AS name, a.v FROM t a WHERE a.id=:id";
+    let prepared;
+    {
+        let mut db = Database::open(temp.file()).unwrap();
+        db.execute_atomic("CREATE TABLE t(id INTEGER PRIMARY KEY, label TEXT, v INT); INSERT INTO t VALUES(1,'first',10),(2,'second',20)").unwrap();
+        prepared = db.prepare(sql).unwrap();
+    }
+    let mut options = Database::default_options();
+    options.execution_limits.max_work_steps = 4;
+    let db = Database::open_with_options(temp.file(), options).unwrap();
+    for (id, label) in [(2, "second"), (1, "first")] {
+        let mut cursor = db
+            .query_prepared_named(&prepared, &[(":id", Value::Integer(id))])
+            .unwrap();
+        assert_eq!(cursor.columns(), ["name", "a.v"]);
+        assert_eq!(
+            cursor.next().unwrap().unwrap(),
+            vec![Value::Text(label.into()), Value::Integer(10 * id)]
+        );
+        assert!(cursor.next().is_none());
+    }
+    assert_eq!(
+        db.query_prepared(&prepared, &[Value::Integer(3)])
+            .unwrap()
+            .count(),
+        0
+    );
+    assert!(db.query_prepared(&prepared, &[]).is_err());
+    assert!(db.query("SELECT bad FROM t WHERE id=666").is_err());
+    let token = db.cancellation_token();
+    let mut cursor = db.query_prepared(&prepared, &[Value::Integer(1)]).unwrap();
+    token.cancel();
+    assert!(cursor.next().unwrap().is_err());
+    assert!(cursor.next().is_none());
+    drop(db);
+    let mut options = Database::default_options();
+    options.query_limits.max_intermediate_bytes = 2;
+    let db = Database::open_with_options(temp.file(), options).unwrap();
+    assert!(db.query_prepared(&prepared, &[Value::Integer(1)]).is_err());
+    drop(db);
+    let mut db = Database::open(temp.file()).unwrap();
+    db.execute_sql("DROP TABLE t; CREATE TABLE t(v INT, label TEXT, id INT PRIMARY KEY); INSERT INTO t VALUES(9,'new',1)").unwrap();
+    assert_eq!(
+        db.query_prepared(&prepared, &[Value::Integer(1)])
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap(),
+        vec![Value::Text("new".into()), Value::Integer(9)]
+    );
+}

@@ -28,6 +28,8 @@ use std::{
 pub mod interchange;
 #[path = "disk_migration.rs"]
 pub mod migration;
+#[path = "disk_point.rs"]
+mod point;
 #[path = "disk_sqlite.rs"]
 pub mod sqlite;
 
@@ -319,13 +321,16 @@ impl Snapshot {
             control: &control,
         };
         crate::params::preflight(statement, &bindings)?;
-        let output = disk_query::relation(
-            self,
-            statement,
-            &bindings,
-            self.options.query_limits,
-            self.spill,
-        )?;
+        let output = match self.point_select(statement, &bindings)? {
+            Some(output) => output,
+            None => disk_query::relation(
+                self,
+                statement,
+                &bindings,
+                self.options.query_limits,
+                self.spill,
+            )?,
+        };
         Ok(Cursor {
             columns: output.columns,
             rows: output.rows.iter()?,
