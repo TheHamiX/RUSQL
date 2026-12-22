@@ -375,7 +375,7 @@ fn pragma_setters_work_in_v2_memory_and_are_connection_local() {
         vec![vec![Value::Boolean(false)]]
     );
 
-    let mut other = db.connect().unwrap();
+    let mut other = db.connect();
     assert_eq!(v2_rows(&mut other, "PRAGMA foreign_keys"), vec![vec![i(1)]]);
     assert_eq!(
         v2_rows(&mut other, "PRAGMA case_sensitive_like"),
