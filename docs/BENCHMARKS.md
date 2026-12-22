@@ -20,9 +20,13 @@ cargo run --release --example bench_suite -- \
 
 Release mode matters: the debug profile is roughly an order of magnitude slower
 and says nothing useful about the engine. `--require-sqlite` turns a missing or
-broken comparison into an error instead of a report without it. `--keep` leaves
+broken comparison into an error. It also fails after writing the report if a workload is missing or the sample counts or checksums differ. `--keep` leaves
 the scratch directory in place for inspection; without it the suite removes its
 temporary trees.
+
+Run Python regression tests with `python3 -B -m unittest discover -s benchmarks`.
+To exercise a physical filesystem, point `TMPDIR` and `RUSQL_TEMP_DIR` at the same
+existing directory on that filesystem. Temporary directories on Linux may be on tmpfs.
 
 ## Profiles
 
@@ -100,7 +104,7 @@ the measurement — copying a database for `recovery`, growing the log before
 - **P50 / P95 / P99** — nearest-rank percentiles over the recorded samples: the
   `ceil(p/100 * n)`-th smallest sample. `µs/op` divides P50 by the unit's
   operation count.
-- **Write MiB** — bytes written by the process during the measured window, from
+- **Write MiB** — bytes written during the workload, including warmup and work outside the timer such as copying files, from
   `/proc/self/io` on both sides so one measurement applies to each engine.
 - **WA** — write amplification: that write volume divided by the value payload
   bytes the workload touched. Above 1 means the engine wrote more than the data
@@ -110,7 +114,9 @@ the measurement — copying a database for `recovery`, growing the log before
 - **Checksum** — a cross-engine checksum of the logical result: values are
   chained inside a row and rows are summed, so aggregate and window results
   compare without depending on row order. A `match` in the parity table means
-  both engines produced identical rows; it says nothing about their speed.
+  the sample counts and checksums agree. This is a sanity check. It cannot
+  detect arbitrary row differences or permutations. Recovery sums the verification
+  checksum of every measured reopen modulo 2^64, excluding warmup.
 
 Limits worth knowing: RUSQL reports cache counters and SQLite's standard module
 exposes none, so the cache column exists only for RUSQL. Peak RSS is the

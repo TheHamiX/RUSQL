@@ -148,7 +148,11 @@ impl Profile {
         }
         // The delete workload removes one fresh row per statement, so warmup and
         // measured samples together must stay inside a single seeded table.
-        let units = (self.warmup + self.samples) * self.batch;
+        let units = self
+            .warmup
+            .checked_add(self.samples)
+            .and_then(|count| count.checked_mul(self.batch))
+            .ok_or_else(|| fail("benchmark iteration count overflows usize"))?;
         if units > self.rows {
             let name = self.name;
             let rounds = self.warmup + self.samples;
@@ -445,7 +449,8 @@ fn payload_bytes(rows: usize) -> u64 {
 fn slot(index: usize, step: usize, strides: (u64, u64), seed: u64, modulus: u64) -> u64 {
     let from_index = (index as u64).wrapping_mul(strides.0);
     let from_step = (step as u64).wrapping_mul(strides.1);
-    (from_index + from_step + seed) % modulus
+    ((u128::from(from_index) + u128::from(from_step) + u128::from(seed)) % u128::from(modulus))
+        as u64
 }
 
 fn user_row(index: usize) -> Row {
@@ -1041,6 +1046,7 @@ fn parse_sqlite(output: &str) -> std::result::Result<SqliteReport, Fail> {
             }
         } else if let Some(rest) = line.strip_prefix("@workload\t") {
             let mut name = None;
+            let mut checksum = None;
             let mut run = SqliteRun {
                 samples_ns: Vec::new(),
                 checksum: 0,
@@ -1055,7 +1061,7 @@ fn parse_sqlite(output: &str) -> std::result::Result<SqliteReport, Fail> {
                 match key {
                     "name" => name = Some(value.to_string()),
                     "samples" => run.samples_ns = parse_samples(value)?,
-                    "checksum" => run.checksum = parse_number(value, "checksum")?,
+                    "checksum" => checksum = Some(parse_number(value, "checksum")?),
                     "write_bytes" => run.write_bytes = value.parse().unwrap_or(0),
                     "logical_bytes" => run.logical_bytes = value.parse().unwrap_or(0),
                     "disk_bytes" => run.disk_bytes = value.parse().unwrap_or(0),
@@ -1063,7 +1069,10 @@ fn parse_sqlite(output: &str) -> std::result::Result<SqliteReport, Fail> {
                 }
             }
             let name = name.ok_or_else(|| fail("sqlite workload without a name"))?;
-            workloads.insert(name, run);
+            run.checksum = checksum.ok_or_else(|| fail("sqlite workload without checksum"))?;
+            if run.samples_ns.is_empty() || workloads.insert(name, run).is_some() {
+                return Err(fail("missing SQLite samples or duplicate workload"));
+            }
         }
     }
     if workloads.is_empty() {
@@ -1233,7 +1242,11 @@ fn mib(bytes: u64) -> String {
 }
 
 fn rate(ops: f64) -> String {
-    format!("{ops:.0}")
+    if ops < 1.0 {
+        format!("{ops:.3}")
+    } else {
+        format!("{ops:.0}")
+    }
 }
 
 fn amplification(write_bytes: u64, logical_bytes: u64) -> String {
@@ -1349,8 +1362,8 @@ const TABLE_HEADER: &str = "| Workload | Unit | Ops/s | P50 ms | P95 ms | P99 ms
 Write MiB | WA | Disk MiB | Cache hit | Checksum |";
 const TABLE_RULE: &str = "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | \
 ---: | ---: | ---: |";
-const WRITE_NOTE: &str = "Write MiB is the process write volume during the measured samples; \
-WA divides it by the value payload bytes the workload touched.";
+const WRITE_NOTE: &str = "Write MiB includes setup within a workload, warmup and verification. \
+WA divides that total by the measured logical payload.";
 const SQLITE_HEADER: &str = "| Workload | Unit | Ops/s | P50 ms | P95 ms | P99 ms | µs/op | \
 Write MiB | WA | Disk MiB | Checksum |";
 const SQLITE_RULE: &str = "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | \
@@ -1358,7 +1371,7 @@ const SQLITE_RULE: &str = "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---
 const PARITY_HEADER: &str = "| Workload | RUSQL ops/s | SQLite ops/s | SQLite / RUSQL | Parity |";
 const PARITY_RULE: &str = "| --- | ---: | ---: | ---: | :---: |";
 const PARITY_NOTE: &str = "Parity compares the cross-engine checksum over the same logical \
-results: a match means both engines produced identical rows, not identical timings. The ratio \
+results: a match indicates equal checksums and sample counts. The ratio \
 describes this run only.";
 const TRAILER: &str = "Compare results only across the same profile, seed and host class. \
 Timing varies with CPU frequency, page cache, filesystem and background load.";
@@ -1456,6 +1469,14 @@ fn method_section(lines: &mut Vec<String>, profile: &Profile) {
 
 fn reproduce_section(lines: &mut Vec<String>, input: &ReportInput<'_>) {
     let name = input.profile.name;
+    let Profile {
+        rows,
+        samples,
+        warmup,
+        batch,
+        ..
+    } = *input.profile;
+    let options = format!("--rows {rows} --samples {samples} --warmup {warmup} --batch {batch}");
     let seed = input.seed;
     let date = input.date;
     lines.push("```sh".to_string());
@@ -1463,13 +1484,13 @@ fn reproduce_section(lines: &mut Vec<String>, input: &ReportInput<'_>) {
     match input.driver {
         Some(driver) => {
             let driver = driver.display();
-            let first = format!("--profile {name} --seed {seed}");
+            let first = format!("--profile {name} --seed {seed} {options}");
             let second = format!("--sqlite-driver {driver} --require-sqlite");
             lines.push(format!("    {first} \\"));
             lines.push(format!("    {second} \\"));
         }
         None => {
-            let first = format!("--profile {name} --seed {seed} \\");
+            let first = format!("--profile {name} --seed {seed} {options} \\");
             lines.push(format!("    {first}"));
         }
     }
@@ -1562,6 +1583,9 @@ fn record(outcomes: &mut Vec<Outcome>, outcome: Outcome) {
 
 fn run() -> std::result::Result<(), Fail> {
     let args = parse_args()?;
+    if args.require_sqlite && args.sqlite_driver.is_none() {
+        return Err(fail("--require-sqlite requires --sqlite-driver PATH"));
+    }
     let profile = profile(&args)?;
     let date = args.date.clone().unwrap_or_else(today_utc);
     let seed = args.seed;
@@ -1646,6 +1670,18 @@ fn run() -> std::result::Result<(), Fail> {
         }
     }
 
+    let failed: Vec<_> = outcomes
+        .iter()
+        .filter(|outcome| {
+            sqlite.as_ref().is_none_or(|report| {
+                report.workloads.get(outcome.name).is_none_or(|run| {
+                    run.samples_ns.len() != outcome.samples_ns.len()
+                        || run.checksum != outcome.checksum
+                })
+            })
+        })
+        .map(|outcome| outcome.name)
+        .collect();
     let document = render(&ReportInput {
         date: &date,
         profile: &profile,
@@ -1674,5 +1710,62 @@ fn run() -> std::result::Result<(), Fail> {
     } else {
         let _ = fs::remove_dir_all(&root);
     }
+    if args.require_sqlite && !failed.is_empty() {
+        return Err(fail(format!(
+            "SQLite parity failed for {}",
+            failed.join(", ")
+        )));
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extreme_seed_keeps_slot_inside_dataset() {
+        assert_eq!(slot(1, 1, (1, 1), u64::MAX, 100), 17);
+    }
+
+    #[test]
+    fn report_reproduces_custom_profile() {
+        let mut lines = Vec::new();
+        let profile = Profile {
+            name: "smoke",
+            rows: 100,
+            samples: 3,
+            warmup: 0,
+            batch: 7,
+        };
+        reproduce_section(
+            &mut lines,
+            &ReportInput {
+                date: "2026-12-22",
+                profile: &profile,
+                seed: 123,
+                rusql: &[],
+                sqlite: None,
+                sqlite_error: None,
+                driver: None,
+            },
+        );
+        let command = lines.join(" ");
+        for flag in ["--rows 100", "--samples 3", "--warmup 0", "--batch 7"] {
+            assert!(command.contains(flag), "missing {flag} in {command}");
+        }
+    }
+
+    #[test]
+    fn malformed_comparison_cannot_look_like_a_zero_checksum_match() {
+        let valid = "@workload\tname=read_seq\tsamples=1\tchecksum=0\n";
+        assert!(parse_sqlite(valid).is_ok());
+        for invalid in [
+            "@workload\tname=read_seq\tsamples=1",
+            "@workload\tname=read_seq\tchecksum=0",
+            &valid.repeat(2),
+        ] {
+            assert!(parse_sqlite(invalid).is_err(), "accepted {invalid}");
+        }
+    }
 }

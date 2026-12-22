@@ -192,7 +192,7 @@ class Bench:
             conn.execute("PRAGMA wal_autocheckpoint=%d" % wal_autocheckpoint)
         return conn
 
-    def seed(self):
+    def seed_database(self):
         conn = self.connect()
         for statement in SCHEMA:
             conn.execute(statement)
@@ -442,7 +442,7 @@ def bench_recovery(bench, copies):
     total = bench.warmup + bench.samples
     samples = []
     copied = 0
-    last = None
+    checksum = 0
     before = proc_write_bytes()
     for index in range(total):
         for step in range(batch):
@@ -465,14 +465,13 @@ def bench_recovery(bench, copies):
             continue
         start = time.perf_counter_ns()
         reopened = sqlite3.connect(os.path.join(copy, "bench.db"), isolation_level=None)
-        checksum = verify(reopened, VERIFY_EVENTS)
+        value = verify(reopened, VERIFY_EVENTS)
         samples.append(time.perf_counter_ns() - start)
         reopened.close()
-        last = (index, checksum)
-    if last is not None:
-        shutil.rmtree(os.path.join(copies, "copy-%d" % last[0]), ignore_errors=True)
+        checksum = (checksum + value) & MASK
+    if total:
+        shutil.rmtree(os.path.join(copies, "copy-%d" % (total - 1)), ignore_errors=True)
     conn.close()
-    checksum = 0 if last is None else last[1]
     after = proc_write_bytes()
     written = 0 if before is None or after is None else max(0, after - before)
     return {
@@ -480,7 +479,7 @@ def bench_recovery(bench, copies):
         "samples": samples,
         "checksum": checksum,
         "write_bytes": written,
-        "logical_bytes": payload_bytes(bench.rows) * bench.samples,
+        "logical_bytes": 0,
         "disk_bytes": copied,
     }
 
@@ -669,7 +668,7 @@ def main():
         reads = os.path.join(root, "reads")
         os.makedirs(reads, exist_ok=True)
         bench = Bench(reads, profile)
-        bench.seed()
+        bench.seed_database()
         for result in bench_reads(bench):
             emit_workload(result)
         for name, workload in (
@@ -685,14 +684,14 @@ def main():
             directory = os.path.join(root, name)
             os.makedirs(directory, exist_ok=True)
             bench = Bench(directory, profile)
-            bench.seed()
+            bench.seed_database()
             emit_workload(workload(bench))
         copies = os.path.join(root, "copies")
         recovery_dir = os.path.join(root, "recovery")
         os.makedirs(copies, exist_ok=True)
         os.makedirs(recovery_dir, exist_ok=True)
         bench = Bench(recovery_dir, profile)
-        bench.seed()
+        bench.seed_database()
         emit_workload(bench_recovery(bench, copies))
     finally:
         if args.keep:
