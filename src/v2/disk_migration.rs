@@ -481,6 +481,7 @@ fn import_legacy(plan: Legacy, tx: &mut Transaction, options: &Options) -> Resul
         return Err(corrupt("schema exceeds migration bound"));
     }
     let mut input = BufReader::new(f.take(plan.len));
+    let mut batch = PageBatch::default();
     let mut active = None;
     let mut row_seen = false;
     let mut index_seen = false;
@@ -552,7 +553,8 @@ fn import_legacy(plan: Legacy, tx: &mut Transaction, options: &Options) -> Resul
                     .map(|s| Value::decode(s))
                     .collect::<crate::Result<Row>>()?;
                 let rid = RowId(next(&mut tx.state.next_row)?);
-                tx.rows.put(
+                batch.put(
+                    &mut tx.rows,
                     row_key(tid, rid),
                     encode_row(&row, options.pager_options.max_value_bytes)?,
                 )?;
@@ -583,6 +585,7 @@ fn import_legacy(plan: Legacy, tx: &mut Transaction, options: &Options) -> Resul
     if active.is_some() {
         return Err(corrupt("unterminated legacy table"));
     }
+    batch.flush(&mut tx.rows)?;
     tx.state.catalog = Catalog::from_storage_string(&schema)?;
     super::super::write_batch::sync_user_version(&tx.state.catalog, &mut tx.state.metadata);
     super::super::write_batch::sync_stats(&tx.state.catalog, &mut tx.state.metadata);
@@ -717,18 +720,19 @@ fn logical<R: Read>(
         }
         _ => return Err(corrupt("invalid schema flag")),
     }
+    let mut batch = PageBatch::default();
     let mut index = 0u64;
     let n = input.count()?;
     for _ in 0..n {
         control.step(1)?;
         let t = TableId(input.number()?);
         let r = RowId(input.number()?);
-        mark(tx, epoch, t, r)?;
-        if tx.rows.get(&row_key(t, r))?.is_none() {
+        mark(&mut batch, tx, epoch, t, r)?;
+        if batch.get(&tx.rows, &row_key(t, r))?.is_none() {
             return Err(corrupt("delete refers to missing row"));
         }
-        tx.rows.remove(row_key(t, r))?;
-        tx.rows.remove(vec![Value::Integer(8), number(r.0)])?;
+        batch.set(&mut tx.rows, row_key(t, r), None)?;
+        batch.set(&mut tx.rows, vec![Value::Integer(8), number(r.0)], None)?;
         index += 1;
     }
     let n = input.count()?;
@@ -736,7 +740,7 @@ fn logical<R: Read>(
         control.step(1)?;
         let t = TableId(input.number()?);
         let r = RowId(input.number()?);
-        mark(tx, epoch, t, r)?;
+        mark(&mut batch, tx, epoch, t, r)?;
         let count = input.count()?;
         let name = tx
             .state
@@ -751,11 +755,11 @@ fn logical<R: Read>(
         {
             return Err(corrupt("invalid row identity or width"));
         }
-        let old = tx.rows.get(&row_key(t, r))?;
+        let old = batch.get(&tx.rows, &row_key(t, r))?;
         if r.0 <= prior_row && old.is_none() {
             return Err(corrupt("reused row identity"));
         }
-        if let Some(owner) = tx.rows.get(&[Value::Integer(8), number(r.0)])? {
+        if let Some(owner) = batch.get(&tx.rows, &[Value::Integer(8), number(r.0)])? {
             if owner != t.0.to_le_bytes() {
                 return Err(corrupt("duplicate global row identity"));
             }
@@ -771,11 +775,13 @@ fn logical<R: Read>(
             }
         }
         input.max = record_bound;
-        tx.rows.put(
+        batch.put(
+            &mut tx.rows,
             row_key(t, r),
             encode_row(&row, options.pager_options.max_value_bytes)?,
         )?;
-        tx.rows.put(
+        batch.put(
+            &mut tx.rows,
             vec![Value::Integer(8), number(r.0)],
             t.0.to_le_bytes().to_vec(),
         )?;
@@ -810,22 +816,30 @@ fn logical<R: Read>(
     tx.state.next_table = front[1];
     tx.state.next_column = front[2];
     tx.state.next_row = front[3];
+    batch.flush(&mut tx.rows)?;
     if index > 0 {
         let low = vec![Value::Integer(9), number(epoch)];
         let high = vec![Value::Integer(9), number(epoch), Value::Blob(vec![255; 9])];
         for item in tx.rows.scan(Some(low), Some(high)) {
             let (k, _) = item?;
-            tx.rows.remove(k)?;
+            batch.set(&mut tx.rows, k, None)?;
         }
+        batch.flush(&mut tx.rows)?;
     }
     Ok(())
 }
-fn mark(tx: &mut Transaction, epoch: u64, t: TableId, r: RowId) -> Result<()> {
+fn mark(
+    batch: &mut PageBatch,
+    tx: &mut Transaction,
+    epoch: u64,
+    t: TableId,
+    r: RowId,
+) -> Result<()> {
     let k = vec![Value::Integer(9), number(epoch), number(t.0), number(r.0)];
-    if tx.rows.get(&k)?.is_some() {
+    if batch.get(&tx.rows, &k)?.is_some() {
         return Err(corrupt("duplicate/conflicting logical operation"));
     }
-    tx.rows.put(k, vec![])?;
+    batch.put(&mut tx.rows, k, vec![])?;
     Ok(())
 }
 

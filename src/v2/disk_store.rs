@@ -382,6 +382,12 @@ pub(crate) struct PageBatch {
     bytes: usize,
 }
 impl PageBatch {
+    pub(crate) fn get(&self, tx: &DiskTxn, key: &[Value]) -> StorageResult<Option<Vec<u8>>> {
+        match self.entries.get(key) {
+            Some(value) => Ok(value.clone()),
+            None => tx.get(key),
+        }
+    }
     pub(crate) fn put(
         &mut self,
         tx: &mut DiskTxn,
@@ -406,10 +412,8 @@ impl PageBatch {
         self.bytes = self.bytes.saturating_add(cost);
         // Numeric SQL equivalence can join distinct physical key encodings.
         // Keep the latest actual key as well as the latest value.
-        if self.entries.insert(key.clone(), value).is_some() {
-            let value = self.entries.remove(&key).unwrap();
-            self.entries.insert(key, value);
-        }
+        self.entries.remove(&key);
+        self.entries.insert(key, value);
         if self.bytes >= BUDGET {
             self.flush(tx)?;
         }

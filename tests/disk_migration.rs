@@ -825,3 +825,35 @@ fn migrates_legacy_envelope_and_rejects_invalid_destination_or_input() {
     assert!(disk::Database::open(temp.path("bad")).is_err());
     assert_eq!(std::fs::read(source).unwrap(), before);
 }
+
+#[test]
+fn bounded_migration_checks_row_identity_across_batch_boundaries() {
+    let temp = Temp::new();
+    let mut puts = (1..=4096)
+        .map(|i| (1, i, Value::Integer(i as i64)))
+        .collect::<Vec<_>>();
+    let source = temp.path("streamed-source");
+    let target = temp.path("streamed-copy");
+    let write = |puts: &[(u64, u64, Value)]| {
+        let batch = logical_batch(true, [1, 1, 1, 4096], puts);
+        std::fs::write(&source, portable_bytes(&batch, 1)).unwrap();
+    };
+    write(&puts);
+    let mut copy = migration::migrate(&source, &target, disk::Database::default_options()).unwrap();
+    assert_eq!(
+        rows(&mut copy, "SELECT COUNT(*), SUM(n) FROM t"),
+        vec![vec![Value::Integer(4096), Value::Integer(8390656)]]
+    );
+    let bytes = std::fs::metadata(temp.path("streamed-copy.pages"))
+        .unwrap()
+        .len();
+    puts.push(puts[7].clone());
+    write(&puts);
+    let bad = temp.path("bad-stream");
+    assert!(migration::migrate(&source, &bad, disk::Database::default_options()).is_err());
+    assert!(disk::Database::open(&bad).is_err());
+    assert!(
+        bytes < 4 * 1024 * 1024,
+        "small portable import used {bytes} bytes"
+    );
+}
