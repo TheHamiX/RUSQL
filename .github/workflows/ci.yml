@@ -34,6 +34,8 @@ jobs:
       - run: cargo test --doc
       - run: cargo test --release --all-targets
       - run: cargo run --example prepared
+      - if: runner.os != 'Windows'
+        run: cargo run --example bench_scale -- 4096 512 256 8
       - run: cargo run --example embedded
       - run: cargo run --bin rusql-memory -- -f examples/embedded.sql
       - if: runner.os != 'Windows'
