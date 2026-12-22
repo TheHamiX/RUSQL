@@ -35,6 +35,8 @@ pub mod migration;
 mod point;
 #[path = "disk_sqlite.rs"]
 pub mod sqlite;
+#[path = "disk_validate.rs"]
+mod validation;
 
 const META: i64 = 0;
 const DATA: i64 = 1;
@@ -3103,7 +3105,22 @@ fn mutate_table(
         }
         _ => return schema_change(tx, before, s, b, options, spill),
     };
-    cascade(tx, before, b, options, spill)?;
+    // Plain insertions cannot remove or change an original parent row.
+    let insert_only = matches!(
+        s,
+        Statement::Insert {
+            or_conflict: None,
+            on_conflict: None,
+            ..
+        } | Statement::InsertSelect {
+            or_conflict: None,
+            on_conflict: None,
+            ..
+        }
+    );
+    if !insert_only || !before.state.catalog.triggers.is_empty() {
+        cascade(tx, before, b, options, spill)?;
+    }
     Ok(result)
 }
 
@@ -4384,11 +4401,11 @@ fn validate(source: &Snapshot, b: &Bindings<'_>, spill: Config, foreign: bool) -
         // One row buffer at a time. Unique keys spill and sort independently of table size.
         let mut builders = unique
             .iter()
-            .map(|_| RelationBuilder::with_cancellation(spill, b.cancellation_token()))
+            .map(|_| validation::UniqueCheck::new(spill, b))
             .collect::<crate::Result<Vec<_>>>()?;
         for item in source.scan_main(name)? {
             b.step(1)?;
-            let (_, row) = item?;
+            let (rid, row) = item?;
             table.validate_row(&row)?;
             for positions in &primary_positions {
                 let k = key(&row, positions);
@@ -4407,14 +4424,15 @@ fn validate(source: &Snapshot, b: &Bindings<'_>, spill: Config, foreign: bool) -
                     continue;
                 };
                 if !k.iter().any(Value::is_null) {
-                    builder.push(&k)?;
+                    builder.push(&k, rid, b)?;
                 }
             }
-            let scope = scope(table, &row);
+            let mut check_scope = None;
             for c in &constraints {
                 match inner(c) {
                     TableConstraint::Check { expr } => {
-                        let v = eval_expr_bound(expr, &scope, None, b)?;
+                        let row_scope = check_scope.get_or_insert_with(|| scope(table, &row));
+                        let v = eval_expr_bound(expr, row_scope, None, b)?;
                         if !v.is_null() && !sql_truthy(&v)? {
                             return Err(sql_error(format!(
                                 "CHECK constraint failed on table '{name}'"
@@ -4438,7 +4456,12 @@ fn validate(source: &Snapshot, b: &Bindings<'_>, spill: Config, foreign: bool) -
                             referenced_columns,
                         )?;
                         let mut found = false;
-                        for other in source.scan_main(referenced_table)? {
+                        let parent_table = source.state.catalog.get_table(referenced_table)?;
+                        let names = parent
+                            .iter()
+                            .map(|&p| parent_table.columns[p].name.clone())
+                            .collect::<Vec<_>>();
+                        for other in source.foreign_candidates(referenced_table, &names, &child)? {
                             b.step(1)?;
                             if key(&other?.1, &parent) == child {
                                 found = true;
@@ -4456,17 +4479,8 @@ fn validate(source: &Snapshot, b: &Bindings<'_>, spill: Config, foreign: bool) -
                 }
             }
         }
-        for builder in builders {
-            let rows = builder.finish()?.sort_by(|a, b| a.cmp(b))?;
-            let mut previous: Option<Row> = None;
-            for row in rows.iter()? {
-                b.step(1)?;
-                let row = row?;
-                if previous.as_ref() == Some(&row) {
-                    return Err(sql_error("duplicate value violates unique constraint").into());
-                }
-                previous = Some(row);
-            }
+        for (index, builder) in unique.iter().zip(builders) {
+            builder.verify(source, table, index, b)?;
         }
     }
     Ok(())
@@ -4534,7 +4548,7 @@ fn cascade(
                     } else {
                         on_update
                     };
-                    for child in before.scan_main(child_name)? {
+                    for child in before.foreign_candidates(child_name, columns, &old_key)? {
                         b.step(1)?;
                         let (child_id, old_child) = child?;
                         let old_child_key = key(&old_child, &child_positions);

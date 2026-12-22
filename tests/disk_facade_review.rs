@@ -318,3 +318,67 @@ fn primary_lookup_projects_once_with_current_bindings_schema_and_limits() {
         vec![Value::Text("new".into()), Value::Integer(9)]
     );
 }
+
+#[test]
+fn indexed_foreign_key_checks_and_cascades_fit_a_linear_work_budget() {
+    let temp = Temp::new();
+    let n = 512i64;
+    {
+        let mut db = Database::open(temp.file()).unwrap();
+        db.execute_atomic("CREATE TABLE p(id INTEGER PRIMARY KEY); CREATE TABLE c(id INTEGER PRIMARY KEY, parent INT REFERENCES p(id) ON DELETE CASCADE); CREATE INDEX partial_c ON c(parent) WHERE id<0; CREATE INDEX parent_id ON c(parent)").unwrap();
+        db.bulk_insert("p", &[], (0..n).map(|i| Ok(vec![Value::Integer(i)])))
+            .unwrap();
+    }
+    let mut options = Database::default_options();
+    options.execution_limits.max_work_steps = 16_000;
+    let mut db = Database::open_with_options(temp.file(), options).unwrap();
+    db.bulk_insert(
+        "c",
+        &[],
+        (0..n).map(|i| Ok(vec![Value::Integer(i), Value::Integer(n - 1 - i)])),
+    )
+    .unwrap();
+    let failure = db
+        .execute_sql("INSERT INTO c VALUES(700,9000)")
+        .unwrap_err();
+    assert!(failure.message.contains("foreign key"), "{failure}");
+    db.execute_sql("DELETE FROM p WHERE id>=256").unwrap();
+    assert_eq!(db.query("SELECT * FROM c").unwrap().count(), 256);
+    assert_eq!(
+        db.query("SELECT * FROM c WHERE parent>=256")
+            .unwrap()
+            .count(),
+        0
+    );
+}
+
+#[test]
+fn large_unique_values_use_bounded_scratch_and_recheck_full_keys() {
+    let temp = Temp::new();
+    let mut db = Database::open(temp.file()).unwrap();
+    db.execute_atomic("CREATE TABLE t(id INTEGER PRIMARY KEY, b BLOB, s TEXT, n INTEGER); CREATE UNIQUE INDEX ub ON t(b, s COLLATE NOCASE) WHERE n>0").unwrap();
+    db.set_spill_config(rusql::v2::spill::Config {
+        run_bytes: 512,
+        max_row_bytes: 256,
+        merge_fan_in: 3,
+    });
+    let row = |n: i64, b: u8, s: &str, active| {
+        Ok(vec![
+            Value::Integer(n),
+            Value::Blob(vec![b; 8192]),
+            Value::Text(s.into()),
+            Value::Integer(active),
+        ])
+    };
+    db.bulk_insert("t", &[], (0..96).map(|i| row(i, i as u8, "test", 1)))
+        .unwrap();
+    db.bulk_insert("t", &[], [row(97, 1, "TEST", 0), row(98, 1, "other", 1)])
+        .unwrap();
+    let error = db
+        .bulk_insert("t", &[], [row(99, 1, "tEsT", 1)])
+        .unwrap_err();
+    assert!(error.message.contains("unique"), "{error}");
+    db.bulk_insert("t", &[], [row(99, 1, "another", 1)])
+        .unwrap();
+    assert_eq!(db.snapshot().unwrap().scan_table("t").unwrap().count(), 99);
+}
