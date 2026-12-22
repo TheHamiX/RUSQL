@@ -565,13 +565,13 @@ fn parse_path(text: &str) -> std::result::Result<Vec<PathStep>, ()> {
                     index += 1;
                     let mut label = String::new();
                     loop {
-                        let ch = text.get(index..)?.chars().next()?;
+                        let ch = text.get(index..).ok_or(())?.chars().next().ok_or(())?;
                         index += ch.len_utf8();
                         if ch == char::from(quote) {
                             break;
                         }
                         if ch == '\\' {
-                            let escape = text.get(index..)?.chars().next()?;
+                            let escape = text.get(index..).ok_or(())?.chars().next().ok_or(())?;
                             index += escape.len_utf8();
                             match escape {
                                 '"' | '\'' | '\\' | '/' => label.push(escape),
@@ -583,8 +583,14 @@ fn parse_path(text: &str) -> std::result::Result<Vec<PathStep>, ()> {
                                 'u' => {
                                     let mut value = 0u32;
                                     for _ in 0..4 {
-                                        let digit =
-                                            text.get(index..)?.chars().next()?.to_digit(16)?;
+                                        let digit = text
+                                            .get(index..)
+                                            .ok_or(())?
+                                            .chars()
+                                            .next()
+                                            .ok_or(())?
+                                            .to_digit(16)
+                                            .ok_or(())?;
                                         index += 1;
                                         value = value * 16 + digit;
                                     }
