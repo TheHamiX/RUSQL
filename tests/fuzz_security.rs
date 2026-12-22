@@ -1,9 +1,9 @@
 #[path = "fuzz_support/mod.rs"]
 mod fuzz_support;
 
-use fuzz_support::{cases, diagnostic, seed, Rng, TempDir, CORRUPTION_SEED};
 #[cfg(unix)]
 use fuzz_support::CRASH_SEED;
+use fuzz_support::{cases, diagnostic, seed, Rng, TempDir, CORRUPTION_SEED};
 use rusql::v2::disk::Database as DiskDatabase;
 use rusql::{QueryResult, Value};
 use std::path::Path;
