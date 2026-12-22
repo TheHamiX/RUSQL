@@ -22,4 +22,5 @@ jobs:
           fi
       - run: cargo check --all-targets --message-format short
       - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test --test pragmas --test step3 --test step6 -- --nocapture
+      - run: cargo test --all-targets
+      - run: cargo test --doc
