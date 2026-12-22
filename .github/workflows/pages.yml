@@ -90,21 +90,25 @@ jobs:
           set +e
           if gh api "repos/${GITHUB_REPOSITORY}/pages" >/dev/null 2>&1; then
             echo "enabled=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          echo "enabled=false" >> "$GITHUB_OUTPUT"
-          if [ -n "${PAGES_ADMIN_TOKEN:-}" ]; then
-            echo "Pages is missing; trying to enable it with PAGES_ADMIN_TOKEN..."
-            if GH_TOKEN="$PAGES_ADMIN_TOKEN" gh api --method POST \
-              "repos/${GITHUB_REPOSITORY}/pages" -f build_type=workflow \
-              >/dev/null 2>/tmp/pages-create.err; then
-              echo "enabled=true" >> "$GITHUB_OUTPUT"
-            else
-              cat /tmp/pages-create.err
-              if GH_TOKEN="$PAGES_ADMIN_TOKEN" gh api "repos/${GITHUB_REPOSITORY}/pages" >/dev/null 2>&1; then
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            if [ -n "${PAGES_ADMIN_TOKEN:-}" ]; then
+              echo "Pages is missing; trying to enable it with PAGES_ADMIN_TOKEN..."
+              if GH_TOKEN="$PAGES_ADMIN_TOKEN" gh api --method POST \
+                "repos/${GITHUB_REPOSITORY}/pages" -f build_type=workflow \
+                >/dev/null 2>/tmp/pages-create.err; then
                 echo "enabled=true" >> "$GITHUB_OUTPUT"
+              else
+                cat /tmp/pages-create.err
+                if GH_TOKEN="$PAGES_ADMIN_TOKEN" gh api "repos/${GITHUB_REPOSITORY}/pages" >/dev/null 2>&1; then
+                  echo "enabled=true" >> "$GITHUB_OUTPUT"
+                fi
               fi
+            else
+              echo "No PAGES_ADMIN_TOKEN secret; the workflow token cannot create the Pages site."
             fi
+          fi
+          if [ -n "${PAGES_ADMIN_TOKEN:-}" ]; then
             GH_TOKEN="$PAGES_ADMIN_TOKEN" gh repo edit "${GITHUB_REPOSITORY}" \
               --description "$REPO_DESCRIPTION" \
               --homepage "$SITE_URL" \
@@ -116,8 +120,6 @@ jobs:
               --add-topic sqlite-alternative \
               --add-topic zero-dependencies \
               || echo "::warning::Could not update repository metadata; set the About fields manually."
-          else
-            echo "No PAGES_ADMIN_TOKEN secret; the workflow token cannot create the Pages site."
           fi
       - name: Explain how to enable Pages
         if: steps.pages.outputs.enabled != 'true'
