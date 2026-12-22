@@ -3285,39 +3285,9 @@ pub(crate) fn run_select(
             let mut inputs = Vec::with_capacity(filtered.len());
             for scope in &filtered {
                 bindings.step(1)?;
-                let partition = window
-                    .partition_by
-                    .iter()
-                    .map(|e| eval_expr_bound(e, scope, None, bindings))
-                    .collect::<Result<Vec<_>>>()?;
-                let order = window
-                    .order_by
-                    .iter()
-                    .map(|o| eval_expr_bound(&o.expr, scope, None, bindings))
-                    .collect::<Result<Vec<_>>>()?;
-                let args = if matches!(window.args.as_slice(), [Expr::Star]) {
-                    Vec::new()
-                } else {
-                    window
-                        .args
-                        .iter()
-                        .map(|e| eval_expr_bound(e, scope, None, bindings))
-                        .collect::<Result<Vec<_>>>()?
-                };
-                let included = match window.filter.as_deref() {
-                    Some(filter) => {
-                        crate::eval::sql_truthy(&eval_expr_bound(filter, scope, None, bindings)?)?
-                    }
-                    None => true,
-                };
-                inputs.push(crate::eval::WindowInput {
-                    partition,
-                    order,
-                    args,
-                    included,
-                });
+                inputs.push(crate::eval::WindowInput::evaluate(window, scope, bindings)?);
             }
-            let values = crate::eval::window_column(window, &inputs)?;
+            let values = crate::eval::window_column(window, &inputs, bindings)?;
             let column: Rc<str> = Rc::from(format!("w{slot}"));
             for (scope, value) in filtered.iter_mut().zip(values) {
                 scope

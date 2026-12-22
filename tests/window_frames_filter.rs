@@ -270,3 +270,116 @@ fn groups_and_exclude_parser_rejections_are_explicit() {
         assert!(error.contains(needle), "{sql}: {error}");
     }
 }
+
+fn check_windows(tag: &str, sql: &str, expected: Vec<Vec<Value>>) {
+    let dir = temp_dir(tag);
+    let setup="CREATE TABLE t(id INTEGER PRIMARY KEY, g TEXT COLLATE NOCASE, k INTEGER, v INTEGER); INSERT INTO t VALUES(1,'A',1,3),(2,'a',1,NULL),(3,'A',2,4),(4,'a',3,6),(5,'a',3,8),(6,'A',7,0),(7,'B',2,55)";
+    let mut memory = MemoryDatabase::new();
+    memory.execute_sql(setup).unwrap();
+    assert_eq!(mem_rows(&mut memory, sql), expected, "memory: {sql}");
+    let mut v2 = rusql::v2::MemoryDatabase::new();
+    v2.execute_sql(setup).unwrap();
+    let QueryResult::Select { rows, .. } = v2.execute_sql(sql).unwrap().pop().unwrap() else {
+        panic!()
+    };
+    assert_eq!(rows, expected, "v2: {sql}");
+    let mut disk = Database::open(dir.join("t")).unwrap();
+    disk.execute_atomic(setup).unwrap();
+    assert_eq!(disk_rows(&disk, sql), expected, "disk: {sql}");
+    drop(disk);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn distribution_and_balanced_buckets_respect_peers_collations_and_singletons() {
+    let sql="SELECT percent_rank() OVER (PARTITION BY g ORDER BY k), cume_dist() OVER (PARTITION BY g ORDER BY k), ntile(4) OVER (PARTITION BY g ORDER BY id), ntile(99) OVER (PARTITION BY g ORDER BY id) FROM t ORDER BY id";
+    let expected = [
+        (0., 2. / 6., 1, 1),
+        (0., 2. / 6., 1, 2),
+        (2. / 5., 3. / 6., 2, 3),
+        (3. / 5., 5. / 6., 2, 4),
+        (3. / 5., 5. / 6., 3, 5),
+        (1., 1., 4, 6),
+        (0., 1., 1, 1),
+    ]
+    .into_iter()
+    .map(|(r, c, a, b)| vec![Value::Real(r), Value::Real(c), i(a), i(b)])
+    .collect();
+    check_windows("distribution", sql, expected);
+}
+#[test]
+fn offset_functions_look_outside_frames_and_distinguish_null_from_missing() {
+    let sql="SELECT lag(v,1,99) OVER (PARTITION BY g ORDER BY id ROWS BETWEEN CURRENT ROW AND CURRENT ROW), lead(v,2,id+100) OVER (PARTITION BY g ORDER BY id), lag(v,0) OVER (ORDER BY id), lead(v,-1) OVER (PARTITION BY g ORDER BY id) FROM t ORDER BY id";
+    let n = Value::Null;
+    check_windows(
+        "offset",
+        sql,
+        vec![
+            vec![i(99), i(4), i(3), n.clone()],
+            vec![i(3), i(6), n.clone(), i(3)],
+            vec![n.clone(), i(8), i(4), n.clone()],
+            vec![i(4), i(0), i(6), i(4)],
+            vec![i(6), i(105), i(8), i(6)],
+            vec![i(8), i(106), i(0), i(8)],
+            vec![i(99), i(107), i(55), n],
+        ],
+    );
+}
+#[test]
+fn value_functions_use_the_effective_frame_including_exclusions() {
+    let sql="SELECT first_value(id) OVER (PARTITION BY g ORDER BY k GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW EXCLUDE GROUP), last_value(id) OVER (PARTITION BY g ORDER BY k), nth_value(id,2) OVER (PARTITION BY g ORDER BY k ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW EXCLUDE TIES), last_value(id) OVER (PARTITION BY g ORDER BY id ROWS BETWEEN 1 FOLLOWING AND 2 FOLLOWING) FROM t ORDER BY id";
+    let n = Value::Null;
+    check_windows(
+        "values",
+        sql,
+        vec![
+            vec![n.clone(), i(2), n.clone(), i(3)],
+            vec![n.clone(), i(2), n.clone(), i(4)],
+            vec![i(1), i(3), i(2), i(5)],
+            vec![i(3), i(5), i(2), i(6)],
+            vec![i(3), i(5), i(2), i(6)],
+            vec![i(4), i(6), i(2), n.clone()],
+            vec![n.clone(), i(7), n.clone(), n],
+        ],
+    );
+}
+#[test]
+fn invalid_windows_fail_at_binding_or_execution_and_parameters_are_reusable() {
+    let dir = temp_dir("params");
+    let mut db = Database::open(dir.join("db")).unwrap();
+    db.execute_sql(seed()).unwrap();
+    for expr in [
+        "ntile(0)",
+        "ntile(NULL)",
+        "nth_value(id,-1)",
+        "nth_value(id,1.5)",
+        "nth_value(id,NULL)",
+        "first_value(*)",
+        "lead()",
+        "lag(id,1,0,1)",
+        "last_value(id,0)",
+        "cume_dist(1)",
+        "percent_rank() FILTER (WHERE id=2)",
+    ] {
+        let sql = format!("SELECT {expr} OVER (ORDER BY id) FROM s");
+        assert!(db.query(&sql).is_err(), "{sql}");
+    }
+    assert!(db.query("SELECT lead() OVER () FROM s WHERE id<0").is_err());
+    assert!(disk_rows(&db, "SELECT ntile(0) OVER () FROM s WHERE id<0").is_empty());
+    let stmt = db
+        .prepare("SELECT lead(id,?,99) OVER (ORDER BY id) FROM s ORDER BY id")
+        .unwrap();
+    for (offset, expected) in [
+        (i(0), 1),
+        (i(2), 3),
+        (Value::Real(1.5), 99),
+        (Value::Null, 99),
+        (i(i64::MAX), 99),
+        (i(i64::MIN), 99),
+    ] {
+        let mut cursor = db.query_prepared(&stmt, &[offset]).unwrap();
+        assert_eq!(cursor.next().unwrap().unwrap(), vec![i(expected)]);
+    }
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}

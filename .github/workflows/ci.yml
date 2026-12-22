@@ -33,6 +33,11 @@ jobs:
       - run: cargo test --all-targets
       - run: cargo test --doc
       - run: cargo test --release --all-targets
+      - if: runner.os == 'Linux'
+        name: Compare disk queries with SQLite
+        run: |
+          cargo build --bin rusql
+          python3 -B tests/sqlite_parity.py
       - run: cargo run --example prepared
       - if: runner.os != 'Windows'
         run: cargo run --example bench_scale -- 4096 512 256 8

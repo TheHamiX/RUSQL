@@ -1686,37 +1686,11 @@ fn select_rows(context: &Context<'_>, select: &Select, bindings: &Bindings<'_>) 
                 bindings.step(1)?;
                 let row = row?;
                 let scope = crate::exec::scope_from_row(&names, &row);
-                let partition = window
-                    .partition_by
-                    .iter()
-                    .map(|e| eval_expr_bound(e, &scope, None, bindings))
-                    .collect::<Result<Vec<_>>>()?;
-                let order = window
-                    .order_by
-                    .iter()
-                    .map(|o| eval_expr_bound(&o.expr, &scope, None, bindings))
-                    .collect::<Result<Vec<_>>>()?;
-                let args = if matches!(window.args.as_slice(), [Expr::Star]) {
-                    Vec::new()
-                } else {
-                    window
-                        .args
-                        .iter()
-                        .map(|e| eval_expr_bound(e, &scope, None, bindings))
-                        .collect::<Result<Vec<_>>>()?
-                };
-                let included = match window.filter.as_deref() {
-                    Some(filter) => sql_truthy(&eval_expr_bound(filter, &scope, None, bindings)?)?,
-                    None => true,
-                };
-                inputs.push(crate::eval::WindowInput {
-                    partition,
-                    order,
-                    args,
-                    included,
-                });
+                inputs.push(crate::eval::WindowInput::evaluate(
+                    window, &scope, bindings,
+                )?);
             }
-            columns.push(crate::eval::window_column(window, &inputs)?);
+            columns.push(crate::eval::window_column(window, &inputs, bindings)?);
         }
         let mut extended = builder(context.config, bindings)?;
         for (index, row) in filtered.iter()?.enumerate() {
