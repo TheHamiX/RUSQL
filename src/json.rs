@@ -583,11 +583,8 @@ fn parse_path(text: &str) -> std::result::Result<Vec<PathStep>, ()> {
                                 'u' => {
                                     let mut value = 0u32;
                                     for _ in 0..4 {
-                                        let digit = text
-                                            .get(index..)?
-                                            .chars()
-                                            .next()?
-                                            .to_digit(16)?;
+                                        let digit =
+                                            text.get(index..)?.chars().next()?.to_digit(16)?;
                                         index += 1;
                                         value = value * 16 + digit;
                                     }
