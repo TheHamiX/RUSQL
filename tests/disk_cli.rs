@@ -60,6 +60,33 @@ mod persistence {
     }
 
     #[test]
+    fn small_queries_need_no_scratch_and_overflow_spills_in_order() {
+        let temp = Temp::new();
+        let mut db = Database::open(temp.file()).unwrap();
+        db.execute_sql("CREATE TABLE t(k INT PRIMARY KEY); INSERT INTO t VALUES(3),(1),(2)")
+            .unwrap();
+        drop(db);
+        let query = |budget: &str, scratch: &std::path::Path| {
+            command()
+                .arg(temp.file())
+                .args(["--sort-bytes", budget, "-e", "SELECT k FROM t ORDER BY k"])
+                .env("RUSQL_TEMP_DIR", scratch)
+                .output()
+                .unwrap()
+        };
+        let missing = temp.0.join("missing");
+        let small = query("4096", &missing);
+        assert!(small.status.success(), "{small:?}");
+        assert!(String::from_utf8_lossy(&small.stdout).contains("1\n2\n3"));
+        assert!(!query("128", &missing).status.success());
+        let scratch = temp.scratch();
+        let spilled = query("128", &scratch);
+        assert!(spilled.status.success(), "{spilled:?}");
+        assert_eq!(small.stdout, spilled.stdout);
+        assert_eq!(std::fs::read_dir(scratch).unwrap().count(), 0);
+    }
+
+    #[test]
     fn stdin_atomic_deferred_foreign_keys_and_checkpoint_reopen() {
         let temp = Temp::new();
         let scratch = temp.scratch();

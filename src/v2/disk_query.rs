@@ -1,8 +1,10 @@
 //! Full read dialect over schema-only catalogs and restartable disk row scans.
-//! Every cardinality-dependent relation lives in spill files; only a source row,
-//! one group accumulator, and the external sort's configured buffers are owned.
+//! Small intermediate relations use bounded buffers and spill on overflow.
 use super::plan::{self, AccessPlan};
-use super::spill::{Config, Relation, RelationBuilder};
+use super::spill::{
+    buffered::{Relation, RelationBuilder},
+    Config,
+};
 use crate::ast::{
     BinaryOp, Collation, CommonTableExpr, CompoundOperator, CompoundSelect, Expr, JoinKind, Select,
     Statement,
@@ -147,7 +149,12 @@ pub(crate) fn access_rows<'a>(
 /// A completed disk relation. Iteration and clones retain its scratch files.
 pub struct DiskQuery {
     pub columns: Vec<String>,
-    pub rows: Relation,
+    pub rows: super::spill::Relation,
+}
+
+pub(crate) struct Output {
+    pub(crate) columns: Vec<String>,
+    pub(crate) rows: Relation,
 }
 
 /// Prepare and execute a single parameterized read without collecting its rows.
@@ -168,7 +175,11 @@ pub fn query(
         bindings: &positional,
         control: &control,
     };
-    relation(source, &prepared.inner.statement, &bindings, limits, config)
+    let output = relation(source, &prepared.inner.statement, &bindings, limits, config)?;
+    Ok(DiskQuery {
+        columns: output.columns,
+        rows: output.rows.into_file(config)?,
+    })
 }
 
 struct Local {
@@ -315,7 +326,7 @@ pub(crate) fn relation(
     bindings: &Bindings<'_>,
     limits: QueryLimits,
     config: Config,
-) -> Result<DiskQuery> {
+) -> Result<Output> {
     if !crate::query::is_read(statement) {
         return Err(Error::new("disk query requires a read statement"));
     }
@@ -742,7 +753,7 @@ fn relation_difference(
     }
     out.finish()
 }
-fn run(context: &Context<'_>, statement: &Statement, bindings: &Bindings<'_>) -> Result<DiskQuery> {
+fn run(context: &Context<'_>, statement: &Statement, bindings: &Bindings<'_>) -> Result<Output> {
     bindings.step(1)?;
     match statement {
         Statement::Select(select) => select_rows(context, select, bindings),
@@ -765,7 +776,7 @@ fn run(context: &Context<'_>, statement: &Statement, bindings: &Bindings<'_>) ->
                 bindings.step(1)?;
                 out.push(row)?;
             }
-            Ok(DiskQuery {
+            Ok(Output {
                 columns,
                 rows: out.finish()?,
             })
@@ -791,7 +802,7 @@ fn run(context: &Context<'_>, statement: &Statement, bindings: &Bindings<'_>) ->
                 bindings.step(1)?;
                 out.push(row)?;
             }
-            Ok(DiskQuery {
+            Ok(Output {
                 columns,
                 rows: out.finish()?,
             })
@@ -818,7 +829,7 @@ fn values_rows(
     limit: &Option<Expr>,
     offset: &Option<Expr>,
     bindings: &Bindings<'_>,
-) -> Result<DiskQuery> {
+) -> Result<Output> {
     let columns = crate::exec::values_schema(values, bindings)?;
     let names: Names = columns
         .iter()
@@ -895,7 +906,7 @@ fn values_rows(
         bindings.step(1)?;
         result.push(&row)?;
     }
-    Ok(DiskQuery {
+    Ok(Output {
         columns,
         rows: result.finish()?,
     })
@@ -1553,11 +1564,7 @@ impl Group<'_> {
     }
 }
 
-fn select_rows(
-    context: &Context<'_>,
-    select: &Select,
-    bindings: &Bindings<'_>,
-) -> Result<DiskQuery> {
+fn select_rows(context: &Context<'_>, select: &Select, bindings: &Bindings<'_>) -> Result<Output> {
     let mut plan = crate::exec::plan_select(context.source.catalog(), select, bindings)?;
     let binding = crate::validate::source_scope(context.source.catalog(), &select.from, bindings)?;
     let (source, mut names) = source(context, select, bindings)?;
@@ -1836,7 +1843,7 @@ fn select_rows(
         let record = record?;
         result.push(&record[1..1 + width])?;
     }
-    Ok(DiskQuery {
+    Ok(Output {
         columns: plan.names,
         rows: result.finish()?,
     })
@@ -1846,7 +1853,7 @@ fn compound(
     context: &Context<'_>,
     query: &CompoundSelect,
     bindings: &Bindings<'_>,
-) -> Result<DiskQuery> {
+) -> Result<Output> {
     let offset = query
         .offset
         .as_ref()
@@ -1973,7 +1980,7 @@ fn compound(
         bindings.step(1)?;
         result.push(&row?)?;
     }
-    Ok(DiskQuery {
+    Ok(Output {
         columns,
         rows: result.finish()?,
     })

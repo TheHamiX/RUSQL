@@ -3,7 +3,7 @@ use super::{
     codec,
     disk_query::{self, DiskRead},
     disk_store::{DiskSnapshot, DiskStore, DiskTxn},
-    spill::{Config, RelationBuilder},
+    spill::{buffered::RelationBuilder, Config},
     write_batch::{Identity, State},
     ColumnId, CommitReceipt, Error, ErrorKind, Options, Result, RowId, TableId, WriteBatch,
 };
@@ -761,7 +761,7 @@ impl DiskRead for Snapshot {
 }
 pub struct Cursor {
     columns: Vec<String>,
-    rows: super::spill::RowIter,
+    rows: super::spill::buffered::RowIter,
     cancellation: crate::CancellationToken,
     done: bool,
 }
@@ -3034,7 +3034,7 @@ fn create_table_as_disk(
     if !crate::query::is_read(query) {
         return Err(sql_error("CREATE TABLE AS requires a read query"));
     }
-    let disk_query::DiskQuery {
+    let disk_query::Output {
         columns,
         rows: relation_rows,
     } = disk_query::relation(before, query, b, options.query_limits, spill)?;

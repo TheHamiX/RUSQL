@@ -14,6 +14,9 @@ use std::sync::Arc;
 const MAGIC: &[u8; 8] = b"RSPILL1\0";
 const LEVELS: usize = 64;
 
+#[path = "buffered.rs"]
+pub(crate) mod buffered;
+
 /// `run_bytes` limits the sort run buffer, not the relation's disk size.
 /// A row larger than this buffer forms a singleton run. `max_row_bytes` bounds
 /// encoded and decoded rows separately. Decoding needs at most one such encoded
