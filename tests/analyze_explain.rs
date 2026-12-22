@@ -359,6 +359,7 @@ fn plans_match_across_engines_before_and_after_analyze() {
         ["SEARCH r USING INDEX ix_ab (a=? AND b>?)"]
     );
 
+    let explain_query = "SELECT * FROM t WHERE a = 1 AND b = 1";
     legacy::tag(&mut legacy, "ANALYZE");
     resident::tag(&mut resident, "ANALYZE");
     disk::tag(&mut disk, "ANALYZE");
