@@ -21,4 +21,5 @@ jobs:
             git push
           fi
       - run: cargo check --all-targets --message-format short
+      - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test --test pragmas --test step3 --test step6 -- --nocapture
