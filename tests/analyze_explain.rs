@@ -57,19 +57,11 @@ macro_rules! engine_helpers {
                 )
             }
             pub fn explain(db: &mut $db, sql: &str) -> Vec<Vec<Value>> {
-                let (columns, rows) = last_select(db.execute_sql(&format!("EXPLAIN {sql}")).unwrap());
+                let (columns, rows) =
+                    last_select(db.execute_sql(&format!("EXPLAIN {sql}")).unwrap());
                 assert_eq!(
                     columns,
-                    [
-                        "addr",
-                        "opcode",
-                        "p1",
-                        "p2",
-                        "p3",
-                        "p4",
-                        "p5",
-                        "comment"
-                    ]
+                    ["addr", "opcode", "p1", "p2", "p3", "p4", "p5", "comment"]
                 );
                 rows
             }
@@ -102,8 +94,10 @@ macro_rules! engine_setup {
             )
             .unwrap();
             for n in 1..=20 {
-                db.execute_sql(&format!("INSERT INTO t VALUES({n}, 1)")).unwrap();
-                db.execute_sql(&format!("INSERT INTO r VALUES({n}, {n})")).unwrap();
+                db.execute_sql(&format!("INSERT INTO t VALUES({n}, 1)"))
+                    .unwrap();
+                db.execute_sql(&format!("INSERT INTO r VALUES({n}, {n})"))
+                    .unwrap();
             }
         }
     };
@@ -151,20 +145,14 @@ fn explain_plans_cover_searches_ranges_scans_and_dml_without_executing() {
         ["SEARCH t USING INDEX ix_a (a=?)"]
     );
     assert_eq!(
-        legacy::query_plan(
-            &mut db,
-            "DELETE FROM t WHERE a = 1 AND b > 2"
-        ),
+        legacy::query_plan(&mut db, "DELETE FROM t WHERE a = 1 AND b > 2"),
         ["SEARCH t USING INDEX ix_ab (a=? AND b>?)"]
     );
     assert_eq!(
         legacy::query_plan(&mut db, "INSERT INTO t VALUES(1, 2, 'x')"),
         ["INSERT INTO t"]
     );
-    assert_eq!(
-        legacy::query_plan(&mut db, "ANALYZE t"),
-        ["ANALYZE t"]
-    );
+    assert_eq!(legacy::query_plan(&mut db, "ANALYZE t"), ["ANALYZE t"]);
 
     let rows = legacy::explain(&mut db, "INSERT INTO t VALUES(1, 2, 'x')");
     assert_eq!(rows[0][1], Value::Text("Init".into()));
@@ -184,10 +172,9 @@ fn explain_plans_cover_searches_ranges_scans_and_dml_without_executing() {
             && row[7] == Value::Text("SEARCH t USING INDEX ix_a (a=?)".into())
     }));
     let rows = legacy::explain(&mut db, "SELECT * FROM t");
-    assert!(rows
-        .iter()
-        .any(|row| row[1] == Value::Text("Rewind".into())
-            && row[7] == Value::Text("SCAN t".into())));
+    assert!(rows.iter().any(
+        |row| row[1] == Value::Text("Rewind".into()) && row[7] == Value::Text("SCAN t".into())
+    ));
     assert_eq!(rows.last().unwrap()[1], Value::Text("Halt".into()));
 
     assert!(rusql::parser::parse_statements("EXPLAIN EXPLAIN SELECT 1").is_err());
@@ -352,7 +339,11 @@ fn plans_match_across_engines_before_and_after_analyze() {
     ];
     for query in queries {
         let expected = legacy::query_plan(&mut legacy, query);
-        assert_eq!(expected, resident::query_plan(&mut resident, query), "{query}");
+        assert_eq!(
+            expected,
+            resident::query_plan(&mut resident, query),
+            "{query}"
+        );
         assert_eq!(expected, disk::query_plan(&mut disk, query), "{query}");
     }
     assert_eq!(
@@ -373,7 +364,11 @@ fn plans_match_across_engines_before_and_after_analyze() {
     disk::tag(&mut disk, "ANALYZE");
     for query in queries {
         let expected = legacy::query_plan(&mut legacy, query);
-        assert_eq!(expected, resident::query_plan(&mut resident, query), "{query}");
+        assert_eq!(
+            expected,
+            resident::query_plan(&mut resident, query),
+            "{query}"
+        );
         assert_eq!(expected, disk::query_plan(&mut disk, query), "{query}");
     }
     assert_eq!(
@@ -385,7 +380,10 @@ fn plans_match_across_engines_before_and_after_analyze() {
         ["SCAN t"]
     );
     assert_eq!(
-        legacy::query_plan(&mut legacy, "SELECT * FROM r WHERE a = 1 AND b BETWEEN 3 AND 9"),
+        legacy::query_plan(
+            &mut legacy,
+            "SELECT * FROM r WHERE a = 1 AND b BETWEEN 3 AND 9"
+        ),
         ["SEARCH r USING INDEX ix_ab (a=? AND b>=? AND b<=?)"]
     );
 }
