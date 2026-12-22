@@ -795,3 +795,43 @@ fn collated_and_partial_schema_dump_restore_roundtrip() {
         .execute_sql("INSERT INTO t VALUES ('alpha',0)")
         .is_ok());
 }
+
+#[test]
+fn competing_partial_and_full_indexes_follow_the_selected_predicate_for_reads_and_writes() {
+    for (engine, mut db) in engines() {
+        db.exec("CREATE TABLE t(id INT PRIMARY KEY, n INT, active INT, msg TEXT); CREATE INDEX a_partial ON t(n) WHERE active=1; CREATE INDEX z_full ON t(n); INSERT INTO t VALUES(1,7,1,'a'),(2,7,0,'b'),(3,8,0,'c'),(4,9,1,'d'); CREATE TABLE u(id INT); INSERT INTO u VALUES(7),(8)").unwrap();
+        for sql in [
+            "SELECT id FROM t WHERE n=7 ORDER BY id",
+            "SELECT id FROM t WHERE n>=7 AND n<8 ORDER BY id",
+            "SELECT id FROM t WHERE n=7 OR id=1 ORDER BY id",
+        ] {
+            assert_eq!(
+                db.rows(sql),
+                vec![vec![i(1)], vec![i(2)]],
+                "{engine}: {sql}"
+            );
+        }
+        assert_eq!(
+            db.rows("SELECT t.id FROM u JOIN t ON u.id=t.n ORDER BY t.id"),
+            vec![vec![i(1)], vec![i(2)], vec![i(3)]],
+            "{engine}"
+        );
+        assert_eq!(
+            db.rows("SELECT id FROM t WHERE n=7 AND active=1"),
+            vec![vec![i(1)]],
+            "{engine}"
+        );
+        db.exec("UPDATE t SET msg='hit' WHERE n=7; DELETE FROM t WHERE n>=8")
+            .unwrap();
+        assert_eq!(
+            db.rows("SELECT id FROM t WHERE msg='hit' ORDER BY id"),
+            vec![vec![i(1)], vec![i(2)]],
+            "{engine}"
+        );
+        assert_eq!(
+            db.rows("SELECT count(*) FROM t"),
+            vec![vec![i(2)]],
+            "{engine}"
+        );
+    }
+}

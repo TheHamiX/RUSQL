@@ -3839,8 +3839,12 @@ fn positions_for_plan(
 ) -> Option<Vec<usize>> {
     match plan {
         crate::v2::plan::AccessPlan::Scan => None,
-        crate::v2::plan::AccessPlan::Probe { columns, key } => {
-            for index in table.indexes.values() {
+        crate::v2::plan::AccessPlan::Probe {
+            position,
+            columns,
+            key,
+        } => {
+            if let Some(index) = table.indexes.values().nth(*position) {
                 if index.columns.len() >= columns.len()
                     && index.columns[..columns.len()]
                         .iter()
@@ -3857,13 +3861,14 @@ fn positions_for_plan(
             None
         }
         crate::v2::plan::AccessPlan::Range {
+            position,
             columns,
             key,
             range_column,
             lower,
             upper,
         } => {
-            for index in table.indexes.values() {
+            if let Some(index) = table.indexes.values().nth(*position) {
                 if index.columns.len() > columns.len()
                     && index.columns[..columns.len()]
                         .iter()

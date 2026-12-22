@@ -49,6 +49,31 @@ pub trait DiskRead {
     ) -> Result<Option<RowScan<'_>>> {
         Ok(None)
     }
+    /// Probe the precise index ordinal selected from the statement catalog.
+    /// Implementations with a single access path per column can use the default.
+    fn planned_probe(
+        &self,
+        _position: Option<usize>,
+        table: &str,
+        columns: &[String],
+        key: &[Value],
+    ) -> Result<Option<RowScan<'_>>> {
+        self.probe(table, columns, key)
+    }
+    /// Range counterpart of planned_probe. None denotes an unplanned request.
+    #[allow(clippy::too_many_arguments)]
+    fn planned_range_probe(
+        &self,
+        _position: Option<usize>,
+        table: &str,
+        columns: &[String],
+        key: &[Value],
+        range_column: &str,
+        lower: Option<&(Value, bool)>,
+        upper: Option<&(Value, bool)>,
+    ) -> Result<Option<RowScan<'_>>> {
+        self.range_probe(table, columns, key, range_column, lower, upper)
+    }
     /// Optional covering equality probe: the same rows as `probe`, built only
     /// from index key entries when the index covers the needed columns.
     fn covering_probe(
@@ -85,17 +110,23 @@ pub(crate) fn access_rows<'a>(
 ) -> Result<RowScan<'a>> {
     match plan {
         AccessPlan::Scan => source.scan(table),
-        AccessPlan::Probe { columns, key } => match source.probe(table, columns, key)? {
+        AccessPlan::Probe {
+            position,
+            columns,
+            key,
+        } => match source.planned_probe(Some(*position), table, columns, key)? {
             Some(rows) => Ok(rows),
             None => source.scan(table),
         },
         AccessPlan::Range {
+            position,
             columns,
             key,
             range_column,
             lower,
             upper,
-        } => match source.range_probe(
+        } => match source.planned_range_probe(
+            Some(*position),
             table,
             columns,
             key,
@@ -110,19 +141,23 @@ pub(crate) fn access_rows<'a>(
             let mut merged: BTreeMap<u64, Row> = BTreeMap::new();
             for branch in branches {
                 let rows = match branch {
-                    AccessPlan::Probe { columns, key } => {
-                        match source.probe(table, columns, key)? {
-                            Some(rows) => rows,
-                            None => return source.scan(table),
-                        }
-                    }
+                    AccessPlan::Probe {
+                        position,
+                        columns,
+                        key,
+                    } => match source.planned_probe(Some(*position), table, columns, key)? {
+                        Some(rows) => rows,
+                        None => return source.scan(table),
+                    },
                     AccessPlan::Range {
+                        position,
                         columns,
                         key,
                         range_column,
                         lower,
                         upper,
-                    } => match source.range_probe(
+                    } => match source.planned_range_probe(
+                        Some(*position),
                         table,
                         columns,
                         key,
@@ -995,7 +1030,7 @@ fn source(
                 .map(|required| required.iter().cloned().collect())
                 .unwrap_or_default();
             match &choice.plan {
-                AccessPlan::Probe { columns, key } => {
+                AccessPlan::Probe { columns, key, .. } => {
                     match context
                         .source
                         .covering_probe(&from.name, columns, &required, key)?
@@ -1005,6 +1040,7 @@ fn source(
                     }
                 }
                 AccessPlan::Range {
+                    position: _,
                     columns,
                     key,
                     range_column,

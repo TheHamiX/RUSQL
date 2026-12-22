@@ -34,11 +34,13 @@ pub(crate) enum AccessPlan {
     Scan,
     /// Equality probe on a leading prefix of an index's columns.
     Probe {
+        position: usize,
         columns: Vec<String>,
         key: Vec<Value>,
     },
     /// Equality on a leading prefix plus bounds on the next index column.
     Range {
+        position: usize,
         columns: Vec<String>,
         key: Vec<Value>,
         range_column: String,
@@ -463,7 +465,7 @@ fn plan_terms(
 ) -> AccessChoice {
     let rows = table_rows(stats);
     let mut best: Option<(f64, AccessPlan, Option<IndexInfo>)> = None;
-    for index in indexes {
+    for (position, index) in indexes.into_iter().enumerate() {
         if index.keys.is_empty() {
             continue;
         }
@@ -493,6 +495,7 @@ fn plan_terms(
                 &mut best,
                 cost,
                 AccessPlan::Probe {
+                    position,
                     columns: index.columns[..prefix].to_vec(),
                     key,
                 },
@@ -505,6 +508,7 @@ fn plan_terms(
                 &mut best,
                 probe_cost(rows, prefix_rows(rows, stats, &index, prefix)),
                 AccessPlan::Probe {
+                    position,
                     columns: index.columns[..prefix].to_vec(),
                     key: key.clone(),
                 },
@@ -533,6 +537,7 @@ fn plan_terms(
                             probe_cost(rows, prefix_rows(rows, stats, &index, prefix + 1))
                         };
                         branches.push(AccessPlan::Probe {
+                            position,
                             columns: branch_columns.clone(),
                             key: branch_key,
                         });
@@ -552,6 +557,7 @@ fn plan_terms(
                             &mut best,
                             range_cost(rows, prefix_rows(rows, stats, &index, prefix)),
                             AccessPlan::Range {
+                                position,
                                 columns: index.columns[..prefix].to_vec(),
                                 key: key.clone(),
                                 range_column: index.columns[prefix].clone(),
@@ -577,6 +583,7 @@ fn plan_terms(
                     &mut best,
                     range_cost(rows, prefix_rows(rows, stats, &index, prefix)),
                     AccessPlan::Range {
+                        position,
                         columns: index.columns[..prefix].to_vec(),
                         key,
                         range_column: index.columns[prefix].clone(),
@@ -954,6 +961,7 @@ mod tests {
         assert_eq!(
             plan(&catalog, "a = 1 AND b = 2"),
             AccessPlan::Probe {
+                position: 0,
                 columns: vec!["a".into(), "b".into()],
                 key: vec![Value::Integer(1), Value::Integer(2)],
             }
@@ -961,6 +969,7 @@ mod tests {
         assert_eq!(
             plan(&catalog, "a = 1 AND b > 2"),
             AccessPlan::Range {
+                position: 0,
                 columns: vec!["a".into()],
                 key: vec![Value::Integer(1)],
                 range_column: "b".into(),
@@ -976,6 +985,7 @@ mod tests {
         assert_eq!(
             plan(&catalog, "c = 'x'"),
             AccessPlan::Probe {
+                position: 1,
                 columns: vec!["c".into()],
                 key: vec![Value::Text("x".into())],
             }
@@ -985,10 +995,12 @@ mod tests {
             AccessPlan::Union {
                 branches: vec![
                     AccessPlan::Probe {
+                        position: 0,
                         columns: vec!["a".into()],
                         key: vec![Value::Integer(1)],
                     },
                     AccessPlan::Probe {
+                        position: 0,
                         columns: vec!["a".into()],
                         key: vec![Value::Integer(2)],
                     },
@@ -1000,10 +1012,12 @@ mod tests {
             AccessPlan::Union {
                 branches: vec![
                     AccessPlan::Probe {
+                        position: 0,
                         columns: vec!["a".into()],
                         key: vec![Value::Integer(1)],
                     },
                     AccessPlan::Probe {
+                        position: 1,
                         columns: vec!["c".into()],
                         key: vec![Value::Text("x".into())],
                     },
@@ -1049,6 +1063,7 @@ mod tests {
         assert_eq!(
             plan("name = 'A'"),
             AccessPlan::Probe {
+                position: 2,
                 columns: vec!["name".into()],
                 key: vec![Value::Text("a".into())],
             }
@@ -1061,6 +1076,7 @@ mod tests {
         assert_eq!(
             plan("name = 'a' COLLATE NOCASE"),
             AccessPlan::Probe {
+                position: 2,
                 columns: vec!["name".into()],
                 key: vec![Value::Text("a".into())],
             }
@@ -1068,6 +1084,7 @@ mod tests {
         assert_eq!(
             plan("lower(name) = 'A'"),
             AccessPlan::Probe {
+                position: 1,
                 columns: vec!["lower(\"name\")".into()],
                 key: vec![Value::Text("A".into())],
             }
@@ -1080,6 +1097,7 @@ mod tests {
         assert_eq!(
             plan("v > 0"),
             AccessPlan::Range {
+                position: 3,
                 columns: Vec::new(),
                 key: Vec::new(),
                 range_column: "v".into(),
@@ -1095,6 +1113,7 @@ mod tests {
         assert_eq!(
             plan("v > 0 AND v = 5"),
             AccessPlan::Probe {
+                position: 3,
                 columns: vec!["v".into()],
                 key: vec![Value::Integer(5)],
             }
@@ -1102,6 +1121,7 @@ mod tests {
         assert_eq!(
             plan("v > 0 AND v + 1 >= 10"),
             AccessPlan::Range {
+                position: 0,
                 columns: Vec::new(),
                 key: Vec::new(),
                 range_column: "\"v\" + 1".into(),
@@ -1137,6 +1157,7 @@ mod tests {
                 &bindings,
             ),
             AccessPlan::Probe {
+                position: 0,
                 columns: vec!["id".into()],
                 key: vec![Value::Integer(7)],
             }

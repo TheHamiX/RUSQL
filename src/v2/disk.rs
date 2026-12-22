@@ -578,6 +578,25 @@ impl Snapshot {
     }
 }
 
+// Plain-column requests (e.g. joins) have no predicate proving that a
+// partial index covers the probe. Planned reads carry the exact ordinal.
+fn selected_index(
+    planned: Option<usize>,
+    ordinal: usize,
+    candidate: &super::plan::IndexInfo,
+) -> bool {
+    match planned {
+        Some(position) => position == ordinal,
+        None => {
+            candidate.where_clause.is_none()
+                && candidate.keys.iter().all(|key| {
+                    key.collation.is_binary()
+                        && matches!(key.expr, Expr::Column { table: None, .. })
+                })
+        }
+    }
+}
+
 impl DiskRead for Snapshot {
     fn covering_probe(
         &self,
@@ -614,6 +633,15 @@ impl DiskRead for Snapshot {
         columns: &[String],
         wanted: &[Value],
     ) -> crate::Result<Option<disk_query::RowScan<'_>>> {
+        self.planned_probe(None, name, columns, wanted)
+    }
+    fn planned_probe(
+        &self,
+        position: Option<usize>,
+        name: &str,
+        columns: &[String],
+        wanted: &[Value],
+    ) -> crate::Result<Option<disk_query::RowScan<'_>>> {
         if self.temp_table(name).is_some()
             || (name.contains('.') && Catalog::main_qualified(name).is_none())
             || columns.len() != wanted.len()
@@ -630,16 +658,19 @@ impl DiskRead for Snapshot {
             // upgrade on first write.
             return Ok(None);
         }
-        let Some((index, candidate)) = definitions.iter().enumerate().find(|(_, candidate)| {
-            candidate.columns.len() >= columns.len()
-                && (!old_hash || candidate.columns.len() == columns.len())
-                && candidate.columns.len() == candidate.keys.len()
-                && candidate
-                    .columns
-                    .iter()
-                    .zip(columns)
-                    .all(|(a, b)| a.eq_ignore_ascii_case(b))
-        }) else {
+        let Some((index, candidate)) =
+            definitions.iter().enumerate().find(|(ordinal, candidate)| {
+                selected_index(position, *ordinal, candidate)
+                    && candidate.columns.len() >= columns.len()
+                    && (!old_hash || candidate.columns.len() == columns.len())
+                    && candidate.columns.len() == candidate.keys.len()
+                    && candidate
+                        .columns
+                        .iter()
+                        .zip(columns)
+                        .all(|(a, b)| a.eq_ignore_ascii_case(b))
+            })
+        else {
             return Ok(None);
         };
         let tid = table_id(&self.state, &lookup)?;
@@ -689,6 +720,19 @@ impl DiskRead for Snapshot {
         lower: Option<&(Value, bool)>,
         upper: Option<&(Value, bool)>,
     ) -> crate::Result<Option<disk_query::RowScan<'_>>> {
+        self.planned_range_probe(None, name, columns, wanted, range_column, lower, upper)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn planned_range_probe(
+        &self,
+        position: Option<usize>,
+        name: &str,
+        columns: &[String],
+        wanted: &[Value],
+        range_column: &str,
+        lower: Option<&(Value, bool)>,
+        upper: Option<&(Value, bool)>,
+    ) -> crate::Result<Option<disk_query::RowScan<'_>>> {
         if self.temp_table(name).is_some()
             || (name.contains('.') && Catalog::main_qualified(name).is_none())
             || columns.len() != wanted.len()
@@ -707,15 +751,18 @@ impl DiskRead for Snapshot {
         let lookup = Self::main_name(name);
         let table = self.state.catalog.get_table(name)?;
         let definitions = super::plan::index_definitions(&self.state.catalog, table);
-        let Some((index, candidate)) = definitions.iter().enumerate().find(|(_, candidate)| {
-            candidate.columns.len() > columns.len()
-                && candidate.columns.len() == candidate.keys.len()
-                && candidate.columns[..columns.len()]
-                    .iter()
-                    .zip(columns)
-                    .all(|(a, b)| a.eq_ignore_ascii_case(b))
-                && candidate.columns[columns.len()].eq_ignore_ascii_case(range_column)
-        }) else {
+        let Some((index, candidate)) =
+            definitions.iter().enumerate().find(|(ordinal, candidate)| {
+                selected_index(position, *ordinal, candidate)
+                    && candidate.columns.len() > columns.len()
+                    && candidate.columns.len() == candidate.keys.len()
+                    && candidate.columns[..columns.len()]
+                        .iter()
+                        .zip(columns)
+                        .all(|(a, b)| a.eq_ignore_ascii_case(b))
+                    && candidate.columns[columns.len()].eq_ignore_ascii_case(range_column)
+            })
+        else {
             return Ok(None);
         };
         let tid = table_id(&self.state, &lookup)?;
