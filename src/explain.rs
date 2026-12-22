@@ -152,6 +152,7 @@ fn main_table(catalog: &Catalog, table: &Table) -> bool {
     catalog.tables.contains_key(&key) && !catalog.temp.tables.contains_key(&key)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn plan_detail(
     catalog: &Catalog,
     table: &Table,

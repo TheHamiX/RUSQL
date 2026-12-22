@@ -75,7 +75,7 @@ impl TableStats {
                 break;
             }
             let parts: Vec<&str> = line.split('\t').collect();
-            if parts.len() < 4 || parts[0] != "IDX" || (parts.len() - 3) % 2 != 0 {
+            if parts.len() < 4 || parts[0] != "IDX" || !(parts.len() - 3).is_multiple_of(2) {
                 return Err(Error::new("invalid index statistics record"));
             }
             let key = match Value::decode(parts[1])? {
@@ -86,7 +86,7 @@ impl TableStats {
                 .parse()
                 .map_err(|_| Error::new("invalid index statistics entry count"))?;
             let mut prefixes = Vec::with_capacity((parts.len() - 3) / 2);
-            for pair in parts[3..].chunks_exact(2) {
+            for pair in parts[3..].as_chunks::<2>().0 {
                 let present: u64 = pair[0]
                     .parse()
                     .map_err(|_| Error::new("invalid statistics prefix present count"))?;
