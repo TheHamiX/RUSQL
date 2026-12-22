@@ -179,8 +179,8 @@ fn json_scalar_functions_match_between_engines() {
         "SELECT json_patch('{\"a\":1,\"b\":2}','{\"c\":3,\"d\":4}'), json_patch('{\"a\":[1,2],\"b\":2}','{\"a\":9}'), json_patch('{\"a\":1,\"b\":2}','{\"a\":9,\"b\":null,\"c\":8}'), json_patch('{\"a\":{\"x\":1,\"y\":2},\"b\":3}','{\"a\":{\"y\":9},\"c\":8}')",
         "SELECT json_pretty('{\"a\":1,\"b\":[1,2]}')",
         "SELECT json_error_position('{\"x\":35}'), json_error_position('{\"x\":\"}'), json_error_position('{x:35}')",
-        "SELECT json_valid('{\"a\":1}'), json_valid(\"{'a':1}\"), json_valid(\"{'a':1}\",2), json_valid('{a:1,}',2), json_valid('{a:1}',1), json_valid('{}','6')",
-        "SELECT json(\"{'a':1,/*c*/b:[1,2,]}\"), json('{a:.5,b:5.}')",
+        "SELECT json_valid('{\"a\":1}'), json_valid('{''a'':1}'), json_valid('{''a'':1}',2), json_valid('{a:1,}',2), json_valid('{a:1}',1), json_valid('{}','6')",
+        "SELECT json('{''a'':1,/*c*/b:[1,2,]}'), json('{a:.5,b:5.}')",
         "SELECT json_valid(jsonb('{\"a\":1}')), json_valid(jsonb('{\"a\":1}'),8), json_valid(jsonb('{\"a\":1}'),6), json(jsonb('{\"a\":1}')), typeof(jsonb('{\"a\":1}'))",
         "SELECT typeof(jsonb_extract(jsonb('{\"a\":[1,2]}'),'$.a')), json(jsonb_extract(jsonb('{\"a\":[1,2]}'),'$.a')), json_extract(jsonb('{\"a\":2}'),'$.a'), json_type(jsonb('[1]'))",
     ];
@@ -262,14 +262,14 @@ fn json_scalar_functions_match_between_engines() {
     assert_eq!(
         disk_rows(
             &disk,
-            "SELECT json_valid('{\"a\":1}'), json_valid(\"{'a':1}\"), json_valid(\"{'a':1}\",2), json_valid('{a:1,}',2), json_valid('{a:1}',1), json_valid('{}','6')"
+            "SELECT json_valid('{\"a\":1}'), json_valid('{''a'':1}'), json_valid('{''a'':1}',2), json_valid('{a:1,}',2), json_valid('{a:1}',1), json_valid('{}','6')"
         ),
         vec![vec![i(1), i(0), i(1), i(1), i(0), i(1)]]
     );
     assert_eq!(
         disk_rows(
             &disk,
-            "SELECT json(\"{'a':1,/*c*/b:[1,2,]}\"), json('{a:.5,b:5.}')"
+            "SELECT json('{''a'':1,/*c*/b:[1,2,]}'), json('{a:.5,b:5.}')"
         ),
         vec![vec![t("{\"a\":1,\"b\":[1,2]}"), t("{\"a\":0.5,\"b\":5.0}")]]
     );
