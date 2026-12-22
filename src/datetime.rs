@@ -547,19 +547,27 @@ fn timediff(args: &[Value]) -> Result<Value> {
 }
 
 fn format_timediff(a: i64, b: i64) -> String {
-    let sign = if a >= b { '+' } else { '-' };
-    let (earlier, later) = if a >= b { (b, a) } else { (a, b) };
-    let (early_year, early_month, _) = civil_from_days(earlier.div_euclid(MS_DAY));
-    let (late_year, late_month, _) = civil_from_days(later.div_euclid(MS_DAY));
-    let mut months = (late_year - early_year) * 12 + (late_month - early_month);
-    let mut shifted = shift_months(earlier, months, false).unwrap_or(earlier);
-    let mut guard = 0;
-    while shifted > later && months > 0 && guard < 120_000 {
-        months -= 1;
-        shifted = shift_months(earlier, months, false).unwrap_or(earlier);
-        guard += 1;
-    }
-    let remaining = later.saturating_sub(shifted);
+    let (sign, months, remaining) = if a >= b {
+        let (ay, am, _) = civil_from_days(a.div_euclid(MS_DAY));
+        let (by, bm, _) = civil_from_days(b.div_euclid(MS_DAY));
+        let mut months = (ay - by) * 12 + (am - bm);
+        let mut shifted = shift_months(b, months, false).unwrap_or(b);
+        while shifted > a && months > 0 {
+            months -= 1;
+            shifted = shift_months(b, months, false).unwrap_or(b);
+        }
+        ('+', months, a.saturating_sub(shifted))
+    } else {
+        let (ay, am, _) = civil_from_days(a.div_euclid(MS_DAY));
+        let (by, bm, _) = civil_from_days(b.div_euclid(MS_DAY));
+        let mut months = (by - ay) * 12 + (bm - am);
+        let mut shifted = shift_months(b, -months, false).unwrap_or(b);
+        while shifted < a && months > 0 {
+            months -= 1;
+            shifted = shift_months(b, -months, false).unwrap_or(b);
+        }
+        ('-', months, shifted.saturating_sub(a))
+    };
     let days = remaining / MS_DAY;
     let clock = remaining % MS_DAY;
     let hours = clock / MS_HOUR;

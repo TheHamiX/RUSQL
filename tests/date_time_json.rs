@@ -125,6 +125,16 @@ fn date_and_time_functions_match_between_engines() {
     assert_eq!(
         disk_rows(
             &disk,
+            "SELECT datetime('2023-03-03', timediff('2023-01-31','2023-03-03')), timediff('2023-01-31','2023-03-03')"
+        ),
+        vec![vec![
+            t("2023-01-31 00:00:00"),
+            t("-0000-01-03 00:00:00.000"),
+        ]]
+    );
+    assert_eq!(
+        disk_rows(
+            &disk,
             "SELECT strftime('%V-%G-%g','2021-01-01'), strftime('%U|%W','2000-01-03'), strftime('%U|%W','2000-01-01')"
         ),
         vec![vec![t("53-2020-20"), t("01|01"), t("00|00")]]
