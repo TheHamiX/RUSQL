@@ -17,7 +17,9 @@ cargo run --release --bin rusql-v2 -- app.disk -e "SELECT COUNT(*) FROM projects
 The enhanced dialect includes joins, aggregates, GROUP BY/HAVING, DISTINCT,
 ORDER BY, compounds (UNION, UNION ALL, INTERSECT, EXCEPT), recursive and
 nonrecursive CTEs, window functions (ROW_NUMBER, RANK, DENSE_RANK and
-COUNT/SUM/AVG/MIN/MAX with PARTITION BY and ORDER BY), nonlateral derived
+COUNT/SUM/AVG/MIN/MAX with PARTITION BY, ORDER BY, ROWS/RANGE/GROUPS frames,
+EXCLUDE/filtering and aggregate FILTER clauses), date/time and JSON scalar
+functions, nonlateral derived
 sources, correlated subqueries, constrained DML, savepoints and supported ALTER
 operations. SQL binding and
 scalar semantics are shared with the reference engine. Temporary disk

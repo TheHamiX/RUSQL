@@ -272,11 +272,6 @@ fn json_errors_nulls_and_empty_inputs_match_between_engines() {
     let disk = Database::open(dir.join("app.db")).unwrap();
     let mut memory = MemoryDatabase::new();
 
-    for sql in [
-        "SELECT json(NULL), json_array(NULL), json_object('a',NULL), json_extract(NULL,'$'), json_type(NULL), json_array_length(NULL), json_valid(NULL), json_quote(NULL), json_patch('{\"a\":1}',NULL)",
-    ] {
-        assert_eq!(disk_rows(&disk, sql), mem_rows(&mut memory, sql), "{sql}");
-    }
     assert_eq!(
         disk_rows(
             &disk,

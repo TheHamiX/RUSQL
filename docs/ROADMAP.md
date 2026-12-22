@@ -6,8 +6,8 @@ have explicit MemoryDatabase names for reference testing. [DISK.md](DISK.md)
 describes the implementation and bounds. `Database::vacuum(DEST)` writes a
 compacted fresh database with only live pages; Windows builds now compile for
 the disk engine, with file-sync durability instead of directory fsync.
-See the 0.5.0 section of [CHANGELOG.md](../CHANGELOG.md) for the latest
-additions and their limits.
+See the Unreleased and 0.5.0 sections of [CHANGELOG.md](../CHANGELOG.md) for
+the latest additions and their limits.
 
 ---
 
@@ -54,11 +54,17 @@ engines; column/expression `COLLATE` (BINARY, NOCASE, RTRIM), expression and
 partial indexes with collation-aware planning and migration; and `INSTEAD OF`
 triggers on views in the memory, v2 and disk engines.
 
+Delivered after 0.5.0 (unreleased): GROUPS and EXCLUDE window frames, FILTER
+on aggregates and aggregate window functions, seven date/time scalar functions,
+and text JSON scalar functions with a private RUSQL JSONB envelope.
+
 RUSQL still writes only its own file format and dialect; remaining catch-up is
 behavioral parity, not byte compatibility. Known SQLite gaps that still need
-work: `WITHOUT ROWID` tables,
-`GROUPS`/`EXCLUDE`/`FILTER` window features, more
-window and date/time/JSON functions, PRAGMA setters, `WITHOUT ROWID`/virtual-table
+work: `WITHOUT ROWID` tables, remaining built-in window functions
+(`percent_rank`, `cume_dist`, `ntile`, `lag`, `lead`, `first_value`,
+`last_value`, `nth_value`), JSON `->`/`->>` operators, aggregate/table-valued
+JSON functions, SQLite-native JSONB bytes, timezone-aware `localtime`, PRAGMA
+setters, `WITHOUT ROWID`/virtual-table
 import, interactive CLI mode, CLI `.schema`/`.dump` pattern filters and writing
 SQLite files.
 Further releases may also select persisted planner statistics, full index

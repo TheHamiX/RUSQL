@@ -141,6 +141,24 @@ readers, WAL and page projection have their own documented semantics and limits.
   storage loads. `schema_sql`/`.schema` and `dump_sql`/`.dump` include triggers
   (dumps after table rows), and disk restore parses trigger bodies as one
   statement. No disk format or metadata fields changed.
+- Window frames add `GROUPS` and `EXCLUDE` (`NO OTHERS`, `CURRENT ROW`, `GROUP`,
+  `TIES`) beside `ROWS`/`RANGE` in the memory, v2 and disk engines. Peers use
+  all ORDER BY values and GROUPS offsets count peer groups. `FILTER (WHERE
+  expr)` applies to aggregate calls and aggregate window functions, skipping
+  rows whose predicate is not true; scalar and ranking calls reject FILTER and
+  ranking functions ignore frames. `date`, `time`, `datetime`, `julianday`,
+  `unixepoch`, `strftime` and `timediff` support ISO-8601, Julian and Unix
+  time values plus documented modifiers; invalid values or modifiers yield
+  NULL. JSON scalar functions (`json`, `json_array`, `json_object`,
+  `json_extract`, `json_insert`, `json_replace`, `json_set`,
+  `json_array_insert`, `json_remove`, `json_patch`, `json_pretty`,
+  `json_quote`, `json_type`, `json_valid`, `json_error_position`,
+  `json_array_length` and `jsonb_*` variants) parse RFC-8259/JSON5 input,
+  return SQLite-style values/NULLs and throw errors for malformed JSON,
+  invalid paths and non-JSONB BLOBs. `jsonb_*` return a private RUSQL BLOB
+  envelope; JSON `->`/`->>` operators, JSON aggregates and table-valued JSON
+  functions are not implemented; `localtime`/`utc` assume UTC. No disk format
+  or metadata fields changed.
 
 ## Compatibility and operational limits
 
@@ -161,7 +179,10 @@ gained `alias` and `from` fields; `Catalog` gained a connection-local `temp`
 namespace (`TempCatalog`). `ColumnDef` gained `collation`, `Expr` gained
 `Collate`, `IndexDef` gained `keys`/`where_clause`, and `Statement::CreateIndex`
 gained `keys`/`where_clause` fields. `TriggerTiming` gained `InsteadOf` for view
-triggers, so exhaustive matches need the new arm. Constructing these literals
+triggers, so exhaustive matches need the new arm. `Expr::Function` and
+`WindowExpr` gained a `filter` field, `WindowFrame` gained `exclude`, and
+`WindowFrameUnits` gained `Groups`, so struct literals and exhaustive matches
+need updates. Constructing these literals
 requires the new fields. See the README for supported syntax and API examples.
 
 New saves retain the first RUSQL line and add a version 1 envelope/constraint
@@ -193,7 +214,9 @@ SQLite-style expressions and scalar functions, more read-only pragmas and
 `INSERT OR ...` and `ON CONFLICT` upserts, `CREATE TABLE ... AS SELECT`,
 temporary tables, `UPDATE ... FROM` and `INSTEAD OF` triggers on views,
 including trigger-aware schema and SQL dumps. Existing files remain readable
-and no disk format version changed.
+and no disk format version changed. Unreleased work after 0.5.0 adds GROUPS and
+EXCLUDE window frames, aggregate and window FILTER clauses, and the seven
+date/time plus JSON scalar functions (JSONB uses a private RUSQL BLOB envelope).
 Replication, network server protocols, multiple concurrent writers and full
 SQLite SQL/API/file compatibility remain outside the contract; remaining
 SQLite gaps are listed in [ROADMAP.md](ROADMAP.md). Each new capability keeps

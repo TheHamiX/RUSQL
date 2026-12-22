@@ -214,7 +214,7 @@ fn parse_iso(text: &str) -> Option<i64> {
         if bytes.len() == 10 {
             return days_from_civil(year, month, day).checked_mul(MS_DAY);
         }
-        if !matches!(bytes[10], b' ' | b'T') {
+        if !matches!(bytes[10], b' ' | b'T' | b't') {
             return None;
         }
         let (time, zone) = parse_time_part(&text[11..])?;
