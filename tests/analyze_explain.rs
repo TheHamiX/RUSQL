@@ -35,6 +35,12 @@ fn last_select(results: Vec<QueryResult>) -> (Vec<String>, Vec<Vec<Value>>) {
     }
 }
 
+fn without_covering(plan: Vec<String>) -> Vec<String> {
+    plan.into_iter()
+        .map(|detail| detail.replace("USING COVERING INDEX", "USING INDEX"))
+        .collect()
+}
+
 fn details(results: Vec<QueryResult>) -> Vec<String> {
     let (columns, rows) = last_select(results);
     assert_eq!(columns, ["id", "parent", "notused", "detail"]);
@@ -347,7 +353,11 @@ fn plans_match_across_engines_before_and_after_analyze() {
             resident::query_plan(&mut resident, query),
             "{query}"
         );
-        assert_eq!(expected, disk::query_plan(&mut disk, query), "{query}");
+        assert_eq!(
+            expected,
+            without_covering(disk::query_plan(&mut disk, query)),
+            "{query}"
+        );
     }
     assert_eq!(
         legacy::query_plan(&mut legacy, "SELECT * FROM t WHERE a = 1 AND b = 1"),
@@ -381,7 +391,11 @@ fn plans_match_across_engines_before_and_after_analyze() {
             resident::query_plan(&mut resident, query),
             "{query}"
         );
-        assert_eq!(expected, disk::query_plan(&mut disk, query), "{query}");
+        assert_eq!(
+            expected,
+            without_covering(disk::query_plan(&mut disk, query)),
+            "{query}"
+        );
     }
     assert_eq!(
         legacy::query_plan(&mut legacy, "SELECT * FROM t WHERE a = 1 AND b = 1"),

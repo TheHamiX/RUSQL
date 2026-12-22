@@ -399,6 +399,7 @@ impl Snapshot {
         &'a self,
         name: &str,
         columns: &[String],
+        required: &[String],
         wanted: &[Value],
         range_column: Option<&str>,
         lower: Option<&(Value, bool)>,
@@ -422,52 +423,72 @@ impl Snapshot {
         let lookup = Self::main_name(name);
         let table = self.state.catalog.get_table(name)?;
         let definitions = super::plan::index_definitions(&self.state.catalog, table);
-        let Some((index_number, candidate)) =
-            definitions.iter().enumerate().find(|(_, candidate)| {
-                if candidate.columns.len() != candidate.keys.len() {
-                    return false;
+        let mut selected = None;
+        for (index_number, candidate) in definitions.iter().enumerate() {
+            if candidate.where_clause.is_some()
+                || candidate.columns.len() != candidate.keys.len()
+                || !required.iter().all(|column| {
+                    candidate
+                        .columns
+                        .iter()
+                        .any(|covered| covered.eq_ignore_ascii_case(column))
+                })
+            {
+                continue;
+            }
+            let prefix_matches = match range_column {
+                None => {
+                    candidate.columns.len() >= columns.len()
+                        && candidate.columns[..columns.len()]
+                            .iter()
+                            .zip(columns)
+                            .all(|(a, b)| a.eq_ignore_ascii_case(b))
                 }
-                match range_column {
-                    None => {
-                        candidate.columns.len() >= columns.len()
-                            && candidate.columns[..columns.len()]
-                                .iter()
-                                .zip(columns)
-                                .all(|(a, b)| a.eq_ignore_ascii_case(b))
-                    }
-                    Some(range) => {
-                        candidate.columns.len() > columns.len()
-                            && candidate.columns[..columns.len()]
-                                .iter()
-                                .zip(columns)
-                                .all(|(a, b)| a.eq_ignore_ascii_case(b))
-                            && candidate.columns[columns.len()].eq_ignore_ascii_case(range)
-                    }
+                Some(range) => {
+                    candidate.columns.len() > columns.len()
+                        && candidate.columns[..columns.len()]
+                            .iter()
+                            .zip(columns)
+                            .all(|(a, b)| a.eq_ignore_ascii_case(b))
+                        && candidate.columns[columns.len()].eq_ignore_ascii_case(range)
                 }
-            })
-        else {
+            };
+            if !prefix_matches {
+                continue;
+            }
+            let mut positions = Vec::with_capacity(candidate.keys.len());
+            let mut valid = true;
+            for key in &candidate.keys {
+                if !key.collation.is_binary() {
+                    valid = false;
+                    break;
+                }
+                let Expr::Column { table: None, name } = &key.expr else {
+                    valid = false;
+                    break;
+                };
+                let Some(position) = table.column_index(name) else {
+                    valid = false;
+                    break;
+                };
+                if !table.columns[position]
+                    .collation
+                    .unwrap_or_default()
+                    .is_binary()
+                {
+                    valid = false;
+                    break;
+                }
+                positions.push(position);
+            }
+            if valid {
+                selected = Some((index_number, candidate, positions));
+                break;
+            }
+        }
+        let Some((index_number, candidate, positions)) = selected else {
             return Ok(None);
         };
-        let mut positions = Vec::with_capacity(candidate.keys.len());
-        for key in &candidate.keys {
-            if !key.collation.is_binary() {
-                return Ok(None);
-            }
-            let Expr::Column { table: None, name } = &key.expr else {
-                return Ok(None);
-            };
-            let Some(position) = table.column_index(name) else {
-                return Ok(None);
-            };
-            if !table.columns[position]
-                .collation
-                .unwrap_or_default()
-                .is_binary()
-            {
-                return Ok(None);
-            }
-            positions.push(position);
-        }
         let tid = table_id(&self.state, &lookup)?;
         let short = wanted
             .iter()
@@ -554,20 +575,30 @@ impl DiskRead for Snapshot {
         &self,
         name: &str,
         columns: &[String],
+        required: &[String],
         wanted: &[Value],
     ) -> crate::Result<Option<disk_query::RowScan<'_>>> {
-        self.covering_rows(name, columns, wanted, None, None, None)
+        self.covering_rows(name, columns, required, wanted, None, None, None)
     }
     fn covering_range_probe(
         &self,
         name: &str,
         columns: &[String],
+        required: &[String],
         wanted: &[Value],
         range_column: &str,
         lower: Option<&(Value, bool)>,
         upper: Option<&(Value, bool)>,
     ) -> crate::Result<Option<disk_query::RowScan<'_>>> {
-        self.covering_rows(name, columns, wanted, Some(range_column), lower, upper)
+        self.covering_rows(
+            name,
+            columns,
+            required,
+            wanted,
+            Some(range_column),
+            lower,
+            upper,
+        )
     }
     fn probe(
         &self,

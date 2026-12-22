@@ -873,13 +873,17 @@ pub(crate) fn required_columns_for_covering(
 }
 
 /// Whether a simple BINARY-column index can answer this projection without
-/// reading the table row.
+/// reading the table row. Partial indexes fall back to ordinary probes so the
+/// covering reader never has to re-evaluate their predicate.
 pub(crate) fn covering_index(
     index: &IndexInfo,
     table: &Table,
     required: &BTreeSet<String>,
 ) -> bool {
-    if index.keys.is_empty() || index.keys.len() != index.columns.len() {
+    if index.keys.is_empty()
+        || index.keys.len() != index.columns.len()
+        || index.where_clause.is_some()
+    {
         return false;
     }
     let mut covered = BTreeSet::new();

@@ -53,6 +53,7 @@ pub trait DiskRead {
         &self,
         _table: &str,
         _columns: &[String],
+        _required: &[String],
         _key: &[Value],
     ) -> Result<Option<RowScan<'_>>> {
         Ok(None)
@@ -63,6 +64,7 @@ pub trait DiskRead {
         &self,
         _table: &str,
         _columns: &[String],
+        _required: &[String],
         _key: &[Value],
         _range_column: &str,
         _lower: Option<&(Value, bool)>,
@@ -965,17 +967,28 @@ fn source(
             select.where_clause.as_ref(),
             bindings,
         );
-        let covered = from.joins.is_empty()
-            && plan::required_columns_for_covering(select, table, label).is_some_and(|required| {
-                choice
-                    .index
-                    .as_ref()
-                    .is_some_and(|index| plan::covering_index(index, table, &required))
-            });
+        let required = if from.joins.is_empty() {
+            plan::required_columns_for_covering(select, table, label)
+        } else {
+            None
+        };
+        let covered = required.as_ref().is_some_and(|required| {
+            choice
+                .index
+                .as_ref()
+                .is_some_and(|index| plan::covering_index(index, table, required))
+        });
         if covered {
+            let required: Vec<String> = required
+                .as_ref()
+                .map(|required| required.iter().cloned().collect())
+                .unwrap_or_default();
             match &choice.plan {
                 AccessPlan::Probe { columns, key } => {
-                    match context.source.covering_probe(&from.name, columns, key)? {
+                    match context
+                        .source
+                        .covering_probe(&from.name, columns, &required, key)?
+                    {
                         Some(rows) => rows,
                         None => access_rows(context.source, &from.name, &choice.plan)?,
                     }
@@ -990,6 +1003,7 @@ fn source(
                     match context.source.covering_range_probe(
                         &from.name,
                         columns,
+                        &required,
                         key,
                         range_column,
                         lower.as_ref(),
@@ -1310,6 +1324,92 @@ pub(crate) fn join_equality_pairs(
             .into_iter()
             .any(|child| mentions_right(child, right_label, right_columns))
     }
+    enum ColumnCollation {
+        NotColumn,
+        Collation(Collation),
+        Unresolved,
+    }
+    fn column_collation(
+        expr: &Expr,
+        right_label: &str,
+        right_columns: &[crate::ast::ColumnDef],
+        left_names: &[(Rc<str>, Rc<str>, Collation)],
+    ) -> ColumnCollation {
+        let Expr::Column { table, name } = expr else {
+            return match expr {
+                Expr::Cast { expr, .. } => {
+                    column_collation(expr, right_label, right_columns, left_names)
+                }
+                _ => ColumnCollation::NotColumn,
+            };
+        };
+        match table {
+            Some(label) if label.eq_ignore_ascii_case(right_label) => {
+                match right_columns
+                    .iter()
+                    .find(|column| column.name.eq_ignore_ascii_case(name))
+                {
+                    Some(column) => ColumnCollation::Collation(column.collation.unwrap_or_default()),
+                    None => ColumnCollation::Unresolved,
+                }
+            }
+            Some(label) => {
+                let mut found = None;
+                for (candidate, column, collation) in left_names {
+                    if column.eq_ignore_ascii_case(name)
+                        && crate::eval::table_label_matches(candidate, label)
+                    {
+                        if found.is_some() {
+                            return ColumnCollation::Unresolved;
+                        }
+                        found = Some(*collation);
+                    }
+                }
+                found.map_or(ColumnCollation::Unresolved, ColumnCollation::Collation)
+            }
+            None => {
+                let mut found = None;
+                for (_, column, collation) in left_names {
+                    if column.eq_ignore_ascii_case(name) {
+                        if found.is_some() {
+                            return ColumnCollation::Unresolved;
+                        }
+                        found = Some(*collation);
+                    }
+                }
+                for column in right_columns {
+                    if column.name.eq_ignore_ascii_case(name) {
+                        if found.is_some() {
+                            return ColumnCollation::Unresolved;
+                        }
+                        found = Some(column.collation.unwrap_or_default());
+                    }
+                }
+                found.map_or(ColumnCollation::Unresolved, ColumnCollation::Collation)
+            }
+        }
+    }
+    fn binary_comparison(
+        left: &Expr,
+        right: &Expr,
+        right_label: &str,
+        right_columns: &[crate::ast::ColumnDef],
+        left_names: &[(Rc<str>, Rc<str>, Collation)],
+    ) -> bool {
+        if let Some(collation) = crate::collation::explicit_collation(left)
+            .or_else(|| crate::collation::explicit_collation(right))
+        {
+            return collation.is_binary();
+        }
+        for expr in [left, right] {
+            match column_collation(expr, right_label, right_columns, left_names) {
+                ColumnCollation::Collation(collation) if !collation.is_binary() => return false,
+                ColumnCollation::Unresolved => return false,
+                ColumnCollation::NotColumn | ColumnCollation::Collation(_) => {}
+            }
+        }
+        true
+    }
     let mut terms_list = Vec::new();
     terms(on, &mut terms_list);
     let mut pairs: Vec<(String, Expr)> = Vec::new();
@@ -1324,13 +1424,20 @@ pub(crate) fn join_equality_pairs(
         };
         let pair = if let Some(column) = right_column(right, right_label, right_columns, left_names)
         {
-            Some((column, left.as_ref().clone()))
+            Some((column, left.as_ref().clone(), right.as_ref()))
         } else {
             right_column(left, right_label, right_columns, left_names)
-                .map(|column| (column, right.as_ref().clone()))
+                .map(|column| (column, right.as_ref().clone(), left.as_ref()))
         };
-        if let Some((column, left_expr)) = pair {
+        if let Some((column, left_expr, right_expr)) = pair {
             if !mentions_right(&left_expr, right_label, right_columns)
+                && binary_comparison(
+                    &left_expr,
+                    right_expr,
+                    right_label,
+                    right_columns,
+                    left_names,
+                )
                 && !pairs
                     .iter()
                     .any(|(name, _)| name.eq_ignore_ascii_case(&column))
