@@ -69,7 +69,6 @@ macro_rules! engine_helpers {
                 match db.execute_sql(sql).unwrap().pop() {
                     Some(QueryResult::Select { rows, .. }) => rows,
                     Some(QueryResult::Command { .. }) | None => Vec::new(),
-                    other => panic!("expected result rows, got {other:?}"),
                 }
             }
             pub fn tag(db: &mut $db, sql: &str) -> String {
