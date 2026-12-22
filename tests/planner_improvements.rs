@@ -149,24 +149,43 @@ fn or_and_in_index_unions_match_reference_with_nulls_and_duplicates() {
         Vec::<Vec<Value>>::new()
     );
 
-    let or_plan = disk::plan(&mut disk, "SELECT id FROM t WHERE k = 1 OR k = 2");
-    assert_eq!(or_plan.len(), 1);
-    assert!(or_plan[0].contains(" OR "), "{or_plan:?}");
-    assert!(or_plan[0].contains("SEARCH t USING INDEX"), "{or_plan:?}");
-    let in_plan = disk::plan(&mut disk, "SELECT id FROM t WHERE k IN (1, 2)");
-    assert!(in_plan[0].contains(" OR "), "{in_plan:?}");
-    let range_plan = disk::plan(
-        &mut disk,
-        "SELECT id FROM t WHERE id IN (1, 2, 3, 4, 5, 6, 7, 8, 9, 10)",
-    );
-    assert!(
-        range_plan[0].contains("id>=?") && range_plan[0].contains("id<=?"),
-        "{range_plan:?}"
-    );
-    assert_eq!(
-        disk::plan(&mut disk, "SELECT id FROM t WHERE k = 1 OR r = 2.0"),
-        ["SCAN t"]
-    );
+    let or_query = "SELECT id FROM t WHERE k = 1 OR k = 2";
+    for plan in [
+        legacy::plan(&mut legacy, or_query),
+        resident::plan(&mut resident, or_query),
+        disk::plan(&mut disk, or_query),
+    ] {
+        assert_eq!(plan.len(), 1);
+        assert!(plan[0].contains(" OR "), "{plan:?}");
+        assert!(plan[0].contains("SEARCH t USING INDEX"), "{plan:?}");
+    }
+    let in_query = "SELECT id FROM t WHERE k IN (1, 2)";
+    for plan in [
+        legacy::plan(&mut legacy, in_query),
+        resident::plan(&mut resident, in_query),
+        disk::plan(&mut disk, in_query),
+    ] {
+        assert!(plan[0].contains(" OR "), "{plan:?}");
+    }
+    let range_query = "SELECT id FROM t WHERE id IN (1, 2, 3, 4, 5, 6, 7, 8, 9, 10)";
+    for plan in [
+        legacy::plan(&mut legacy, range_query),
+        resident::plan(&mut resident, range_query),
+        disk::plan(&mut disk, range_query),
+    ] {
+        assert!(
+            plan[0].contains("id>=?") && plan[0].contains("id<=?"),
+            "{plan:?}"
+        );
+    }
+    let scan_query = "SELECT id FROM t WHERE k = 1 OR r = 2.0";
+    for plan in [
+        legacy::plan(&mut legacy, scan_query),
+        resident::plan(&mut resident, scan_query),
+        disk::plan(&mut disk, scan_query),
+    ] {
+        assert_eq!(plan, ["SCAN t"]);
+    }
 }
 
 #[test]

@@ -1136,6 +1136,9 @@ fn source(
             _ => None,
         };
         let mut use_index = indexed.is_some();
+        let right_names = crate::exec::column_names(&right_label, &right.columns);
+        let mut step_names = names.clone();
+        step_names.extend(right_names.iter().cloned());
         let mut next = builder(context.config, bindings)?;
         count = 0;
         bytes = 0;
@@ -1191,7 +1194,7 @@ fn source(
                 let (_, right_row) = row?;
                 let mut row = left.clone();
                 row.extend(right_row);
-                let scope = crate::exec::scope_from_row(&names, &row);
+                let scope = crate::exec::scope_from_row(&step_names, &row);
                 if on
                     .as_ref()
                     .map(|e| {
@@ -1217,7 +1220,6 @@ fn source(
             }
         }
         rows = next.finish()?;
-        let right_names = crate::exec::column_names(&right_label, &right.columns);
         let start = names.len();
         names.extend(right_names);
         blocks.push((step.slot, start, right.columns.len()));
