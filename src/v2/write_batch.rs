@@ -282,7 +282,7 @@ impl WriteBatch {
 
 // SQL equality intentionally merges numeric representations. Redo detection
 // instead compares the exact stored variant and REAL payload bits.
-fn same_stored_row(left: &[Value], right: &[Value]) -> bool {
+pub(crate) fn same_stored_row(left: &[Value], right: &[Value]) -> bool {
     left.len() == right.len()
         && left
             .iter()

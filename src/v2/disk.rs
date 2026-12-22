@@ -1757,25 +1757,27 @@ fn put_row(
         .map(|b| decode_row(&b))
         .transpose()?;
     for (index, definition) in definitions.iter().enumerate() {
-        if let Some(old) = &old {
-            if let Some(old_key) = crate::index::key_for_parts(
+        let parts = |row: &Row| {
+            crate::index::key_for_parts(
                 table,
                 &definition.keys,
                 definition.where_clause.as_ref(),
-                old,
-            )? {
-                tx.rows
-                    .remove(index_key(t, index, rid, &old_key).0)
-                    .map_err(sql_error)?;
+                row,
+            )
+        };
+        let new_key = parts(row)?;
+        if let Some(old_key) = old.as_ref().map(parts).transpose()?.flatten() {
+            if new_key
+                .as_ref()
+                .is_some_and(|new| super::write_batch::same_stored_row(&old_key, new))
+            {
+                continue;
             }
+            tx.rows
+                .remove(index_key(t, index, rid, &old_key).0)
+                .map_err(sql_error)?;
         }
-        let Some(row_key_values) = crate::index::key_for_parts(
-            table,
-            &definition.keys,
-            definition.where_clause.as_ref(),
-            row,
-        )?
-        else {
+        let Some(row_key_values) = new_key else {
             continue;
         };
         let (key, digested) = index_key(t, index, rid, &row_key_values);

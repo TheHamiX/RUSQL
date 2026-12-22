@@ -242,6 +242,26 @@ pub(crate) fn key_for_parts(
     where_clause: Option<&Expr>,
     row: &Row,
 ) -> Result<Option<Vec<Value>>> {
+    // Reading a simple index should never clone unrelated columns (especially
+    // large BLOBs) just to construct an expression evaluation scope.
+    if where_clause.is_none()
+        && keys
+            .iter()
+            .all(|key| matches!(key.expr, Expr::Column { table: None, .. }))
+    {
+        let mut values = Vec::with_capacity(keys.len());
+        for key in keys {
+            let Expr::Column { name, .. } = &key.expr else {
+                unreachable!()
+            };
+            let value = table
+                .column_index(name)
+                .and_then(|pos| row.get(pos))
+                .ok_or_else(|| Error::new(format!("unknown column '{name}'")))?;
+            values.push(key.collation.normalize(value.clone()));
+        }
+        return Ok(Some(values));
+    }
     let scope = row_scope(table, row);
     let empty = Bindings::empty();
     if let Some(where_clause) = where_clause {
