@@ -62,6 +62,23 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.89.0
       - run: cargo check --locked --manifest-path experimental/rusql-${{ matrix.crate }}/Cargo.toml --all-targets
 
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Default deterministic seeds
+        run: cargo test --test fuzz_targets --test fuzz_storage --test differential_fuzz --test fuzz_stress --test fuzz_security --test fuzz_paths -- --nocapture
+      - name: Alternate seed 20261222
+        env:
+          RUSQL_FUZZ_SEED: "20261222"
+        run: cargo test --test fuzz_targets --test fuzz_storage --test differential_fuzz --test fuzz_stress --test fuzz_security --test fuzz_paths -- --nocapture
+      - name: Alternate seed 424242
+        env:
+          RUSQL_FUZZ_SEED: "424242"
+        run: cargo test --test fuzz_targets --test fuzz_storage --test differential_fuzz --test fuzz_stress --test fuzz_security --test fuzz_paths -- --nocapture
+
   disk-memory:
     if: github.event_name == 'workflow_dispatch' && inputs.disk_memory
     runs-on: ubuntu-latest

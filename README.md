@@ -378,6 +378,17 @@ cargo test --release --all-targets
 cargo +1.89.0 check --all-targets
 ```
 
+Deterministic fuzz, property and differential targets use fixed SplitMix64 seeds and no extra dependencies:
+
+```sh
+cargo test --test fuzz_targets --test fuzz_storage --test differential_fuzz \
+  --test fuzz_stress --test fuzz_security --test fuzz_paths
+RUSQL_FUZZ_SEED=20261222 cargo test --test fuzz_targets --test fuzz_storage \
+  --test differential_fuzz --test fuzz_stress --test fuzz_security --test fuzz_paths
+```
+
+See [docs/FUZZING.md](docs/FUZZING.md) for default seeds, case scaling and reproducible failure messages.
+
 [VALIDATION.md](docs/VALIDATION.md) and [the delivery ledger](docs/orchestration/STATE.md) distinguish fresh combined checks from historical evidence. [The disk acceptance contract](docs/orchestration/disk-acceptance.md) defines hard-memory, crash and correctness requirements. Optional crates under `experimental/` cover bounded acceleration, durable BwTree, Linux io_uring and constrained replication; their evidence and scope are separate from the core's zero-dependency claim.
 
 Historical reference-engine timing records remain under [docs/benchmarks](docs/benchmarks/2026-12-07-topk.md); they do not establish disk-engine performance. [ROADMAP.md](docs/ROADMAP.md), [CHANGELOG.md](CHANGELOG.md) and [architecture notes](docs/ARCHITECTURE.md) track implementation and remaining operational limits.
@@ -396,6 +407,7 @@ Bug reports and reproducible test cases are welcome through [issues](https://git
 | [docs/DISK.md](docs/DISK.md) | disk architecture, operational bounds, formats and migration |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | architecture notes |
 | [docs/VALIDATION.md](docs/VALIDATION.md) | fresh validation evidence |
+| [docs/FUZZING.md](docs/FUZZING.md) | deterministic fuzz/differential seeds and reproduction |
 | [docs/READINESS.md](docs/READINESS.md) | embedded database contract and compatibility limits |
 | [docs/ROADMAP.md](docs/ROADMAP.md) | roadmap and remaining gaps |
 | [CHANGELOG.md](CHANGELOG.md) | release history |

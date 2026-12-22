@@ -216,7 +216,8 @@ fn crash_recovery_fuzz_target() {
     ];
     rng.shuffle(&mut barriers);
     let count = cases(4).min(barriers.len());
-    for case in 0..count {
+    for (case, barrier) in barriers.iter().enumerate().take(count) {
+        let barrier = *barrier;
         let temp = TempDir::new("crash-recovery");
         let path = temp.path("db");
         {
@@ -228,7 +229,6 @@ fn crash_recovery_fuzz_target() {
         }
         let row = 2 + case as i64;
         let value = format!("v{}", rng.below(1000));
-        let barrier = barriers[case];
         let diag = diagnostic(
             seed,
             target,
