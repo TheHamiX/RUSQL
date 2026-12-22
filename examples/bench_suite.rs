@@ -153,9 +153,8 @@ impl Profile {
             let rounds = self.warmup + self.samples;
             let batch = self.batch;
             let rows = self.rows;
-            return Err(fail(format!(
-                "profile {name}: needs rows >= {units} for {rounds} samples of {batch} statements, got {rows}"
-            )));
+            let message = format!("profile {name}: needs rows >= {units} for {rounds} samples of {batch} statements, got {rows}");
+            return Err(fail(message));
         }
         Ok(self)
     }
@@ -1258,8 +1257,10 @@ fn rusql_row(outcome: &Outcome) -> String {
     let disk = mib(outcome.disk_bytes);
     let hit = cache_hit_ratio(outcome.cache_hits, outcome.cache_misses);
     let checksum = outcome.checksum;
-    let head = "| {name} | {unit} | {per_second} | {p50} | {p95} | {p99} | {micro} | {write}";
-    let tail = " | {wa} | {disk} | {hit} | {checksum} |";
+    let head = format!(
+        "| {name} | {unit} | {per_second} | {p50} | {p95} | {p99} | {micro} | {write}"
+    );
+    let tail = format!(" | {wa} | {disk} | {hit} | {checksum} |");
     format!("{head}{tail}")
 }
 
@@ -1284,8 +1285,10 @@ fn sqlite_row(name: &str, unit_ops: u64, run: &SqliteRun) -> String {
     let wa = amplification(run.write_bytes, run.logical_bytes);
     let disk = mib(run.disk_bytes);
     let checksum = run.checksum;
-    let head = "| {name} | {unit} | {per_second} | {p50} | {p95} | {p99} | {micro} | {write}";
-    let tail = " | {wa} | {disk} | {checksum} |";
+    let head = format!(
+        "| {name} | {unit} | {per_second} | {p50} | {p95} | {p99} | {micro} | {write}"
+    );
+    let tail = format!(" | {wa} | {disk} | {checksum} |");
     format!("{head}{tail}")
 }
 
@@ -1326,17 +1329,9 @@ struct ReportInput<'a> {
 const SUMMARY: &str = "Reproducible disk benchmarks for the primary engine, compared against \
 SQLite under the same workloads. One run on one host: these are observations, not a promise of a \
 guaranteed speedup, and they do not predict other hardware, larger datasets or future revisions.";
-const PROFILE_LINE: &str = "- Profile: `{}` — {} rows per table, {} warmup samples, {} measured \
-samples, {} operations per sample.";
-const SEED_LINE: &str = "- Seed: `{}` (selects the access order; the dataset is derived from \
-row ids).";
-const ENGINES_LINE: &str = "- Engines: RUSQL {} and {}.";
-const RUSTC_LINE: &str = "- RUSQL build: release profile with LTO, `{}`.";
 const RUSTC_PLAIN: &str = "- RUSQL build: release profile with LTO.";
 const SQLITE_BUILD: &str = "- SQLite build: `journal_mode=WAL`, `synchronous=FULL`, \
 `page_size=4096`, `cache_size=-256` (256 KiB, matching the engine's 64-page cache).";
-const HOST_LINE: &str = "- Host: {}, {}, {} logical CPUs, {} {}, kernel {}.";
-const PEAK_LINE: &str = "- Peak resident set size of the benchmark process: {:.1} MiB.";
 const PEAK_NONE: &str = "- Peak resident set size: not exposed by this platform.";
 const TABLE_HEADER: &str = "| Workload | Unit | Ops/s | P50 ms | P95 ms | P99 ms | µs/op | \
 Write MiB | WA | Disk MiB | Cache hit | Checksum |";
@@ -1355,8 +1350,6 @@ results: a match means both engines produced identical rows, not identical timin
 describes this run only.";
 const TRAILER: &str = "Compare results only across the same profile, seed and host class. \
 Timing varies with CPU frequency, page cache, filesystem and background load.";
-const SEEDED_LINE: &str = "- Every workload runs against a freshly seeded database: {} rows in \
-`users`, {} in `orders` and {} in `events`, with indexes on `users.group_id` and `orders.user_id`.";
 const METHOD_NOTES: [&str; 8] = [
     "- One sample is one measured unit: a group of lookups or statements, one analytical query, \
 or one administrative operation. µs/op divides P50 by the unit's operation count.",
@@ -1386,8 +1379,12 @@ fn run_section(lines: &mut Vec<String>, input: &ReportInput<'_>) {
     let samples = profile.samples;
     let batch = profile.batch;
     let seed = input.seed;
-    lines.push(format!(PROFILE_LINE, name, rows, warmup, samples, batch));
-    lines.push(format!(SEED_LINE, seed));
+    lines.push(format!(
+        "- Profile: `{name}` — {rows} rows per table, {warmup} warmup samples, {samples} measured samples, {batch} operations per sample."
+    ));
+    lines.push(format!(
+        "- Seed: `{seed}` (selects the access order; the dataset is derived from row ids)."
+    ));
     let engine = env!("CARGO_PKG_VERSION");
     let sqlite = match input.sqlite {
         Some(report) => {
@@ -1397,9 +1394,11 @@ fn run_section(lines: &mut Vec<String>, input: &ReportInput<'_>) {
         }
         None => "SQLite (not run)".to_string(),
     };
-    lines.push(format!(ENGINES_LINE, engine, sqlite));
+    lines.push(format!("- Engines: RUSQL {engine} and {sqlite}."));
     match rustc_version() {
-        Some(toolchain) => lines.push(format!(RUSTC_LINE, toolchain)),
+        Some(toolchain) => lines.push(format!(
+            "- RUSQL build: release profile with LTO, `{toolchain}`."
+        )),
         None => lines.push(RUSTC_PLAIN.to_string()),
     }
     lines.push(SQLITE_BUILD.to_string());
@@ -1420,14 +1419,14 @@ fn machine_line() -> String {
     let os = std::env::consts::OS;
     let arch = std::env::consts::ARCH;
     let kernel = kernel_release().unwrap_or_else(|| "unknown kernel".to_string());
-    format!(HOST_LINE, cpu, memory, cpus, os, arch, kernel)
+    format!("- Host: {cpu}, {memory}, {cpus} logical CPUs, {os} {arch}, kernel {kernel}.")
 }
 
 fn peak_line() -> String {
     match peak_rss_kb() {
         Some(kb) => {
             let mib = kb as f64 / 1024.0;
-            format!(PEAK_LINE, mib)
+            format!("- Peak resident set size of the benchmark process: {mib:.1} MiB.")
         }
         None => PEAK_NONE.to_string(),
     }
@@ -1435,7 +1434,9 @@ fn peak_line() -> String {
 
 fn method_section(lines: &mut Vec<String>, profile: &Profile) {
     let rows = profile.rows;
-    lines.push(format!(SEEDED_LINE, rows, rows, rows));
+    lines.push(format!(
+        "- Every workload runs against a freshly seeded database: {rows} rows in `users`, {rows} in `orders` and {rows} in `events`, with indexes on `users.group_id` and `orders.user_id`."
+    ));
     for note in METHOD_NOTES {
         lines.push(note.to_string());
     }
@@ -1465,8 +1466,7 @@ fn reproduce_section(lines: &mut Vec<String>, input: &ReportInput<'_>) {
     lines.push("```".to_string());
 }
 
-fn render(input: &ReportInput<'_>) -> String {
-    let mut lines: Vec<String> = Vec::new();
+fn render(input: &ReportInput<'_>) -> String {    let mut lines: Vec<String> = Vec::new();
     let date = input.date;
     let name = input.profile.name;
     lines.push(format!("# Benchmark suite report — {date} ({name})"));
@@ -1565,7 +1565,6 @@ fn run() -> std::result::Result<(), Fail> {
     let name = profile.name;
     let rows = profile.rows;
     let samples = profile.samples;
-    let warmup = profile.warmup;
     let batch = profile.batch;
     println!("profile {name}: rows {rows} samples {samples} batch {batch} seed {seed}");
 
