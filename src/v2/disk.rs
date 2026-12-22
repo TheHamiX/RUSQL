@@ -3,7 +3,10 @@ use super::{
     codec,
     disk_query::{self, DiskRead},
     disk_store::{DiskSnapshot, DiskStore, DiskTxn, PageBatch},
-    spill::{buffered::RelationBuilder, Config},
+    spill::{
+        buffered::{Relation, RelationBuilder},
+        Config,
+    },
     write_batch::{Identity, State},
     ColumnId, CommitReceipt, Error, ErrorKind, Options, Result, RowId, TableId, WriteBatch,
 };
@@ -1758,6 +1761,97 @@ fn get_row(snapshot: &Snapshot, t: TableId, r: RowId) -> crate::Result<Option<Ro
         .map(|b| decode_row(&b))
         .transpose()
 }
+/// Stage the row and all of its changed secondary entries together. The
+/// statement snapshot supplies the old values for trigger-free mutations.
+struct RowWriter<'a> {
+    table: &'a Table,
+    tid: TableId,
+    indexes: Vec<super::plan::IndexInfo>,
+    batch: PageBatch,
+}
+impl<'a> RowWriter<'a> {
+    fn new(catalog: &Catalog, table: &'a Table, tid: TableId) -> Self {
+        Self {
+            table,
+            tid,
+            indexes: super::plan::index_definitions(catalog, table),
+            batch: PageBatch::default(),
+        }
+    }
+    fn change(
+        &mut self,
+        rows: &mut DiskTxn,
+        rid: RowId,
+        old: Option<&Row>,
+        new: Option<&Row>,
+        max: usize,
+    ) -> crate::Result<()> {
+        let encoded = new.map(|row| encode_row(row, max)).transpose()?;
+        for (index, definition) in self.indexes.iter().enumerate() {
+            let parts = |row: &Row| {
+                crate::index::key_for_parts(
+                    self.table,
+                    &definition.keys,
+                    definition.where_clause.as_ref(),
+                    row,
+                )
+            };
+            let new_key = new.map(parts).transpose()?.flatten();
+            if let Some(old_key) = old.map(parts).transpose()?.flatten() {
+                if new_key
+                    .as_ref()
+                    .is_some_and(|new| super::write_batch::same_stored_row(&old_key, new))
+                {
+                    continue;
+                }
+                self.batch
+                    .set(rows, index_key(self.tid, index, rid, &old_key).0, None)
+                    .map_err(sql_error)?;
+            }
+            if let Some(values) = new_key {
+                let (key, digested) = index_key(self.tid, index, rid, &values);
+                self.batch.put(rows, key, Vec::new()).map_err(sql_error)?;
+                if digested {
+                    self.batch
+                        .put(rows, index_flag_key(self.tid, index), vec![1])
+                        .map_err(sql_error)?;
+                }
+            }
+        }
+        self.batch
+            .set(rows, row_key(self.tid, rid), encoded)
+            .map_err(sql_error)
+    }
+    fn finish(mut self, rows: &mut DiskTxn) -> crate::Result<()> {
+        self.batch.flush(rows).map_err(sql_error)
+    }
+}
+
+fn write_one(
+    tx: &mut Transaction,
+    tid: TableId,
+    rid: RowId,
+    new: Option<&Row>,
+    max: usize,
+) -> crate::Result<()> {
+    let name = tx
+        .state
+        .identities
+        .iter()
+        .find(|(_, i)| i.id == tid)
+        .map(|(name, _)| name)
+        .ok_or_else(|| sql_error("missing table identity"))?;
+    let table = tx.state.catalog.get_table(name)?;
+    let old = tx
+        .rows
+        .get(&row_key(tid, rid))
+        .map_err(sql_error)?
+        .map(|b| decode_row(&b))
+        .transpose()?;
+    let mut writer = RowWriter::new(&tx.state.catalog, table, tid);
+    writer.change(&mut tx.rows, rid, old.as_ref(), new, max)?;
+    writer.finish(&mut tx.rows)
+}
 fn put_row(
     tx: &mut Transaction,
     t: TableId,
@@ -1765,87 +1859,10 @@ fn put_row(
     row: &Row,
     options: &Options,
 ) -> crate::Result<()> {
-    let name = tx
-        .state
-        .identities
-        .iter()
-        .find(|(_, i)| i.id == t)
-        .map(|(n, _)| n.clone())
-        .ok_or_else(|| sql_error("missing table identity"))?;
-    let table = tx.state.catalog.get_table(&name)?;
-    let definitions = super::plan::index_definitions(&tx.state.catalog, table);
-    let old = tx
-        .rows
-        .get(&row_key(t, rid))
-        .map_err(sql_error)?
-        .map(|b| decode_row(&b))
-        .transpose()?;
-    for (index, definition) in definitions.iter().enumerate() {
-        let parts = |row: &Row| {
-            crate::index::key_for_parts(
-                table,
-                &definition.keys,
-                definition.where_clause.as_ref(),
-                row,
-            )
-        };
-        let new_key = parts(row)?;
-        if let Some(old_key) = old.as_ref().map(parts).transpose()?.flatten() {
-            if new_key
-                .as_ref()
-                .is_some_and(|new| super::write_batch::same_stored_row(&old_key, new))
-            {
-                continue;
-            }
-            tx.rows
-                .remove(index_key(t, index, rid, &old_key).0)
-                .map_err(sql_error)?;
-        }
-        let Some(row_key_values) = new_key else {
-            continue;
-        };
-        let (key, digested) = index_key(t, index, rid, &row_key_values);
-        tx.rows.put(key, Vec::new()).map_err(sql_error)?;
-        if digested {
-            let flag = index_flag_key(t, index);
-            if tx.rows.get(&flag).map_err(sql_error)?.is_none() {
-                tx.rows.put(flag, vec![1]).map_err(sql_error)?;
-            }
-        }
-    }
-    tx.rows
-        .put(
-            row_key(t, rid),
-            encode_row(row, options.pager_options.max_value_bytes)?,
-        )
-        .map_err(sql_error)
+    write_one(tx, t, rid, Some(row), options.pager_options.max_value_bytes)
 }
 fn remove_row(tx: &mut Transaction, t: TableId, rid: RowId) -> crate::Result<()> {
-    let name = tx
-        .state
-        .identities
-        .iter()
-        .find(|(_, i)| i.id == t)
-        .map(|(n, _)| n.clone())
-        .ok_or_else(|| sql_error("missing table identity"))?;
-    let table = tx.state.catalog.get_table(&name)?;
-    let definitions = super::plan::index_definitions(&tx.state.catalog, table);
-    if let Some(bytes) = tx.rows.get(&row_key(t, rid)).map_err(sql_error)? {
-        let row = decode_row(&bytes)?;
-        for (index, definition) in definitions.iter().enumerate() {
-            if let Some(row_key_values) = crate::index::key_for_parts(
-                table,
-                &definition.keys,
-                definition.where_clause.as_ref(),
-                &row,
-            )? {
-                tx.rows
-                    .remove(index_key(t, index, rid, &row_key_values).0)
-                    .map_err(sql_error)?;
-            }
-        }
-    }
-    tx.rows.remove(row_key(t, rid)).map_err(sql_error)
+    write_one(tx, t, rid, None, 0)
 }
 
 fn scope(table: &Table, row: &Row) -> crate::eval::Scope {
@@ -1906,24 +1923,58 @@ fn mutation_slice(
         .unwrap_or(usize::MAX);
     Ok((offset, limit))
 }
-fn mutation_order(
-    mut matched: Vec<(Vec<Value>, u64, Row)>,
-    order_by: &[OrderBy],
-    offset: usize,
-    limit: usize,
-) -> Vec<(Vec<Value>, u64, Row)> {
-    if !order_by.is_empty() {
-        matched.sort_by(|a, b| {
-            for (i, order) in order_by.iter().enumerate() {
-                let cmp = a.0[i].cmp(&b.0[i]);
-                if cmp != std::cmp::Ordering::Equal {
-                    return if order.desc { cmp.reverse() } else { cmp };
-                }
-            }
-            std::cmp::Ordering::Equal
-        });
+// Keep only sort keys, a stable row identity and any matching FROM values.
+// Wide target rows stay on the pinned statement root until they are needed.
+fn mutation_order(matched: RelationBuilder, order_by: &[OrderBy]) -> crate::Result<Relation> {
+    let records = matched.finish()?;
+    if order_by.is_empty() {
+        return Ok(records);
     }
-    matched.into_iter().skip(offset).take(limit).collect()
+    records.sort_by(|a, b| {
+        for (i, order) in order_by.iter().enumerate() {
+            let cmp = a[i].cmp(&b[i]);
+            if !cmp.is_eq() {
+                return if order.desc { cmp.reverse() } else { cmp };
+            }
+        }
+        std::cmp::Ordering::Equal
+    })
+}
+fn mutation_record(
+    before: &Snapshot,
+    tid: TableId,
+    record: &[Value],
+    key_count: usize,
+) -> crate::Result<(u64, Row)> {
+    let rid = id(record
+        .get(key_count)
+        .ok_or_else(|| sql_error("missing mutation identity"))?)?;
+    let bytes = before
+        .pages
+        .get(&row_key(tid, RowId(rid)))
+        .map_err(sql_error)?
+        .ok_or_else(|| sql_error("missing statement row"))?;
+    Ok((rid, decode_row(&bytes)?))
+}
+
+fn extend_from_scope(
+    scope: &mut crate::eval::Scope,
+    layout: &[(String, String, Collation)],
+    row: &[Value],
+) {
+    scope.entries.extend(
+        layout
+            .iter()
+            .zip(row)
+            .map(|((table, column, collation), value)| {
+                (
+                    Rc::from(table.as_str()),
+                    Rc::from(column.as_str()),
+                    value.clone(),
+                    *collation,
+                )
+            }),
+    );
 }
 
 fn conflict_index_numbers(
@@ -2654,12 +2705,7 @@ fn mutate_table(
                 }
                 let (layout, relation) =
                     disk_query::from_rows(before, from, b, options.query_limits, spill)?;
-                let mut rows = Vec::new();
-                for item in relation.iter()? {
-                    b.step(1)?;
-                    rows.push(item?);
-                }
-                Some((layout, rows))
+                Some((layout, relation))
             } else {
                 if let Some(e) = where_clause {
                     crate::validate::expression(e, &target_scope, false, b)?;
@@ -2683,95 +2729,75 @@ fn mutate_table(
             };
             let mut returned_rows = Vec::new();
             let mut output_bytes = 0usize;
-            let mut matched: Vec<(Vec<Value>, u64, Row, Option<crate::eval::Scope>)> = Vec::new();
-            if let Some((layout, source_rows)) = from_layout {
-                for item in mutation_rows(before, &definition, table, &None, b)? {
-                    b.step(1)?;
-                    let (rid, old) = item?;
-                    let target_row = labeled_scope(&definition, &old, &label);
+            let mut matched = RelationBuilder::with_cancellation(spill, b.cancellation_token())?;
+            let no_filter = None;
+            let filter = if from_layout.is_some() {
+                &no_filter
+            } else {
+                where_clause
+            };
+            for item in mutation_rows(before, &definition, table, filter, b)? {
+                b.step(1)?;
+                let (rid, old) = item?;
+                let mut scope = labeled_scope(&definition, &old, &label);
+                let keep = |scope: &crate::eval::Scope| -> crate::Result<bool> {
+                    where_clause
+                        .as_ref()
+                        .map(|e| eval_expr_bound(e, scope, None, b).and_then(|v| sql_truthy(&v)))
+                        .transpose()
+                        .map(|v| v.unwrap_or(true))
+                };
+                let source = if let Some((layout, relation)) = &from_layout {
+                    let width = scope.entries.len();
                     let mut chosen = None;
-                    for source_row in &source_rows {
-                        let source_scope = crate::eval::Scope {
-                            entries: layout
-                                .iter()
-                                .zip(source_row)
-                                .map(|((source_table, source_column, collation), value)| {
-                                    (
-                                        Rc::from(source_table.as_str()),
-                                        Rc::from(source_column.as_str()),
-                                        value.clone(),
-                                        *collation,
-                                    )
-                                })
-                                .collect(),
-                        };
-                        let mut combined = target_row.clone();
-                        combined.entries.extend(source_scope.entries);
-                        let keep = where_clause
-                            .as_ref()
-                            .map(|e| {
-                                eval_expr_bound(e, &combined, None, b).and_then(|v| sql_truthy(&v))
-                            })
-                            .transpose()?
-                            .unwrap_or(true);
-                        if keep {
-                            chosen = Some(combined);
+                    for source in relation.iter()? {
+                        b.step(1)?;
+                        let source = source?;
+                        scope.entries.truncate(width);
+                        extend_from_scope(&mut scope, layout, &source);
+                        if keep(&scope)? {
+                            chosen = Some(source);
                             break;
                         }
                     }
-                    let Some(scope) = chosen else {
+                    let Some(chosen) = chosen else {
                         continue;
                     };
-                    let mut keys = Vec::with_capacity(order_by.len());
-                    for order in order_by {
-                        let value = eval_expr_bound(&order.expr, &scope, None, b)?;
-                        keys.push(
-                            crate::eval::expression_collation(&order.expr, &scope).normalize(value),
-                        );
-                    }
-                    matched.push((keys, rid, old, Some(scope)));
-                }
-            } else {
-                for item in mutation_rows(before, &definition, table, where_clause, b)? {
-                    b.step(1)?;
-                    let (rid, old) = item?;
-                    let scope = labeled_scope(&definition, &old, &label);
-                    if !where_clause
-                        .as_ref()
-                        .map(|e| eval_expr_bound(e, &scope, None, b).and_then(|v| sql_truthy(&v)))
-                        .transpose()?
-                        .unwrap_or(true)
-                    {
+                    chosen
+                } else {
+                    if !keep(&scope)? {
                         continue;
                     }
-                    let mut keys = Vec::with_capacity(order_by.len());
-                    for order in order_by {
-                        let value = eval_expr_bound(&order.expr, &scope, None, b)?;
-                        keys.push(
-                            crate::eval::expression_collation(&order.expr, &scope).normalize(value),
-                        );
-                    }
-                    matched.push((keys, rid, old, None));
+                    Vec::new()
+                };
+                let mut record = Vec::with_capacity(order_by.len() + 1 + source.len());
+                for order in order_by {
+                    let value = eval_expr_bound(&order.expr, &scope, None, b)?;
+                    record.push(
+                        crate::eval::expression_collation(&order.expr, &scope).normalize(value),
+                    );
                 }
+                record.push(number(rid));
+                record.extend(source);
+                matched.push(&record)?;
             }
-            if !order_by.is_empty() {
-                matched.sort_by(|a, b| {
-                    for (index, order) in order_by.iter().enumerate() {
-                        let cmp = a.0[index].cmp(&b.0[index]);
-                        if cmp != std::cmp::Ordering::Equal {
-                            return if order.desc { cmp.reverse() } else { cmp };
-                        }
-                    }
-                    std::cmp::Ordering::Equal
-                });
-            }
-            let chosen: Vec<_> = matched.into_iter().skip(offset).take(limit).collect();
+            let chosen = mutation_order(matched, order_by)?;
             let incremental = local_writes(&tx.state.catalog);
+            let mut writer = tx
+                .state
+                .catalog
+                .triggers
+                .is_empty()
+                .then(|| RowWriter::new(&tx.state.catalog, &definition, tid));
             let mut modified = Vec::new();
-            let full_check = chosen.len() > 256;
-            for (_, rid, old, chosen_scope) in chosen {
-                let scope =
-                    chosen_scope.unwrap_or_else(|| labeled_scope(&definition, &old, &label));
+            let full_check = chosen.len().saturating_sub(offset as u64).min(limit as u64) > 256;
+            for record in chosen.iter()?.skip(offset).take(limit) {
+                let record = record?;
+                let (rid, old) = mutation_record(before, tid, &record, order_by.len())?;
+                let mut scope = labeled_scope(&definition, &old, &label);
+                if let Some((layout, _)) = &from_layout {
+                    extend_from_scope(&mut scope, layout, &record[order_by.len() + 1..]);
+                }
                 let old_row = old.clone();
                 let mut row = old;
                 for ((_, e), &i) in assignments.iter().zip(&positions) {
@@ -2809,7 +2835,17 @@ fn mutate_table(
                     crate::conflict::check_row_in(&tx.state.catalog, &definition, &row, b, false)?;
                     modified.push(rid);
                 }
-                put_row(tx, tid, RowId(rid), &row, options)?;
+                if let Some(writer) = &mut writer {
+                    writer.change(
+                        &mut tx.rows,
+                        RowId(rid),
+                        Some(&old_row),
+                        Some(&row),
+                        options.pager_options.max_value_bytes,
+                    )?;
+                } else {
+                    put_row(tx, tid, RowId(rid), &row, options)?;
+                }
                 let after_trigger = crate::exec::matching_triggers(
                     &tx.state.catalog,
                     table,
@@ -2829,6 +2865,9 @@ fn mutate_table(
                     depth,
                 )?;
                 count += 1;
+            }
+            if let Some(writer) = writer {
+                writer.finish(&mut tx.rows)?;
             }
             if incremental && full_check {
                 validate(&view(tx, options, spill), b, spill, false).map_err(sql_error)?;
@@ -2900,7 +2939,7 @@ fn mutate_table(
             };
             let mut returned_rows = Vec::new();
             let mut output_bytes = 0usize;
-            let mut matched = Vec::new();
+            let mut matched = RelationBuilder::with_cancellation(spill, b.cancellation_token())?;
             for old in mutation_rows(before, &definition, table, where_clause, b)? {
                 b.step(1)?;
                 let (rid, old) = old?;
@@ -2913,16 +2952,25 @@ fn mutate_table(
                 {
                     continue;
                 }
-                let mut keys = Vec::with_capacity(order_by.len());
+                let mut keys = Vec::with_capacity(order_by.len() + 1);
                 for order in order_by {
                     let value = eval_expr_bound(&order.expr, &scope, None, b)?;
                     keys.push(
                         crate::eval::expression_collation(&order.expr, &scope).normalize(value),
                     );
                 }
-                matched.push((keys, rid, old));
+                keys.push(number(rid));
+                matched.push(&keys)?;
             }
-            for (_, rid, old) in mutation_order(matched, order_by, offset, limit) {
+            let mut writer = tx
+                .state
+                .catalog
+                .triggers
+                .is_empty()
+                .then(|| RowWriter::new(&tx.state.catalog, &definition, tid));
+            let chosen = mutation_order(matched, order_by)?;
+            for record in chosen.iter()?.skip(offset).take(limit) {
+                let (rid, old) = mutation_record(before, tid, &record?, order_by.len())?;
                 let before_trigger = crate::exec::matching_triggers(
                     &tx.state.catalog,
                     table,
@@ -2944,7 +2992,11 @@ fn mutate_table(
                 if let Some(plan) = &returning_plan {
                     plan.evaluate(&definition, &old, b, &mut returned_rows, &mut output_bytes)?;
                 }
-                remove_row(tx, tid, RowId(rid))?;
+                if let Some(writer) = &mut writer {
+                    writer.change(&mut tx.rows, RowId(rid), Some(&old), None, 0)?;
+                } else {
+                    remove_row(tx, tid, RowId(rid))?;
+                }
                 let after_trigger = crate::exec::matching_triggers(
                     &tx.state.catalog,
                     table,
@@ -2964,6 +3016,9 @@ fn mutate_table(
                     depth,
                 )?;
                 count += 1;
+            }
+            if let Some(writer) = writer {
+                writer.finish(&mut tx.rows)?;
             }
             if let Some(plan) = returning_plan {
                 QueryResult::Select {
