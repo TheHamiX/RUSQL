@@ -3,9 +3,7 @@
 #[path = "fuzz_support/mod.rs"]
 mod fuzz_support;
 
-use fuzz_support::{
-    cases, diagnostic, seed, Rng, TempDir, PAGE_DECODER_SEED, WAL_DECODER_SEED,
-};
+use fuzz_support::{cases, diagnostic, seed, Rng, TempDir, PAGE_DECODER_SEED, WAL_DECODER_SEED};
 use rusql::storage::pager::{PagedMap, PagerOptions};
 use rusql::storage::wal::{sidecar, DurableLog};
 use rusql::Value;
@@ -113,9 +111,7 @@ fn page_decoder_fuzz_target() {
     };
     let temp = TempDir::new("page-decoder");
     let base = temp.path("base");
-    let keys: Vec<Vec<Value>> = (0..6)
-        .map(|value| vec![Value::Integer(value)])
-        .collect();
+    let keys: Vec<Vec<Value>> = (0..6).map(|value| vec![Value::Integer(value)]).collect();
     let expected;
     {
         let mut map = PagedMap::open(&base, options).unwrap();
@@ -227,9 +223,7 @@ fn page_decoder_fuzz_target() {
         match PagedMap::open(&path, options) {
             Ok(map) => {
                 let snapshot = map.snapshot();
-                let rows = snapshot
-                    .scan(None, None)
-                    .collect::<Result<Vec<_>, _>>();
+                let rows = snapshot.scan(None, None).collect::<Result<Vec<_>, _>>();
                 match rows {
                     Ok(rows) => {
                         for pair in rows.windows(2) {

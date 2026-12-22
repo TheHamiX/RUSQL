@@ -2,7 +2,7 @@
 mod fuzz_support;
 
 use fuzz_support::{
-    cases, diagnostic, fixture, seed, Rng, TempDir, SQL_EVAL_SEED, SQLITE_FIXTURE_SEED,
+    cases, diagnostic, fixture, seed, Rng, TempDir, SQLITE_FIXTURE_SEED, SQL_EVAL_SEED,
     TRANSACTION_SEED,
 };
 use rusql::v2::disk::Database as DiskDatabase;
@@ -31,10 +31,7 @@ fn resident_outcome(
     db.execute_sql(sql).map_err(|error| error.to_string())
 }
 
-fn disk_outcome(
-    db: &mut DiskDatabase,
-    sql: &str,
-) -> std::result::Result<Vec<QueryResult>, String> {
+fn disk_outcome(db: &mut DiskDatabase, sql: &str) -> std::result::Result<Vec<QueryResult>, String> {
     db.execute_sql(sql).map_err(|error| error.to_string())
 }
 
@@ -66,9 +63,21 @@ fn num_expr(rng: &mut Rng, depth: u8) -> String {
     }
     match rng.below(7) {
         0 => format!("(-{})", num_expr(rng, depth - 1)),
-        1 => format!("({} + {})", num_expr(rng, depth - 1), num_expr(rng, depth - 1)),
-        2 => format!("({} - {})", num_expr(rng, depth - 1), num_expr(rng, depth - 1)),
-        3 => format!("({} * {})", num_expr(rng, depth - 1), num_expr(rng, depth - 1)),
+        1 => format!(
+            "({} + {})",
+            num_expr(rng, depth - 1),
+            num_expr(rng, depth - 1)
+        ),
+        2 => format!(
+            "({} - {})",
+            num_expr(rng, depth - 1),
+            num_expr(rng, depth - 1)
+        ),
+        3 => format!(
+            "({} * {})",
+            num_expr(rng, depth - 1),
+            num_expr(rng, depth - 1)
+        ),
         4 => format!("({} / 2)", num_expr(rng, depth - 1)),
         5 => format!("({} % 2)", num_expr(rng, depth - 1)),
         _ => num_atom(rng),
@@ -101,7 +110,11 @@ fn text_expr(rng: &mut Rng, depth: u8) -> String {
         return text_atom(rng);
     }
     match rng.below(4) {
-        0 => format!("({} || {})", text_expr(rng, depth - 1), text_expr(rng, depth - 1)),
+        0 => format!(
+            "({} || {})",
+            text_expr(rng, depth - 1),
+            text_expr(rng, depth - 1)
+        ),
         1 => format!("UPPER({})", text_expr(rng, depth - 1)),
         2 => format!("COALESCE({}, 'x')", text_expr(rng, depth - 1)),
         _ => text_atom(rng),
@@ -111,8 +124,16 @@ fn text_expr(rng: &mut Rng, depth: u8) -> String {
 fn predicate(rng: &mut Rng, depth: u8) -> String {
     if depth > 0 && rng.below(3) != 0 {
         return match rng.below(4) {
-            0 => format!("({} AND {})", predicate(rng, depth - 1), predicate(rng, depth - 1)),
-            1 => format!("({} OR {})", predicate(rng, depth - 1), predicate(rng, depth - 1)),
+            0 => format!(
+                "({} AND {})",
+                predicate(rng, depth - 1),
+                predicate(rng, depth - 1)
+            ),
+            1 => format!(
+                "({} OR {})",
+                predicate(rng, depth - 1),
+                predicate(rng, depth - 1)
+            ),
             2 => format!("(NOT {})", predicate(rng, depth - 1)),
             _ => format!(
                 "({} AND ({} = {}))",
@@ -361,14 +382,14 @@ fn randomized_transaction_sequences_match_resident_reference() {
                 }
             } else {
                 match rng.below(10) {
-                    0 => 1, // commit
-                    1 => 2, // rollback
-                    2 => 3, // savepoint
+                    0 => 1,                           // commit
+                    1 => 2,                           // rollback
+                    2 => 3,                           // savepoint
                     3 if !savepoints.is_empty() => 4, // release
                     4 if !savepoints.is_empty() => 5, // rollback to
-                    5 => 6, // insert or replace
-                    6 => 7, // update
-                    7 => 9, // delete
+                    5 => 6,                           // insert or replace
+                    6 => 7,                           // update
+                    7 => 9,                           // delete
                     _ => 6,
                 }
             };
@@ -408,9 +429,7 @@ fn randomized_transaction_sequences_match_resident_reference() {
                 4 => {
                     let name = savepoints[rng.below(savepoints.len())].clone();
                     let first = disk.release_savepoint(&name).map_err(|e| e.to_string());
-                    let second = resident
-                        .release_savepoint(&name)
-                        .map_err(|e| e.to_string());
+                    let second = resident.release_savepoint(&name).map_err(|e| e.to_string());
                     assert_eq!(second, first, "{diag}");
                     assert!(first.is_ok(), "{diag}");
                     let index = savepoints.iter().rposition(|saved| saved == &name).unwrap();
@@ -418,9 +437,7 @@ fn randomized_transaction_sequences_match_resident_reference() {
                 }
                 5 => {
                     let name = savepoints[rng.below(savepoints.len())].clone();
-                    let first = disk
-                        .rollback_to_savepoint(&name)
-                        .map_err(|e| e.to_string());
+                    let first = disk.rollback_to_savepoint(&name).map_err(|e| e.to_string());
                     let second = resident
                         .rollback_to_savepoint(&name)
                         .map_err(|e| e.to_string());

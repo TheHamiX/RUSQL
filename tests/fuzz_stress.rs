@@ -1,9 +1,7 @@
 #[path = "fuzz_support/mod.rs"]
 mod fuzz_support;
 
-use fuzz_support::{
-    cases, diagnostic, seed, Rng, TempDir, CONCURRENCY_SEED, RESOURCE_SEED,
-};
+use fuzz_support::{cases, diagnostic, seed, Rng, TempDir, CONCURRENCY_SEED, RESOURCE_SEED};
 use rusql::v2::disk::Database as DiskDatabase;
 use rusql::{
     DatabaseOptions, ExecutionLimits, Limits, MemoryDatabase, QueryLimits, QueryResult, Value,
@@ -38,10 +36,7 @@ fn resource_exhaustion_fuzz_target() {
         };
         db.set_query_limits(query_limits);
         db.set_execution_limits(execution_limits);
-        let long = format!(
-            "SELECT {} FROM t",
-            vec!["1"; 2 + rng.below(40)].join("+")
-        );
+        let long = format!("SELECT {} FROM t", vec!["1"; 2 + rng.below(40)].join("+"));
         for sql in [
             long.as_str(),
             "SELECT n FROM t",
@@ -103,11 +98,9 @@ fn resource_exhaustion_fuzz_target() {
             max_metadata_bytes: 32 + rng.below(256),
             ..DatabaseOptions::default()
         };
-        let mut disk =
-            DiskDatabase::open_with_options(&path, options.clone()).unwrap();
-        let setup = disk.execute_sql(
-            "CREATE TABLE t(n INTEGER); INSERT INTO t VALUES (1), (2), (3)",
-        );
+        let mut disk = DiskDatabase::open_with_options(&path, options.clone()).unwrap();
+        let setup =
+            disk.execute_sql("CREATE TABLE t(n INTEGER); INSERT INTO t VALUES (1), (2), (3)");
         if let Err(error) = &setup {
             assert!(!error.to_string().is_empty(), "case={case}");
         }
@@ -224,9 +217,7 @@ fn concurrency_stress_fuzz_target() {
                         other => panic!("expected snapshot count, got {other:?}"),
                     }
                 } else {
-                    let results = reader
-                        .execute_sql("SELECT v FROM t WHERE id = 0")
-                        .unwrap();
+                    let results = reader.execute_sql("SELECT v FROM t WHERE id = 0").unwrap();
                     let value = match results.last() {
                         Some(QueryResult::Select { rows, .. }) => rows[0][0].as_i64().unwrap(),
                         other => panic!("expected reader SELECT, got {other:?}"),

@@ -245,7 +245,11 @@ fn sqlite_import_fuzz_target() {
             seed,
             target,
             case,
-            &format!("fixture={name} mutation={mutation} original={} mutated={}", original.len(), mutated.len()),
+            &format!(
+                "fixture={name} mutation={mutation} original={} mutated={}",
+                original.len(),
+                mutated.len()
+            ),
         );
         let temp = TempDir::new("sqlite-import");
         let source = temp.path("source.sqlite");
@@ -260,7 +264,10 @@ fn sqlite_import_fuzz_target() {
         match outcome {
             Ok(mut db) => {
                 let probe = db.execute_sql("SELECT 1").map_err(|e| e.to_string());
-                assert!(probe.is_ok(), "imported database unusable: {probe:?}; {diag}");
+                assert!(
+                    probe.is_ok(),
+                    "imported database unusable: {probe:?}; {diag}"
+                );
                 drop(db);
             }
             Err(error) => {

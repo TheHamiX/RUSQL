@@ -1,9 +1,7 @@
 #[path = "fuzz_support/mod.rs"]
 mod fuzz_support;
 
-use fuzz_support::{
-    cases, diagnostic, fixture, seed, Rng, TempDir, PATH_SEED,
-};
+use fuzz_support::{cases, diagnostic, fixture, seed, Rng, TempDir, PATH_SEED};
 use rusql::v2::disk::Database as DiskDatabase;
 use rusql::{QueryResult, Value};
 
@@ -41,36 +39,35 @@ fn path_security_fuzz_target() {
         std::fs::create_dir(&nested).unwrap();
         let dotted = nested.join("..").join("normal.db");
         {
-            let mut db = DiskDatabase::open(&dotted).unwrap_or_else(|error| {
-                panic!("{diag}: dotted path failed: {error}")
-            });
+            let mut db = DiskDatabase::open(&dotted)
+                .unwrap_or_else(|error| panic!("{diag}: dotted path failed: {error}"));
             db.execute_sql(&format!(
                 "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES ({}, 'ok')",
                 case + 1
             ))
             .unwrap_or_else(|error| panic!("{diag}: {error}"));
         }
-        assert!(temp.path("normal.db").exists(), "dotted path escaped; {diag}");
+        assert!(
+            temp.path("normal.db").exists(),
+            "dotted path escaped; {diag}"
+        );
         {
             let mut reopened = DiskDatabase::open(temp.path("normal.db")).unwrap();
             assert_eq!(
                 disk_rows(&mut reopened, "SELECT id, v FROM t ORDER BY id"),
-                vec![vec![Value::Integer(case as i64 + 1), Value::Text("ok".into())]],
+                vec![vec![
+                    Value::Integer(case as i64 + 1),
+                    Value::Text("ok".into())
+                ]],
                 "{diag}"
             );
         }
-        let names = [
-            "پایگاه داده.db",
-            "with space.db",
-            "a.b.c.db",
-            "dot.name.db",
-        ];
+        let names = ["پایگاه داده.db", "with space.db", "a.b.c.db", "dot.name.db"];
         let name = names[rng.below(names.len())];
         let unicode_path = temp.path(name);
         {
-            let mut db = DiskDatabase::open(&unicode_path).unwrap_or_else(|error| {
-                panic!("{diag}: filename {name:?} failed: {error}")
-            });
+            let mut db = DiskDatabase::open(&unicode_path)
+                .unwrap_or_else(|error| panic!("{diag}: filename {name:?} failed: {error}"));
             db.execute_sql("CREATE TABLE t(n INTEGER); INSERT INTO t VALUES (7)")
                 .unwrap_or_else(|error| panic!("{diag}: {name:?}: {error}"));
             assert_eq!(
@@ -115,7 +112,11 @@ fn malformed_sqlite_security_fuzz_target() {
             seed,
             target,
             case,
-            &format!("len={} head={:?}", bytes.len(), &bytes[..bytes.len().min(16)]),
+            &format!(
+                "len={} head={:?}",
+                bytes.len(),
+                &bytes[..bytes.len().min(16)]
+            ),
         );
         match DiskDatabase::import(&source, &destination) {
             Ok(_) => panic!("malformed SQLite accepted; {diag}"),

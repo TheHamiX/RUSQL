@@ -1,17 +1,12 @@
 #[path = "fuzz_support/mod.rs"]
 mod fuzz_support;
 
-use fuzz_support::{
-    cases, diagnostic, seed, Rng, TempDir, CORRUPTION_SEED, CRASH_SEED,
-};
+use fuzz_support::{cases, diagnostic, seed, Rng, TempDir, CORRUPTION_SEED, CRASH_SEED};
 use rusql::v2::disk::Database as DiskDatabase;
 use rusql::{QueryResult, Value};
 use std::path::Path;
 
-fn disk_rows(
-    db: &mut DiskDatabase,
-    sql: &str,
-) -> std::result::Result<Vec<Vec<Value>>, String> {
+fn disk_rows(db: &mut DiskDatabase, sql: &str) -> std::result::Result<Vec<Vec<Value>>, String> {
     let results = db.execute_sql(sql).map_err(|error| error.to_string())?;
     match results.into_iter().last() {
         Some(QueryResult::Select { rows, .. }) => Ok(rows),
@@ -38,12 +33,7 @@ fn malformed_database_files_fuzz_target() {
     let target = "malformed_database_files";
     let seed = seed(CORRUPTION_SEED);
     let mut rng = Rng::new(seed);
-    let fixed: [&[u8]; 4] = [
-        b"",
-        b"RUSQL\n",
-        b"SQLite format 3\0",
-        b"RUSQLW1\0",
-    ];
+    let fixed: [&[u8]; 4] = [b"", b"RUSQL\n", b"SQLite format 3\0", b"RUSQLW1\0"];
     let count = cases(10);
     for case in 0..count {
         let temp = TempDir::new("malformed-db");
@@ -71,7 +61,10 @@ fn malformed_database_files_fuzz_target() {
         match DiskDatabase::open(&path) {
             Ok(mut db) => {
                 let probe = db.execute_sql("SELECT 1").map_err(|e| e.to_string());
-                assert!(probe.is_ok(), "opened database is unusable: {probe:?}; {diag}");
+                assert!(
+                    probe.is_ok(),
+                    "opened database is unusable: {probe:?}; {diag}"
+                );
                 drop(db);
             }
             Err(error) => {
@@ -112,9 +105,7 @@ fn disk_corruption_fuzz_target() {
         .collect();
     files.sort_by(|left, right| left.0.cmp(&right.0));
     assert!(
-        files
-            .iter()
-            .any(|(name, _)| name.to_string_lossy() == "db"),
+        files.iter().any(|(name, _)| name.to_string_lossy() == "db"),
         "base database file missing"
     );
     let count = cases(10);
@@ -280,6 +271,9 @@ fn crash_recovery_fuzz_target() {
         drop(db);
         let mut reopened = DiskDatabase::open(&path).unwrap();
         let reopened_rows = disk_rows(&mut reopened, "SELECT id, v FROM t ORDER BY id").unwrap();
-        assert_eq!(reopened_rows, after, "post-recovery reopen changed rows; {diag}");
+        assert_eq!(
+            reopened_rows, after,
+            "post-recovery reopen changed rows; {diag}"
+        );
     }
 }
