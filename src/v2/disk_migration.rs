@@ -1056,6 +1056,7 @@ fn migrate_with_hook(
     let mut db = Database {
         shared: Arc::new(Mutex::new(Shared {
             store,
+            catalog_cache: None,
             writer: None,
             next_connection: 1,
         })),
@@ -1065,6 +1066,7 @@ fn migrate_with_hook(
         options: options.clone(),
         spill: Config::default(),
         connection: 1,
+        statement_cache: Mutex::default(),
         changes: 0,
         last_insert_rowid: 0,
     };

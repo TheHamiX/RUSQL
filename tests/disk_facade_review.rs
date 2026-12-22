@@ -174,3 +174,35 @@ fn read_only_atomic_and_pinned_snapshot_do_not_admit_writer_or_revalidate_rows()
     assert_eq!(pinned.commit_seq(), sequence);
     writer.rollback().unwrap();
 }
+
+#[test]
+fn cached_syntax_rebinds_on_schema_change_and_does_not_capture_values_or_temps() {
+    let temp = Temp::new();
+    let mut db = Database::open(temp.file()).unwrap();
+    db.set_statement_cache_capacity(2);
+    let mut peer = db.connect().unwrap();
+    let prepared = db.prepare_cached("SELECT * FROM t WHERE id=?").unwrap();
+    assert!(db.query_prepared(&prepared, &[Value::Integer(1)]).is_err());
+    peer.execute_sql("CREATE TABLE t(id INT); INSERT INTO t VALUES (1),(2)")
+        .unwrap();
+    let read = |conn: &Database, id| {
+        conn.query_prepared(&prepared, &[Value::Integer(id)])
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(read(&db, 1), vec![Value::Integer(1)]);
+    db.execute_sql("CREATE TEMP TABLE t(id INT, label TEXT); INSERT INTO t VALUES(2, 'local')")
+        .unwrap();
+    assert_eq!(
+        read(&db, 2),
+        vec![Value::Integer(2), Value::Text("local".into())]
+    );
+    assert_eq!(read(&peer, 2), vec![Value::Integer(2)]);
+    db.clear_statement_cache();
+    db.set_statement_cache_capacity(0);
+    peer.execute_sql("ALTER TABLE t ADD COLUMN extra INT DEFAULT 42")
+        .unwrap();
+    assert_eq!(read(&peer, 1), vec![Value::Integer(1), Value::Integer(42)]);
+}

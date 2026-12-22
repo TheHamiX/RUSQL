@@ -22,6 +22,18 @@ fn point_and_short_range_probes_do_not_walk_unrelated_indexes() {
     db.bulk_insert("later", &[], (0..1024).map(|i| Ok(vec![Value::Integer(i)])))
         .unwrap();
     let snapshot = db.snapshot().unwrap();
+    // Repeated snapshots at one generation must reuse the decoded catalog,
+    // across connections, without holding a pager lease in the cache.
+    let peer = db.connect().unwrap();
+    reset_cache_counters();
+    let observed = peer.snapshot().unwrap();
+    assert_eq!(observed.commit_seq(), snapshot.commit_seq());
+    let repeated_reads = visits();
+    drop(observed);
+    db.set_metadata("version", vec![7]).unwrap();
+    assert_eq!(snapshot.metadata("version"), None);
+    assert_eq!(peer.metadata("version").unwrap(), Some(vec![7]));
+    drop(peer);
     let mut costs = Vec::new();
     for (sql, value) in [
         ("SELECT n FROM t WHERE k=1", 2),
@@ -41,6 +53,10 @@ fn point_and_short_range_probes_do_not_walk_unrelated_indexes() {
     drop(snapshot);
     drop(db);
     std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(
+        repeated_reads, 0,
+        "a cached snapshot should need no pager reads"
+    );
     assert!(
         costs.iter().all(|&cost| cost <= 60),
         "pager visits per probe {costs:?}"

@@ -799,6 +799,8 @@ struct SavepointEntry {
 }
 struct Shared {
     store: DiskStore,
+    // Only decoded, committed state. Caching a DiskSnapshot would pin old pages.
+    catalog_cache: Option<(u64, Arc<State>)>,
     writer: Option<u64>,
     next_connection: u64,
 }
@@ -810,6 +812,7 @@ pub struct Database {
     options: Options,
     spill: Config,
     connection: u64,
+    statement_cache: Mutex<crate::statement_cache::StatementCache>,
     /// Rows changed by the last INSERT, UPDATE or DELETE on this connection.
     changes: u64,
     /// Rowid of the last row inserted on this connection.
@@ -835,6 +838,7 @@ impl Database {
         let db = Self {
             shared: Arc::new(Mutex::new(Shared {
                 store,
+                catalog_cache: None,
                 writer: None,
                 next_connection: 1,
             })),
@@ -844,6 +848,7 @@ impl Database {
             options,
             spill: Config::default(),
             connection: 1,
+            statement_cache: Mutex::default(),
             changes: 0,
             last_insert_rowid: 0,
         };
@@ -946,6 +951,33 @@ impl Database {
     pub fn prepare(&self, sql: &str) -> Result<crate::PreparedStatement> {
         super::check_sql(sql, &self.options)?;
         Ok(crate::PreparedStatement::parse(sql)?)
+    }
+    /// Cache owned syntax only. Every execution still binds the current schema
+    /// and parameter values. Each connection starts with a 32-entry LRU.
+    pub fn prepare_cached(&self, sql: &str) -> Result<crate::PreparedStatement> {
+        super::check_sql(sql, &self.options)?;
+        let mut cache = self
+            .statement_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(stmt) = cache.get(sql) {
+            return Ok(stmt);
+        }
+        let stmt = crate::PreparedStatement::parse(sql)?;
+        cache.insert(stmt.clone());
+        Ok(stmt)
+    }
+    pub fn set_statement_cache_capacity(&mut self, capacity: usize) {
+        self.statement_cache
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_capacity(capacity);
+    }
+    pub fn clear_statement_cache(&mut self) {
+        self.statement_cache
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
     pub fn metadata(&self, key: &str) -> Result<Option<Vec<u8>>> {
         Ok(self.snapshot()?.metadata(key).map(<[u8]>::to_vec))
@@ -1105,11 +1137,31 @@ impl Database {
             options: self.options.clone(),
             spill: self.spill,
             connection: g.next_connection,
+            statement_cache: Mutex::default(),
             changes: 0,
             last_insert_rowid: 0,
         })
     }
-    fn load(pages: DiskSnapshot, options: Options, spill: Config) -> Result<Snapshot> {
+    fn load(shared: &mut Shared, options: Options, spill: Config) -> Result<Snapshot> {
+        let pages = shared.store.snapshot();
+        let seq = pages.commit_seq();
+        let state = match &shared.catalog_cache {
+            Some((generation, state)) if *generation == seq => Arc::clone(state),
+            _ => {
+                let state = Arc::new(Self::decode_catalog(&pages, &options)?);
+                shared.catalog_cache = Some((seq, Arc::clone(&state)));
+                state
+            }
+        };
+        Ok(Snapshot {
+            state,
+            pages,
+            options,
+            spill,
+            pragmas: Default::default(),
+        })
+    }
+    fn decode_catalog(pages: &DiskSnapshot, options: &Options) -> Result<State> {
         let state = if let Some(bytes) = pages.get(&[Value::Integer(META)])? {
             codec::recover_checkpoint(&bytes)?.0
         } else {
@@ -1127,14 +1179,8 @@ impl Database {
                 "disk schema contains row payloads",
             ));
         }
-        super::check_metadata(&state, &options)?;
-        Ok(Snapshot {
-            state: Arc::new(state),
-            pages,
-            options,
-            spill,
-            pragmas: crate::execution::PragmaSettings::default(),
-        })
+        super::check_metadata(&state, options)?;
+        Ok(state)
     }
     pub fn snapshot(&self) -> Result<Snapshot> {
         if let Some(tx) = &self.tx {
@@ -1146,11 +1192,11 @@ impl Database {
                 pragmas: self.pragmas,
             });
         }
-        let g = self
+        let mut g = self
             .shared
             .lock()
             .map_err(|_| Error::new(ErrorKind::Sql, "coordinator poisoned"))?;
-        let mut snapshot = Self::load(g.store.snapshot(), self.options.clone(), self.spill)?;
+        let mut snapshot = Self::load(&mut g, self.options.clone(), self.spill)?;
         snapshot.pragmas = self.pragmas;
         if self.temp.is_empty() {
             return Ok(snapshot);
@@ -1176,7 +1222,7 @@ impl Database {
         if g.writer.is_some() {
             return Err(Error::new(ErrorKind::Busy, "writer is active"));
         }
-        let mut state = Self::load(g.store.snapshot(), self.options.clone(), self.spill)?
+        let mut state = Self::load(&mut g, self.options.clone(), self.spill)?
             .state
             .as_ref()
             .clone();
@@ -1398,7 +1444,7 @@ impl Database {
         }
     }
     pub fn query(&self, sql: &str) -> Result<Cursor> {
-        self.snapshot()?.query(sql)
+        self.query_params(sql, &[])
     }
     /// Execute a SQL script without collecting output, like one `sqlite3_exec`
     /// call. Statements run in order and stop at the first error. Without an
@@ -1426,10 +1472,10 @@ impl Database {
         self.last_insert_rowid
     }
     pub fn query_params(&self, sql: &str, values: &[Value]) -> Result<Cursor> {
-        self.snapshot()?.query_params(sql, values)
+        self.query_prepared(&self.prepare_cached(sql)?, values)
     }
     pub fn query_named(&self, sql: &str, values: &[(&str, Value)]) -> Result<Cursor> {
-        self.snapshot()?.query_named(sql, values)
+        self.query_prepared_named(&self.prepare_cached(sql)?, values)
     }
     pub fn query_prepared(
         &self,
@@ -1446,7 +1492,7 @@ impl Database {
         self.snapshot()?.query_prepared_named(prepared, values)
     }
     pub fn execute_named(&mut self, sql: &str, values: &[(&str, Value)]) -> Result<QueryResult> {
-        let prepared = self.prepare(sql)?;
+        let prepared = self.prepare_cached(sql)?;
         self.execute_prepared_named(&prepared, values)
     }
     pub fn execute_prepared_named(
@@ -1459,7 +1505,7 @@ impl Database {
         self.execute_bound(&prepared.inner.statement, &bindings, false)
     }
     pub fn execute_params(&mut self, sql: &str, values: &[Value]) -> Result<QueryResult> {
-        let p = self.prepare(sql)?;
+        let p = self.prepare_cached(sql)?;
         self.execute_prepared(&p, values)
     }
     pub fn execute_prepared(
