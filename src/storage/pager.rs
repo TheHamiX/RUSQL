@@ -9,7 +9,7 @@ use super::wal::{
     ReplaceBarrier, StorageError, StorageErrorKind, StorageResult,
 };
 use crate::Value;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::ops::Bound as RangeBound;
@@ -76,13 +76,19 @@ enum Node {
     Leaf(Vec<(Key, ValueRef)>),
     Branch(Vec<(Key, PageId)>),
 }
+struct CachedPage {
+    bytes: Arc<[u8; PAGE]>,
+    decoded: Option<Arc<Node>>,
+    tick: u64,
+}
 struct Inner {
     file: File,
     backend: Box<dyn IoBackend + Send>,
     factory: IoFactory,
     observer: Option<PagerObserver>,
     lock: File,
-    cache: BTreeMap<PageId, (Arc<[u8; PAGE]>, u64)>,
+    cache: BTreeMap<PageId, CachedPage>,
+    recency: BTreeSet<(u64, PageId)>,
     tick: u64,
     options: PagerOptions,
     path: PathBuf,
@@ -132,7 +138,7 @@ impl Drop for PagedSnapshot {
 pub struct RangeCursor {
     snapshot: PagedSnapshot,
     stack: Vec<(PageId, usize)>,
-    pending: VecDeque<(Key, ValueRef)>,
+    pending: Option<(Arc<Node>, usize)>,
     lower: Option<Key>,
     upper: Option<Key>,
     failed: bool,
@@ -377,6 +383,7 @@ impl PagedMap {
                     observer,
                     lock,
                     cache: BTreeMap::new(),
+                    recency: BTreeSet::new(),
                     tick: 0,
                     options,
                     path,
@@ -712,21 +719,23 @@ impl Inner {
             return Err(corrupt("null page reference"));
         }
         self.tick = self.tick.wrapping_add(1);
-        if let Some((page, tick)) = self.cache.get_mut(&id) {
-            *tick = self.tick;
+        if let Some(page) = self.cache.get_mut(&id) {
+            self.recency.remove(&(page.tick, id));
+            page.tick = self.tick;
+            self.recency.insert((self.tick, id));
             CACHE_HITS.fetch_add(1, AtomicOrdering::Relaxed);
-            return Ok(page.clone());
+            return Ok(page.bytes.clone());
         }
         CACHE_MISSES.fetch_add(1, AtomicOrdering::Relaxed);
         while self.cache.len() >= self.options.cache_pages {
             let victim = self
-                .cache
+                .recency
                 .iter()
-                .filter(|(_, (page, _))| Arc::strong_count(page) == 1)
-                .min_by_key(|(_, (_, tick))| *tick)
-                .map(|(id, _)| *id)
+                .find(|(_, id)| Arc::strong_count(&self.cache[id].bytes) == 1)
+                .copied()
                 .ok_or_else(|| err(StorageErrorKind::Limit, "all cached pages are pinned"))?;
-            self.cache.remove(&victim);
+            self.recency.remove(&victim);
+            self.cache.remove(&victim.1);
         }
         let offset = id
             .checked_mul(PAGE as u64)
@@ -751,7 +760,15 @@ impl Inner {
             return Err(corrupt("page identity/checksum mismatch"));
         }
         let page = Arc::new(bytes);
-        self.cache.insert(id, (page.clone(), self.tick));
+        self.cache.insert(
+            id,
+            CachedPage {
+                bytes: page.clone(),
+                decoded: None,
+                tick: self.tick,
+            },
+        );
+        self.recency.insert((self.tick, id));
         Ok(page)
     }
     fn append(
@@ -797,12 +814,22 @@ impl Inner {
         self.observe(PagerBarrier::BeforePageWrite)?;
         write_all_at(self.backend.as_mut(), offset, &page).map_err(unknown)?;
         self.observe(PagerBarrier::AfterPageWrite)?;
-        self.cache.remove(&id);
+        if let Some(entry) = self.cache.remove(&id) {
+            self.recency.remove(&(entry.tick, id));
+        }
         Ok(())
     }
     fn node(&mut self, id: PageId) -> StorageResult<Node> {
         let page = self.read(id)?;
-        let node = decode_node(page[4], &page[48..48 + u32at(page.as_ref(), 36) as usize])?;
+        // Writers need ownership of the edited node. Reuse the decoded copy
+        // when a previous lookup warmed this path and no cursor retains it.
+        if let Some(node) = self.cache.get_mut(&id).and_then(|p| p.decoded.take()) {
+            return Ok(Arc::unwrap_or_clone(node));
+        }
+        Self::decode_checked(id, &page)
+    }
+    fn decode_checked(id: PageId, page: &[u8; PAGE]) -> StorageResult<Node> {
+        let node = decode_node(page[4], &page[48..48 + u32at(page, 36) as usize])?;
         if let Node::Branch(children) = &node {
             // Immutable children are allocated before their parent. This also
             // rejects cycles without maintaining an unbounded visited set.
@@ -824,13 +851,19 @@ impl Inner {
         }
         Ok(node)
     }
-    fn node_at(&mut self, id: PageId, seq: u64, lsn: u64) -> StorageResult<Node> {
+    fn node_at(&mut self, id: PageId, seq: u64, lsn: u64) -> StorageResult<Arc<Node>> {
         let page = self.read(id)?;
         if u64at(page.as_ref(), 16) > seq || u64at(page.as_ref(), 24) > lsn {
             return Err(corrupt("page exceeds snapshot frontier"));
         }
-        drop(page);
-        self.node(id)
+        // A cached parse never bypasses the requesting snapshot's frontier.
+        let entry = self.cache.get_mut(&id).expect("read populated cache");
+        if let Some(node) = &entry.decoded {
+            return Ok(node.clone());
+        }
+        let node = Arc::new(Self::decode_checked(id, &page)?);
+        entry.decoded = Some(node.clone());
+        Ok(node)
     }
     fn value(&mut self, r: &ValueRef, seq: u64, lsn: u64) -> StorageResult<Vec<u8>> {
         let len = usize::try_from(r.len).map_err(|_| corrupt("value length overflow"))?;
@@ -873,7 +906,7 @@ impl Inner {
     }
 }
 impl PagedSnapshot {
-    fn node(&self, id: PageId) -> StorageResult<Node> {
+    fn node(&self, id: PageId) -> StorageResult<Arc<Node>> {
         self.inner
             .lock()
             .map_err(|_| corrupt("pager lock poisoned"))?
@@ -887,7 +920,7 @@ impl PagedSnapshot {
             if depth > 64 {
                 return Err(corrupt("tree depth/cycle limit exceeded"));
             }
-            match self.node(id)? {
+            match self.node(id)?.as_ref() {
                 Node::Branch(children) => {
                     let i = children
                         .partition_point(|(separator, _)| separator.as_slice() <= key)
@@ -917,7 +950,7 @@ impl PagedSnapshot {
             } else {
                 vec![(self.root, 0)]
             },
-            pending: VecDeque::new(),
+            pending: None,
             lower,
             upper,
             failed: false,
@@ -1113,13 +1146,21 @@ impl Iterator for RangeCursor {
             return None;
         }
         loop {
-            if let Some((key, r)) = self.pending.pop_front() {
-                if r.deleted || self.lower.as_ref().is_some_and(|b| &key < b) {
+            if let Some((node, pos)) = &mut self.pending {
+                let Node::Leaf(entries) = node.as_ref() else {
+                    unreachable!("only leaves are pending")
+                };
+                let Some((key, r)) = entries.get(*pos) else {
+                    self.pending = None;
+                    continue;
+                };
+                *pos += 1;
+                if r.deleted {
                     continue;
                 }
-                if self.upper.as_ref().is_some_and(|b| &key >= b) {
+                if self.upper.as_ref().is_some_and(|b| key >= b) {
                     self.stack.clear();
-                    self.pending.clear();
+                    self.pending = None;
                     return None;
                 }
                 let result = self
@@ -1128,9 +1169,9 @@ impl Iterator for RangeCursor {
                     .lock()
                     .map_err(|_| corrupt("pager lock poisoned"))
                     .and_then(|mut inner| {
-                        inner.value(&r, self.snapshot.commit_seq, self.snapshot.lsn)
+                        inner.value(r, self.snapshot.commit_seq, self.snapshot.lsn)
                     })
-                    .map(|v| (key, v));
+                    .map(|v| (key.clone(), v));
                 if result.is_err() {
                     self.failed = true;
                 }
@@ -1141,25 +1182,37 @@ impl Iterator for RangeCursor {
                 self.failed = true;
                 return Some(Err(corrupt("tree depth/cycle limit exceeded")));
             }
-            match self.snapshot.node(id) {
-                Ok(Node::Leaf(entries)) => self.pending = entries.into(),
-                Ok(Node::Branch(children)) => {
+            let node = match self.snapshot.node(id) {
+                Ok(node) => node,
+                Err(e) => {
+                    self.failed = true;
+                    return Some(Err(e));
+                }
+            };
+            match node.as_ref() {
+                Node::Leaf(entries) => {
+                    let first = self
+                        .lower
+                        .as_ref()
+                        .map_or(0, |lower| entries.partition_point(|(key, _)| key < lower));
+                    self.pending = Some((node, first));
+                }
+                Node::Branch(children) => {
                     let first = self.lower.as_ref().map_or(0, |lower| {
                         children
                             .partition_point(|(key, _)| key <= lower)
                             .saturating_sub(1)
                     });
-                    for (_, child) in children.into_iter().skip(first).rev() {
-                        self.stack.push((child, depth + 1));
+                    let end = self.upper.as_ref().map_or(children.len(), |upper| {
+                        children.partition_point(|(key, _)| key < upper)
+                    });
+                    for (_, child) in children[..end].iter().skip(first).rev() {
+                        self.stack.push((*child, depth + 1));
                     }
                     if self.stack.len() > 4096 {
                         self.failed = true;
                         return Some(Err(corrupt("tree traversal stack limit")));
                     }
-                }
-                Err(e) => {
-                    self.failed = true;
-                    return Some(Err(e));
                 }
             }
         }
