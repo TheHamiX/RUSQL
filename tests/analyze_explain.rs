@@ -362,6 +362,14 @@ fn plans_match_across_engines_before_and_after_analyze() {
     legacy::tag(&mut legacy, "ANALYZE");
     resident::tag(&mut resident, "ANALYZE");
     disk::tag(&mut disk, "ANALYZE");
+    assert_eq!(
+        legacy::explain(&mut legacy, explain_query),
+        resident::explain(&mut resident, explain_query)
+    );
+    assert_eq!(
+        legacy::explain(&mut legacy, explain_query),
+        disk::explain(&mut disk, explain_query)
+    );
     for query in queries {
         let expected = legacy::query_plan(&mut legacy, query);
         assert_eq!(
