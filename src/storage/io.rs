@@ -6,7 +6,9 @@
 
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io;
+#[cfg(not(any(unix, windows)))]
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -48,8 +50,8 @@ pub fn reset_io_counters() {
 /// progress. `sync_all` includes file metadata; `sync_data` need not.
 ///
 /// A backend must not report more bytes than the supplied buffer contains.
-/// The standard backend uses safe seek/read/write and requires exclusive access
-/// to the file cursor (do not concurrently operate on cloned OS file handles).
+/// FileIo uses positional I/O on Unix. On other platforms, avoid concurrent
+/// operations on cloned handles that share the same file position.
 pub trait IoBackend {
     fn read_at(&mut self, offset: u64, buffer: &mut [u8]) -> io::Result<usize>;
     fn write_at(&mut self, offset: u64, buffer: &[u8]) -> io::Result<usize>;
@@ -82,15 +84,29 @@ impl FileIo {
 
 impl IoBackend for FileIo {
     fn read_at(&mut self, offset: u64, buffer: &mut [u8]) -> io::Result<usize> {
-        self.file.seek(SeekFrom::Start(offset))?;
-        let read = self.file.read(buffer)?;
+        #[cfg(unix)]
+        let read = std::os::unix::fs::FileExt::read_at(&self.file, buffer, offset)?;
+        #[cfg(windows)]
+        let read = std::os::windows::fs::FileExt::seek_read(&self.file, buffer, offset)?;
+        #[cfg(not(any(unix, windows)))]
+        let read = {
+            self.file.seek(SeekFrom::Start(offset))?;
+            self.file.read(buffer)?
+        };
         READ_BYTES.fetch_add(read as u64, Ordering::Relaxed);
         READ_OPS.fetch_add(1, Ordering::Relaxed);
         Ok(read)
     }
     fn write_at(&mut self, offset: u64, buffer: &[u8]) -> io::Result<usize> {
-        self.file.seek(SeekFrom::Start(offset))?;
-        let written = self.file.write(buffer)?;
+        #[cfg(unix)]
+        let written = std::os::unix::fs::FileExt::write_at(&self.file, buffer, offset)?;
+        #[cfg(windows)]
+        let written = std::os::windows::fs::FileExt::seek_write(&self.file, buffer, offset)?;
+        #[cfg(not(any(unix, windows)))]
+        let written = {
+            self.file.seek(SeekFrom::Start(offset))?;
+            self.file.write(buffer)?
+        };
         WRITE_BYTES.fetch_add(written as u64, Ordering::Relaxed);
         WRITE_OPS.fetch_add(1, Ordering::Relaxed);
         Ok(written)
@@ -357,4 +373,28 @@ pub fn save_atomic_with_io<S: SaveIo>(
     // Rename already published the new file; legacy never fails after it.
     let _ = io.sync_directory(dir);
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod positional_tests {
+    use super::*;
+    use std::io::Seek;
+    #[test]
+    fn file_io_leaves_the_shared_file_position_unchanged() {
+        let path = std::env::temp_dir().join(format!("rusql-positional-{}", std::process::id()));
+        let mut source = std::fs::OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let mut backend = FileIo::new(source.try_clone().unwrap());
+        write_all_at(&mut backend, 3, b"content").unwrap();
+        assert_eq!(source.stream_position().unwrap(), 0);
+        let mut bytes = [0; 7];
+        read_exact_at(&mut backend, 3, &mut bytes).unwrap();
+        assert_eq!(&bytes, b"content");
+        assert_eq!(source.stream_position().unwrap(), 0);
+    }
 }
