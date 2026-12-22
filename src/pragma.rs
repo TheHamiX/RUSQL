@@ -242,6 +242,7 @@ pub(crate) fn schema(name: &str, arg: Option<&Value>) -> Result<Vec<String>> {
             ]
         }
         "integrity_check" => &["integrity_check"],
+        "quick_check" => &["quick_check"],
         "foreign_keys" => {
             if arg.is_some() {
                 &[]
@@ -476,7 +477,7 @@ pub(crate) fn rows(
             }
             rows
         }
-        "integrity_check" => vec![vec![Value::Text("ok".into())]],
+        "integrity_check" | "quick_check" => vec![vec![Value::Text("ok".into())]],
         "foreign_keys" => vec![vec![Value::Integer(i64::from(settings.foreign_keys))]],
         "case_sensitive_like" => vec![vec![Value::Integer(i64::from(
             settings.case_sensitive_like,

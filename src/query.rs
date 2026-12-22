@@ -724,6 +724,27 @@ fn run(statement: &Statement, bindings: &Bindings<'_>) -> Result<QueryResult> {
             offset,
         } => exec::values_rows(rows, order_by, limit, offset, bindings),
         Statement::Pragma { name, argument } => {
+            if matches!(name.as_str(), "integrity_check" | "quick_check") {
+                for table in context.catalog.tables.values() {
+                    table.validate_schema()?;
+                    for row in &table.rows {
+                        bindings.step(1)?;
+                        table.validate_row(row)?;
+                    }
+                    if name == "integrity_check" {
+                        let mut rebuilt = table.clone();
+                        rebuilt.rebuild_indexes()?;
+                        for (key, index) in &table.indexes {
+                            if rebuilt.indexes[key].map != index.map {
+                                return Err(Error::new(format!("inconsistent index '{key}'")));
+                            }
+                        }
+                    }
+                }
+                if name == "integrity_check" {
+                    crate::constraints::validate_local_bound(context.catalog, bindings)?;
+                }
+            }
             let (columns, rows) = crate::pragma::rows(
                 context.catalog,
                 name,

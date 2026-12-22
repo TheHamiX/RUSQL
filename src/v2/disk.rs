@@ -27,6 +27,8 @@ use std::{
 #[path = "disk_insert.rs"]
 mod insert;
 use insert::{insert_positions, insert_values};
+#[path = "disk_integrity.rs"]
+mod integrity;
 #[path = "disk_interchange.rs"]
 pub mod interchange;
 #[path = "disk_migration.rs"]
@@ -608,6 +610,9 @@ fn selected_index(
 }
 
 impl DiskRead for Snapshot {
+    fn check_integrity(&self, inspection: &disk_query::Inspection<'_>) -> crate::Result<()> {
+        self.verify_storage(inspection.bindings, inspection.quick)
+    }
     fn covering_probe(
         &self,
         name: &str,

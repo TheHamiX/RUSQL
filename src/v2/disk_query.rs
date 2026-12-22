@@ -17,12 +17,35 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
+/// A read-only inspection shares work and cancellation limits with the query.
+pub struct Inspection<'a> {
+    pub(crate) bindings: &'a Bindings<'a>,
+    pub quick: bool,
+}
+impl Inspection<'_> {
+    pub fn step(&self, work: u64) -> Result<()> {
+        self.bindings.step(work)
+    }
+}
+
 /// The catalog supplies descriptors only. Scans must retain their immutable
 /// statement snapshot, use stable row order, and decode rows incrementally.
 pub type RowScan<'a> = Box<dyn Iterator<Item = Result<(u64, Row)>> + 'a>;
 pub trait DiskRead {
     fn catalog(&self) -> &Catalog;
     fn scan(&self, table: &str) -> Result<RowScan<'_>>;
+    /// Validate accessible table records. Persistent sources also check their
+    /// own physical index entries when a full inspection is requested.
+    fn check_integrity(&self, inspection: &Inspection<'_>) -> Result<()> {
+        for (name, table) in &self.catalog().tables {
+            table.validate_schema()?;
+            for row in self.scan(name)? {
+                inspection.step(1)?;
+                table.validate_row(&row?.1)?;
+            }
+        }
+        Ok(())
+    }
     /// Optional equality candidate scan on a leading column prefix of an
     /// index, in stable source order. Implementations must return a superset
     /// of matches under Value's SQL equality; predicates are rechecked by the
@@ -800,6 +823,12 @@ fn run(context: &Context<'_>, statement: &Statement, bindings: &Bindings<'_>) ->
             offset,
         } => values_rows(context, rows, order_by, limit, offset, bindings),
         Statement::Pragma { name, argument } => {
+            if matches!(name.as_str(), "integrity_check" | "quick_check") {
+                context.source.check_integrity(&Inspection {
+                    bindings,
+                    quick: name == "quick_check",
+                })?;
+            }
             let (columns, rows) = crate::pragma::rows(
                 context.source.catalog(),
                 name,
