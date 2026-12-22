@@ -1214,9 +1214,9 @@ fn source(
     let mut indices = Vec::with_capacity(names.len());
     let mut final_names: Names = Vec::with_capacity(names.len());
     for (_, start, len) in &ordered {
-        for position in *start..*start + *len {
+        for (position, name) in names.iter().enumerate().skip(*start).take(*len) {
             indices.push(position);
-            final_names.push(names[position].clone());
+            final_names.push(name.clone());
         }
     }
     if indices
