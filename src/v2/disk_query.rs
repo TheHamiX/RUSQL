@@ -1247,9 +1247,7 @@ fn select_rows(
                         .collect::<Result<Vec<_>>>()?
                 };
                 let included = match window.filter.as_deref() {
-                    Some(filter) => sql_truthy(&eval_expr_bound(
-                        filter, &scope, None, bindings,
-                    )?)?,
+                    Some(filter) => sql_truthy(&eval_expr_bound(filter, &scope, None, bindings)?)?,
                     None => true,
                 };
                 inputs.push(crate::eval::WindowInput {

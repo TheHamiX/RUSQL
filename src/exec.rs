@@ -779,10 +779,14 @@ pub(crate) fn ctas_static_types(
                     _ => Some(crate::value::DataType::Boolean),
                 },
                 Expr::Function { name, args, .. } => match name.as_str() {
-                    "count" | "length" | "instr" | "unicode" | "json_array_length"
-                    | "json_valid" | "json_error_position" | "unixepoch" => {
-                        Some(crate::value::DataType::Integer)
-                    }
+                    "count"
+                    | "length"
+                    | "instr"
+                    | "unicode"
+                    | "json_array_length"
+                    | "json_valid"
+                    | "json_error_position"
+                    | "unixepoch" => Some(crate::value::DataType::Integer),
                     "avg" | "round" | "sqrt" | "power" | "sign" | "julianday" => {
                         Some(crate::value::DataType::Real)
                     }
@@ -798,9 +802,10 @@ pub(crate) fn ctas_static_types(
                     | "json_insert" | "json_replace" | "json_set" | "json_remove"
                     | "json_patch" | "json_pretty" | "json_quote" | "json_type"
                     | "json_array_insert" => Some(crate::value::DataType::Text),
-                    "jsonb" | "jsonb_array" | "jsonb_object" | "jsonb_insert"
-                    | "jsonb_replace" | "jsonb_set" | "jsonb_remove" | "jsonb_patch"
-                    | "jsonb_array_insert" => Some(crate::value::DataType::Blob),
+                    "jsonb" | "jsonb_array" | "jsonb_object" | "jsonb_insert" | "jsonb_replace"
+                    | "jsonb_set" | "jsonb_remove" | "jsonb_patch" | "jsonb_array_insert" => {
+                        Some(crate::value::DataType::Blob)
+                    }
                     _ => None,
                 },
                 Expr::Case {
@@ -3258,9 +3263,9 @@ pub(crate) fn run_select(
                         .collect::<Result<Vec<_>>>()?
                 };
                 let included = match window.filter.as_deref() {
-                    Some(filter) => crate::eval::sql_truthy(&eval_expr_bound(
-                        filter, scope, None, bindings,
-                    )?)?,
+                    Some(filter) => {
+                        crate::eval::sql_truthy(&eval_expr_bound(filter, scope, None, bindings)?)?
+                    }
                     None => true,
                 };
                 inputs.push(crate::eval::WindowInput {

@@ -34,9 +34,7 @@ pub(crate) fn children(expr: &Expr) -> Vec<&Expr> {
             vec![expr]
         }
         Expr::Binary { left, right, .. } => vec![left, right],
-        Expr::Function { args, filter, .. } => {
-            args.iter().chain(filter.as_deref()).collect()
-        }
+        Expr::Function { args, filter, .. } => args.iter().chain(filter.as_deref()).collect(),
         Expr::Window(window) => window
             .args
             .iter()

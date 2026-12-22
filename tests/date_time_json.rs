@@ -191,7 +191,10 @@ fn json_scalar_functions_match_between_engines() {
             &disk,
             "SELECT json(' { \"this\" : \"is\", \"a\": [ \"test\" ] } '), json('{x:35}')"
         ),
-        vec![vec![t("{\"this\":\"is\",\"a\":[\"test\"]}"), t("{\"x\":35}")]]
+        vec![vec![
+            t("{\"this\":\"is\",\"a\":[\"test\"]}"),
+            t("{\"x\":35}")
+        ]]
     );
     assert_eq!(
         disk_rows(

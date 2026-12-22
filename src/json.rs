@@ -207,8 +207,7 @@ impl<'a> Parser<'a> {
     fn parse_nan(&mut self, negative: bool) -> std::result::Result<Json, ParseError> {
         let rest = &self.input[self.pos..];
         let length = if rest.len() >= 4
-            && (rest[..4].eq_ignore_ascii_case("qnan")
-                || rest[..4].eq_ignore_ascii_case("snan"))
+            && (rest[..4].eq_ignore_ascii_case("qnan") || rest[..4].eq_ignore_ascii_case("snan"))
         {
             4
         } else if rest.len() >= 3 && rest[..3].eq_ignore_ascii_case("nan") {
@@ -242,10 +241,7 @@ impl<'a> Parser<'a> {
             if rest.starts_with("0x") || rest.starts_with("0X") {
                 self.pos += 2;
                 let digits_start = self.pos;
-                while self
-                    .peek()
-                    .is_some_and(|ch| ch.is_ascii_hexdigit())
-                {
+                while self.peek().is_some_and(|ch| ch.is_ascii_hexdigit()) {
                     self.bump();
                 }
                 if self.pos == digits_start {
@@ -387,9 +383,7 @@ impl<'a> Parser<'a> {
                                     if (0xDC00..=0xDFFF).contains(&low) {
                                         let code =
                                             0x10000 + ((value - 0xD800) << 10) + (low - 0xDC00);
-                                        out.push(
-                                            char::from_u32(code).unwrap_or('\u{FFFD}'),
-                                        );
+                                        out.push(char::from_u32(code).unwrap_or('\u{FFFD}'));
                                         continue;
                                     }
                                 }
@@ -506,10 +500,7 @@ impl<'a> Parser<'a> {
 }
 
 fn identifier_start(ch: char) -> bool {
-    ch.is_ascii_alphabetic()
-        || ch == '_'
-        || ch == '$'
-        || (ch as u32 > 0x7f && !ch.is_whitespace())
+    ch.is_ascii_alphabetic() || ch == '_' || ch == '$' || (ch as u32 > 0x7f && !ch.is_whitespace())
 }
 
 fn identifier_continue(ch: char) -> bool {
@@ -564,8 +555,8 @@ fn parse_path(text: &str) -> std::result::Result<Vec<PathStep>, ()> {
                                     let mut value = 0u32;
                                     for _ in 0..4 {
                                         let digit = (*bytes.get(index).ok_or(())? as char)
-                                        .to_digit(16)
-                                        .ok_or(())?;
+                                            .to_digit(16)
+                                            .ok_or(())?;
                                         value = value * 16 + digit;
                                         index += 1;
                                     }
@@ -589,9 +580,7 @@ fn parse_path(text: &str) -> std::result::Result<Vec<PathStep>, ()> {
                     if start == index {
                         return Err(());
                     }
-                    steps.push(PathStep::Key(
-                        text[start..index].to_string(),
-                    ));
+                    steps.push(PathStep::Key(text[start..index].to_string()));
                 }
             }
             b'[' => {
@@ -760,9 +749,7 @@ fn json_input(value: Value) -> Result<Json> {
         Value::Integer(value) => Ok(Json::Int(value)),
         Value::Real(value) if value.is_nan() => Ok(Json::Null),
         Value::Real(value) => Ok(Json::Real(value)),
-        Value::Text(text) => {
-            parse_json_text(&text, true).map_err(|_| Error::new("malformed JSON"))
-        }
+        Value::Text(text) => parse_json_text(&text, true).map_err(|_| Error::new("malformed JSON")),
         Value::Blob(bytes) => jsonb_decode(&bytes).ok_or_else(|| Error::new("malformed JSON")),
     }
 }
@@ -1029,8 +1016,7 @@ pub(crate) fn eval_function(
                 let Some(path) = path_arg(&pair[0], scope, group, bindings)? else {
                     return Ok(Value::Null);
                 };
-                if mode == EditMode::ArrayInsert
-                    && !matches!(path.last(), Some(PathStep::Index(_)))
+                if mode == EditMode::ArrayInsert && !matches!(path.last(), Some(PathStep::Index(_)))
                 {
                     return Err(Error::new("JSON path error"));
                 }
@@ -1127,9 +1113,7 @@ pub(crate) fn eval_function(
                     return Err(Error::new("json_valid() flags must be an integer"));
                 };
                 if !(1..=15).contains(&flags) {
-                    return Err(Error::new(
-                        "json_valid() flags must be between 1 and 15",
-                    ));
+                    return Err(Error::new("json_valid() flags must be between 1 and 15"));
                 }
                 flags as u8
             } else {
@@ -1305,9 +1289,10 @@ fn remove(node: Json, path: &[PathStep]) -> Option<Json> {
             if let Some(position) = match index {
                 PathIndex::Append => None,
                 PathIndex::At(position) => (*position < items.len()).then_some(*position),
-                PathIndex::FromEnd(offset) => {
-                    items.len().checked_sub(*offset).filter(|p| *p < items.len())
-                }
+                PathIndex::FromEnd(offset) => items
+                    .len()
+                    .checked_sub(*offset)
+                    .filter(|p| *p < items.len()),
             } {
                 if path.len() == 1 {
                     items.remove(position);

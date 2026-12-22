@@ -271,10 +271,7 @@ pub(crate) fn validate_function(
 pub fn contains_aggregate(expr: &Expr) -> bool {
     match expr {
         Expr::Function {
-            name,
-            args,
-            filter,
-            ..
+            name, args, filter, ..
         } => {
             is_aggregate_call(name, args.len())
                 || args.iter().any(contains_aggregate)
@@ -452,9 +449,7 @@ pub(crate) fn extract_windows(expr: &Expr, windows: &mut Vec<WindowExpr>) -> Exp
                 name: name.clone(),
                 args: args.iter().map(|a| walk(a, windows)).collect(),
                 distinct: *distinct,
-                filter: filter
-                    .as_ref()
-                    .map(|f| Box::new(walk(f, windows))),
+                filter: filter.as_ref().map(|f| Box::new(walk(f, windows))),
             },
             other => other.clone(),
         }
@@ -1434,11 +1429,7 @@ fn keep_distinct(
     }
 }
 
-fn filter_passes(
-    filter: Option<&Expr>,
-    scope: &Scope,
-    bindings: &Bindings<'_>,
-) -> Result<bool> {
+fn filter_passes(filter: Option<&Expr>, scope: &Scope, bindings: &Bindings<'_>) -> Result<bool> {
     match filter {
         Some(expr) => sql_truthy(&eval_expr_bound(expr, scope, None, bindings)?),
         None => Ok(true),

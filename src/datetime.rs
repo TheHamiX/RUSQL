@@ -317,12 +317,7 @@ fn number(bytes: &[u8]) -> u32 {
         .fold(0u32, |value, byte| value * 10 + (*byte - b'0') as u32)
 }
 
-fn apply_modifier(
-    text: &str,
-    floor: bool,
-    millis: i64,
-    subsec: &mut bool,
-) -> Option<i64> {
+fn apply_modifier(text: &str, floor: bool, millis: i64, subsec: &mut bool) -> Option<i64> {
     match text {
         "subsec" | "subsecond" => {
             *subsec = true;
@@ -334,8 +329,9 @@ fn apply_modifier(
         "auto" | "unixepoch" => Some(millis),
         "start of month" => with_date(millis, |year, month, _| (year, month, 1))
             .and_then(|day| day.checked_mul(MS_DAY)),
-        "start of year" => with_date(millis, |year, _, _| (year, 1, 1))
-            .and_then(|day| day.checked_mul(MS_DAY)),
+        "start of year" => {
+            with_date(millis, |year, _, _| (year, 1, 1)).and_then(|day| day.checked_mul(MS_DAY))
+        }
         "start of day" => Some(millis.div_euclid(MS_DAY) * MS_DAY),
         "end of month" => with_date(millis, |year, month, _| {
             (year, month, days_in_month(year, month))
@@ -413,13 +409,14 @@ fn parse_unit(text: &str) -> Option<(i64, Unit)> {
         }
         value.trunc() as i64
     } else {
-        let scaled = value * match unit {
-            Unit::Days => MS_DAY as f64,
-            Unit::Hours => MS_HOUR as f64,
-            Unit::Minutes => MS_MINUTE as f64,
-            Unit::Seconds => MS_SECOND as f64,
-            Unit::Months | Unit::Years => unreachable!(),
-        };
+        let scaled = value
+            * match unit {
+                Unit::Days => MS_DAY as f64,
+                Unit::Hours => MS_HOUR as f64,
+                Unit::Minutes => MS_MINUTE as f64,
+                Unit::Seconds => MS_SECOND as f64,
+                Unit::Months | Unit::Years => unreachable!(),
+            };
         if !scaled.is_finite() || scaled < i64::MIN as f64 || scaled > i64::MAX as f64 {
             return None;
         }
@@ -435,7 +432,10 @@ fn shift_millis(millis: i64, value: i64) -> Option<i64> {
 fn shift_months(millis: i64, months: i64, floor: bool) -> Option<i64> {
     let (year, month, day) = civil_from_days(millis.div_euclid(MS_DAY));
     let time = millis.rem_euclid(MS_DAY);
-    let total = year.checked_mul(12)?.checked_add(month - 1)?.checked_add(months)?;
+    let total = year
+        .checked_mul(12)?
+        .checked_add(month - 1)?
+        .checked_add(months)?;
     let year = total.div_euclid(12);
     let month = total.rem_euclid(12) + 1;
     if !(0..=9999).contains(&year) {
@@ -663,18 +663,28 @@ fn strftime(format: &str, millis: i64, subsec: bool) -> Option<String> {
             'R' => out.push_str(&format!("{hour:02}:{minute:02}")),
             's' => {
                 if subsec {
-                    out.push_str(&format!("{}.{:03}", millis.div_euclid(MS_SECOND), millis_part));
+                    out.push_str(&format!(
+                        "{}.{:03}",
+                        millis.div_euclid(MS_SECOND),
+                        millis_part
+                    ));
                 } else {
                     out.push_str(&millis.div_euclid(MS_SECOND).to_string());
                 }
             }
             'S' => out.push_str(&format!("{second:02}")),
             'T' => out.push_str(&format!("{hour:02}:{minute:02}:{second:02}")),
-            'U' => out.push_str(&format!("{:02}", week_of_year(year, day_of_year, weekday, 0)?)),
+            'U' => out.push_str(&format!(
+                "{:02}",
+                week_of_year(year, day_of_year, weekday, 0)?
+            )),
             'u' => out.push_str(&format!("{}", weekday_monday1(weekday))),
             'V' => out.push_str(&format!("{iso_week:02}")),
             'w' => out.push_str(&format!("{weekday}")),
-            'W' => out.push_str(&format!("{:02}", week_of_year(year, day_of_year, weekday, 1)?)),
+            'W' => out.push_str(&format!(
+                "{:02}",
+                week_of_year(year, day_of_year, weekday, 1)?
+            )),
             'Y' => out.push_str(&format!("{year:04}")),
             '%' => out.push('%'),
             _ => return None,
@@ -754,20 +764,14 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     let year_of_era = year - era * 400;
     let month = month + if month > 2 { -3 } else { 9 };
     let day_of_year = (153 * month + 2) / 5 + day - 1;
-    let day_of_era =
-        year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
     era * 146_097 + day_of_era - 719_468
 }
 
 /// Inverse of `days_from_civil`.
 fn civil_from_days(days: i64) -> (i64, i64, i64) {
     let days = days + 719_468;
-    let era = if days >= 0 {
-        days
-    } else {
-        days - 146_096
-    }
-    .div_euclid(146_097);
+    let era = if days >= 0 { days } else { days - 146_096 }.div_euclid(146_097);
     let day_of_era = days - era * 146_097;
     let year_of_era =
         (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
