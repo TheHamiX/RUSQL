@@ -119,7 +119,7 @@ impl QueryCursor {
                         let table = snapshot.get_table(&from.name)?;
                         let label = crate::query::table_label(&from.name, &from.alias);
                         let positions = crate::exec::lookup_index(
-                            snapshot,
+                            &snapshot,
                             table,
                             &label,
                             &select.where_clause,
