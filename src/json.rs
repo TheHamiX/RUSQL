@@ -104,7 +104,13 @@ impl<'a> Parser<'a> {
     fn skip_ws(&mut self) -> std::result::Result<(), ParseError> {
         loop {
             match self.peek() {
-                Some(ch) if ch.is_whitespace() => {
+                Some(ch)
+                    if if self.json5 {
+                        ch.is_whitespace()
+                    } else {
+                        matches!(ch, ' ' | '\t' | '\n' | '\r')
+                    } =>
+                {
                     self.bump();
                 }
                 Some('/') if self.json5 => {
@@ -330,8 +336,8 @@ impl<'a> Parser<'a> {
                 return Ok(Json::Int(value));
             }
         }
-        match text.parse::<f64>() {
-            Ok(value) if value.is_finite() || self.json5 => Ok(Json::Real(value)),
+        match json_float(text, self.json5) {
+            Some(value) if value.is_finite() || self.json5 => Ok(Json::Real(value)),
             _ => self.error(),
         }
     }
@@ -353,7 +359,8 @@ impl<'a> Parser<'a> {
                     position: self.input[..self.pos].chars().count() + 1,
                 })?;
                 match escape {
-                    '"' | '\'' | '\\' | '/' => out.push(escape),
+                    '"' | '\\' | '/' => out.push(escape),
+                    '\'' if self.json5 => out.push('\''),
                     'b' => out.push('\u{8}'),
                     'f' => out.push('\u{c}'),
                     'n' => out.push('\n'),
@@ -507,6 +514,28 @@ fn identifier_continue(ch: char) -> bool {
     identifier_start(ch) || ch.is_ascii_digit()
 }
 
+fn json_float(text: &str, json5: bool) -> Option<f64> {
+    if !json5 {
+        return text.parse::<f64>().ok();
+    }
+    let (sign, rest) = if let Some(rest) = text.strip_prefix('-') {
+        ("-", rest)
+    } else if let Some(rest) = text.strip_prefix('+') {
+        ("", rest)
+    } else {
+        ("", text)
+    };
+    let mut normalized = String::from(sign);
+    if rest.starts_with('.') {
+        normalized.push('0');
+    }
+    normalized.push_str(rest);
+    if normalized.ends_with('.') {
+        normalized.push('0');
+    }
+    normalized.parse::<f64>().ok()
+}
+
 fn parse_json_text(input: &str, json5: bool) -> std::result::Result<Json, ParseError> {
     let mut parser = Parser::new(input, json5);
     let value = parser.parse_value(0)?;
@@ -536,36 +565,38 @@ fn parse_path(text: &str) -> std::result::Result<Vec<PathStep>, ()> {
                     index += 1;
                     let mut label = String::new();
                     loop {
-                        let byte = *bytes.get(index).ok_or(())?;
-                        index += 1;
-                        if byte == quote {
+                        let ch = text.get(index..)?.chars().next()?;
+                        index += ch.len_utf8();
+                        if ch == char::from(quote) {
                             break;
                         }
-                        if byte == b'\\' {
-                            let escape = *bytes.get(index).ok_or(())?;
-                            index += 1;
+                        if ch == '\\' {
+                            let escape = text.get(index..)?.chars().next()?;
+                            index += escape.len_utf8();
                             match escape {
-                                b'"' | b'\'' | b'\\' | b'/' => label.push(escape as char),
-                                b'b' => label.push('\u{8}'),
-                                b'f' => label.push('\u{c}'),
-                                b'n' => label.push('\n'),
-                                b'r' => label.push('\r'),
-                                b't' => label.push('\t'),
-                                b'u' => {
+                                '"' | '\'' | '\\' | '/' => label.push(escape),
+                                'b' => label.push('\u{8}'),
+                                'f' => label.push('\u{c}'),
+                                'n' => label.push('\n'),
+                                'r' => label.push('\r'),
+                                't' => label.push('\t'),
+                                'u' => {
                                     let mut value = 0u32;
                                     for _ in 0..4 {
-                                        let digit = (*bytes.get(index).ok_or(())? as char)
-                                            .to_digit(16)
-                                            .ok_or(())?;
-                                        value = value * 16 + digit;
+                                        let digit = text
+                                            .get(index..)?
+                                            .chars()
+                                            .next()?
+                                            .to_digit(16)?;
                                         index += 1;
+                                        value = value * 16 + digit;
                                     }
                                     label.push(char::from_u32(value).unwrap_or('\u{FFFD}'));
                                 }
-                                _ => label.push(escape as char),
+                                _ => label.push(escape),
                             }
                         } else {
-                            label.push(byte as char);
+                            label.push(ch);
                         }
                     }
                     if label.is_empty() {
@@ -1109,7 +1140,7 @@ pub(crate) fn eval_function(
                 if flags.is_null() {
                     return Ok(Value::Null);
                 }
-                let Some(flags) = flags.as_i64() else {
+                let Some(flags) = integer_value(&flags) else {
                     return Err(Error::new("json_valid() flags must be an integer"));
                 };
                 if !(1..=15).contains(&flags) {
@@ -1139,6 +1170,16 @@ pub(crate) fn eval_function(
             Ok(Value::Integer(i64::from(valid)))
         }
         _ => Err(Error::new(format!("unknown JSON function: {name}"))),
+    }
+}
+
+fn integer_value(value: &Value) -> Option<i64> {
+    match value {
+        Value::Integer(value) => Some(*value),
+        Value::Boolean(value) => Some(if *value { 1 } else { 0 }),
+        Value::Real(value) if value.is_finite() && value.fract() == 0.0 => Some(*value as i64),
+        Value::Text(text) => text.trim().parse().ok(),
+        _ => None,
     }
 }
 

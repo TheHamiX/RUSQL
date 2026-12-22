@@ -452,18 +452,24 @@ fn shift_months(millis: i64, months: i64, floor: bool) -> Option<i64> {
 }
 
 fn apply_weekday(millis: i64, text: &str) -> Option<i64> {
-    let value = text.parse::<i64>().ok()?;
-    if !(-6..=6).contains(&value) {
+    let (negative, number) = if let Some(rest) = text.strip_prefix('-') {
+        (true, rest)
+    } else if let Some(rest) = text.strip_prefix('+') {
+        (false, rest)
+    } else {
+        (false, text)
+    };
+    let target = number.parse::<i64>().ok()?;
+    if !(0..=6).contains(&target) {
         return None;
     }
     let days = millis.div_euclid(MS_DAY);
     let time = millis.rem_euclid(MS_DAY);
     let current = weekday_sunday0(days);
-    let target = value.abs();
-    let delta = if value >= 0 {
-        (target - current).rem_euclid(7)
-    } else {
+    let delta = if negative {
         -((current - target).rem_euclid(7))
+    } else {
+        (target - current).rem_euclid(7)
     };
     days.checked_add(delta)?
         .checked_mul(MS_DAY)?
