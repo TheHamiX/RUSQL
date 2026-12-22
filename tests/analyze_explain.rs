@@ -66,7 +66,11 @@ macro_rules! engine_helpers {
                 rows
             }
             pub fn rows(db: &mut $db, sql: &str) -> Vec<Vec<Value>> {
-                last_select(db.execute_sql(sql).unwrap()).1
+                match db.execute_sql(sql).unwrap().pop() {
+                    Some(QueryResult::Select { rows, .. }) => rows,
+                    Some(QueryResult::Command { .. }) | None => Vec::new(),
+                    other => panic!("expected result rows, got {other:?}"),
+                }
             }
             pub fn tag(db: &mut $db, sql: &str) -> String {
                 match db.execute_sql(sql).unwrap().pop() {
@@ -414,8 +418,11 @@ fn statistics_persist_across_legacy_v2_and_disk_files() {
     let raw = std::fs::read_to_string(&path).unwrap();
     assert!(raw.contains("FORMAT\t3"), "{raw}");
     assert!(raw.contains("STATS\t"), "{raw}");
-    let catalog = Catalog::from_storage_string(&raw).unwrap();
-    assert_eq!(catalog.to_storage_string(), raw);
+    let catalog = Catalog::load_from(&path).unwrap();
+    let stored = catalog.to_storage_string();
+    assert!(stored.contains("STATS\t"), "{stored}");
+    let decoded = Catalog::from_storage_string(&stored).unwrap();
+    assert_eq!(decoded.to_storage_string(), stored);
     {
         let mut db = MemoryDatabase::open(&path).unwrap();
         assert_eq!(

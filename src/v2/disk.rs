@@ -2752,14 +2752,17 @@ fn analyze_disk(
             .tables
             .get(&key)
             .ok_or_else(|| sql_error(format!("no such table: {key}")))?;
-        let rows = tx
-            .state
-            .identities
-            .get(&key)
-            .map_or(0, |identity| identity.rows.len());
-        let rows = u64::try_from(rows).map_err(|_| sql_error("table row count overflow"))?;
-        let definitions = super::plan::index_definitions(&tx.state.catalog, definition);
         let tid = table_id(&tx.state, &key)?;
+        let definitions = super::plan::index_definitions(&tx.state.catalog, definition);
+        let (lo, hi) = row_bounds(tid);
+        let mut rows = 0u64;
+        for item in tx.rows.scan(Some(lo), Some(hi)) {
+            b.step(1)?;
+            let _ = item.map_err(sql_error)?;
+            rows = rows
+                .checked_add(1)
+                .ok_or_else(|| sql_error("table row count overflow"))?;
+        }
         let mut stats = crate::stats::TableStats {
             rows,
             indexes: std::collections::BTreeMap::new(),
