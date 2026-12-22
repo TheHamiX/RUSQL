@@ -1,3 +1,24 @@
+# GitHub Pages site, release archive and discoverability (2026-12-22)
+
+The static site under `site/` was deployed by the `Deploy GitHub Pages` workflow
+([run 50963171787](https://github.com/TheHamiX/RUSQL/actions/runs/50963171787))
+from commit `5743eb4e86cdb8231e7970aa43e66c893682de9e`. The build job validated
+6 HTML pages, `robots.txt`, `sitemap.xml`, `manifest.webmanifest`, CSS, SVG
+assets and bundled fonts, then configured and uploaded the Pages artifact; the
+deploy job completed successfully. Live checks confirmed the home page,
+`docs.html`, `compatibility.html`, `architecture.html`, `fa.html`, `robots.txt`,
+`sitemap.xml` and `llms.txt` at `https://thehamix.github.io/RUSQL/`.
+
+The `Release` workflow
+([run 50963546550](https://github.com/TheHamiX/RUSQL/actions/runs/50963546550))
+built `v0.5.0` from commit `ec71b8c90fe3a609c43c9c2be6f8861b8e75156e`:
+`cargo build --release --locked`, the binary `--help` smoke test, archive
+creation and `sha256sum -c` all passed. It published the GitHub release with
+`rusql-v0.5.0-x86_64-unknown-linux-gnu.tar.gz` (1,528,233 bytes) and
+`SHA256SUMS`; the recorded SHA-256 is
+`d1f8b654103f7f5a00245b2f51ab6547586eb0dd82ec8cf5f59b7889eab149a0`. This
+workflow change does not alter SQL behavior, file formats or metadata.
+
 # GROUPS/EXCLUDE, FILTER and date/time/JSON functions (2026-12-22)
 
 Commit `c7c14da22954668437bd6addd5fe674d795d59ec` on `main` passed the
