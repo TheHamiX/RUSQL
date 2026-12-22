@@ -11,7 +11,37 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+static READ_BYTES: AtomicU64 = AtomicU64::new(0);
+static WRITE_BYTES: AtomicU64 = AtomicU64::new(0);
+static READ_OPS: AtomicU64 = AtomicU64::new(0);
+static WRITE_OPS: AtomicU64 = AtomicU64::new(0);
 const MAX_INTERRUPTED: usize = 16;
+
+/// Process-wide byte and operation counters for the standard `FileIo` backend.
+/// Counters are relaxed and intended for benchmark diagnostics.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IoCounters {
+    pub read_bytes: u64,
+    pub write_bytes: u64,
+    pub read_ops: u64,
+    pub write_ops: u64,
+}
+
+pub fn io_counters() -> IoCounters {
+    IoCounters {
+        read_bytes: READ_BYTES.load(Ordering::Relaxed),
+        write_bytes: WRITE_BYTES.load(Ordering::Relaxed),
+        read_ops: READ_OPS.load(Ordering::Relaxed),
+        write_ops: WRITE_OPS.load(Ordering::Relaxed),
+    }
+}
+
+pub fn reset_io_counters() {
+    READ_BYTES.store(0, Ordering::Relaxed);
+    WRITE_BYTES.store(0, Ordering::Relaxed);
+    READ_OPS.store(0, Ordering::Relaxed);
+    WRITE_OPS.store(0, Ordering::Relaxed);
+}
 
 /// One file-like object. Offsets are absolute; implementations may transfer
 /// fewer bytes than requested. A zero read means EOF and a zero write means no
@@ -53,11 +83,17 @@ impl FileIo {
 impl IoBackend for FileIo {
     fn read_at(&mut self, offset: u64, buffer: &mut [u8]) -> io::Result<usize> {
         self.file.seek(SeekFrom::Start(offset))?;
-        self.file.read(buffer)
+        let read = self.file.read(buffer)?;
+        READ_BYTES.fetch_add(read as u64, Ordering::Relaxed);
+        READ_OPS.fetch_add(1, Ordering::Relaxed);
+        Ok(read)
     }
     fn write_at(&mut self, offset: u64, buffer: &[u8]) -> io::Result<usize> {
         self.file.seek(SeekFrom::Start(offset))?;
-        self.file.write(buffer)
+        let written = self.file.write(buffer)?;
+        WRITE_BYTES.fetch_add(written as u64, Ordering::Relaxed);
+        WRITE_OPS.fetch_add(1, Ordering::Relaxed);
+        Ok(written)
     }
     fn sync_all(&mut self) -> io::Result<()> {
         self.file.sync_all()

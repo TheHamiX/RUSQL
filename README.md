@@ -389,9 +389,19 @@ RUSQL_FUZZ_SEED=20261222 cargo test --test fuzz_targets --test fuzz_storage \
 
 See [docs/FUZZING.md](docs/FUZZING.md) for default seeds, case scaling and reproducible failure messages.
 
+Disk performance is measured by a reproducible suite rather than asserted:
+
+```sh
+cargo run --release --example bench_suite -- --profile ci --seed 20261222 \
+  --sqlite-driver benchmarks/sqlite_driver.py \
+  --report docs/benchmarks/2026-12-22-bench-suite-ci.md
+```
+
+It runs point, index, join, aggregate, sort and window reads plus insert, update, delete, durable commit, checkpoint, recovery, vacuum, import and export against the same seeded datasets, compares them with SQLite under the same workloads, and writes a dated report with throughput, P50/P95/P99 latency, write amplification, disk usage, cache hit ratio and cross-engine checksums. [docs/BENCHMARKS.md](docs/BENCHMARKS.md) documents the profiles, seeds, metric definitions and limits; published runs live under [docs/benchmarks](docs/benchmarks/).
+
 [VALIDATION.md](docs/VALIDATION.md) and [the delivery ledger](docs/orchestration/STATE.md) distinguish fresh combined checks from historical evidence. [The disk acceptance contract](docs/orchestration/disk-acceptance.md) defines hard-memory, crash and correctness requirements. Optional crates under `experimental/` cover bounded acceleration, durable BwTree, Linux io_uring and constrained replication; their evidence and scope are separate from the core's zero-dependency claim.
 
-Historical reference-engine timing records remain under [docs/benchmarks](docs/benchmarks/2026-12-07-topk.md); they do not establish disk-engine performance. [ROADMAP.md](docs/ROADMAP.md), [CHANGELOG.md](CHANGELOG.md) and [architecture notes](docs/ARCHITECTURE.md) track implementation and remaining operational limits.
+Timing records under [docs/benchmarks](docs/benchmarks/2026-12-07-topk.md) are single-host observations; the dated suite reports supersede nothing by ranking and claim no speedup. [ROADMAP.md](docs/ROADMAP.md), [CHANGELOG.md](CHANGELOG.md) and [architecture notes](docs/ARCHITECTURE.md) track implementation and remaining operational limits.
 
 Bug reports and reproducible test cases are welcome through [issues](https://github.com/TheHamiX/RUSQL/issues) and pull requests. Licensed under [GPL-3.0-only](LICENSE).
 
@@ -408,6 +418,7 @@ Bug reports and reproducible test cases are welcome through [issues](https://git
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | architecture notes |
 | [docs/VALIDATION.md](docs/VALIDATION.md) | fresh validation evidence |
 | [docs/FUZZING.md](docs/FUZZING.md) | deterministic fuzz/differential seeds and reproduction |
+| [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | benchmark profiles, metrics, seeds and limits |
 | [docs/READINESS.md](docs/READINESS.md) | embedded database contract and compatibility limits |
 | [docs/ROADMAP.md](docs/ROADMAP.md) | roadmap and remaining gaps |
 | [CHANGELOG.md](CHANGELOG.md) | release history |

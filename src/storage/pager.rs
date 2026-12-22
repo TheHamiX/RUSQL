@@ -14,10 +14,27 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::ops::Bound as RangeBound;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 const PAGE: usize = 4096;
 const PAYLOAD: usize = PAGE - 48;
+static CACHE_HITS: AtomicU64 = AtomicU64::new(0);
+static CACHE_MISSES: AtomicU64 = AtomicU64::new(0);
+
+/// Process-wide page-cache counters for diagnostics and benchmarks. Counters
+/// are relaxed and include every live pager in this process.
+pub fn cache_counters() -> (u64, u64) {
+    (
+        CACHE_HITS.load(AtomicOrdering::Relaxed),
+        CACHE_MISSES.load(AtomicOrdering::Relaxed),
+    )
+}
+
+/// Reset the process-wide page-cache counters.
+pub fn reset_cache_counters() {
+    CACHE_HITS.store(0, AtomicOrdering::Relaxed);
+    CACHE_MISSES.store(0, AtomicOrdering::Relaxed);
+}
 type Key = Vec<Value>;
 type PageId = u64;
 /// Per-store barriers for process-kill and I/O-failure testing.
@@ -697,8 +714,10 @@ impl Inner {
         self.tick = self.tick.wrapping_add(1);
         if let Some((page, tick)) = self.cache.get_mut(&id) {
             *tick = self.tick;
+            CACHE_HITS.fetch_add(1, AtomicOrdering::Relaxed);
             return Ok(page.clone());
         }
+        CACHE_MISSES.fetch_add(1, AtomicOrdering::Relaxed);
         while self.cache.len() >= self.options.cache_pages {
             let victim = self
                 .cache
