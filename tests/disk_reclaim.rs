@@ -457,3 +457,46 @@ fn disk_full_during_reused_page_overwrite_fences_and_recovers() {
         assert!(receipt.commit_seq >= 3, "{barrier:?}");
     }
 }
+
+#[test]
+fn a_torn_private_reuse_cannot_break_checkpoint_recovery() {
+    let temp = Temp::new();
+    let path = temp.db();
+    let file = sidecar(&path, ".pages");
+    let mut store = DiskStore::open(&path, PagerOptions::default()).unwrap();
+    for n in [1, 2] {
+        let mut tx = store.begin().unwrap();
+        tx.put(key(1), vec![n; 20]).unwrap();
+        store.commit(tx).unwrap();
+        if n == 1 {
+            store.checkpoint().unwrap();
+        }
+    }
+    let committed = std::fs::read(&file).unwrap();
+    let mut tx = store.begin().unwrap();
+    tx.put(key(1), vec![3; 20]).unwrap();
+    drop(tx);
+    drop(store);
+    // Simulate an incomplete sector write to every page touched by the
+    // abandoned statement. The previous commit still needs to reopen.
+    let mut after = std::fs::read(&file).unwrap();
+    let mut changed = 0;
+    for (i, page) in after.chunks_mut(4096).enumerate() {
+        if committed.get(i * 4096..(i + 1) * 4096) != Some(page) {
+            changed += 1;
+            page[..512].fill(0);
+        }
+    }
+    assert!(changed > 0);
+    std::fs::write(&file, after).unwrap();
+    let mut store = DiskStore::open(&path, PagerOptions::default()).unwrap();
+    assert_eq!(store.snapshot().get(&key(1)).unwrap(), Some(vec![2; 20]));
+    // Moving the checkpoint forward must free the reservation again.
+    for n in 4..=25 {
+        store.checkpoint().unwrap();
+        let mut tx = store.begin().unwrap();
+        tx.put(key(1), vec![n; 20]).unwrap();
+        store.commit(tx).unwrap();
+    }
+    assert!(page_len(&path) <= 7 * 4096);
+}

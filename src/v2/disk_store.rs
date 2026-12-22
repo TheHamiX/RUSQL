@@ -268,6 +268,7 @@ impl DiskStore {
         // Imported nodes have generation 1, below the adopted positive frontier.
         root.generation = sequence;
         self.log.initialize_checkpoint(sequence, &encode(root))?;
+        self.pages.protect_checkpoint(root);
         self.manifest_error = self.pages.install_shadow(root).err();
         Ok(CommitReceipt {
             tx_id: sequence,
@@ -282,7 +283,10 @@ impl DiskStore {
                 "disk store requires reopen",
             ));
         }
-        self.log.checkpoint(&encode(self.pages.root_descriptor()?))
+        let root = self.pages.root_descriptor()?;
+        self.log.checkpoint(&encode(root))?;
+        self.pages.protect_checkpoint(root);
+        Ok(())
     }
     pub fn is_poisoned(&self) -> bool {
         self.log.is_poisoned() || self.pages.is_poisoned() || self.manifest_error.is_some()

@@ -99,6 +99,9 @@ struct Inner {
     shadow_failed: bool,
     /// Pages released by a committed transaction that no live snapshot reaches.
     free: BTreeSet<PageId>,
+    // Recovery validates this page even when a more recent WAL root exists.
+    // Exclude it from private reuse until the next durable checkpoint.
+    checkpoint_page: PageId,
     /// Number of live snapshot readers; zero permits in-place page reuse.
     live: Arc<AtomicUsize>,
 }
@@ -401,6 +404,7 @@ impl PagedMap {
                     id,
                     shadow_failed: false,
                     free: BTreeSet::new(),
+                    checkpoint_page: 0,
                     live: Arc::new(AtomicUsize::new(0)),
                 };
                 let db = Self {
@@ -489,10 +493,8 @@ impl PagedMap {
         })
     }
     /// Check that a checkpoint root names a checksummed page in this file with a
-    /// valid page layout and identity. Reused pages keep their id and checksummed
-    /// header, so this stays valid after in-place reuse (including when the old
-    /// checkpoint root page becomes an overflow page) without requiring
-    /// monotonic root page ids or its original generation.
+    /// valid page layout and identity. Older writers could recycle this page
+    /// for another kind or generation. Keep accepting those valid headers.
     pub(crate) fn validate_root_page(&mut self, root: PagerRoot) -> StorageResult<()> {
         if root.root == 0 {
             return Ok(());
@@ -504,7 +506,14 @@ impl PagedMap {
         if root.id != inner.id {
             return Err(corrupt("root belongs to another page file"));
         }
-        inner.read(root.root).map(|_| ())
+        inner.read(root.root)?;
+        inner.checkpoint_page = root.root;
+        Ok(())
+    }
+    pub(crate) fn protect_checkpoint(&self, root: PagerRoot) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        debug_assert_eq!(inner.id, root.id);
+        inner.checkpoint_page = root.root;
     }
     pub(crate) fn begin_shadow(&self) -> StorageResult<PagerWrite> {
         if self.is_poisoned() {
@@ -1385,7 +1394,7 @@ fn alloc_page(
         if let Some(id) = inner
             .free
             .range((RangeBound::Excluded(min), RangeBound::Unbounded))
-            .next()
+            .find(|&&id| id != inner.checkpoint_page)
             .copied()
         {
             inner.free.remove(&id);
