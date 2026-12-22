@@ -82,9 +82,15 @@ file identity, increasing generations and nondecreasing LSN, and a checkpoint
 root must name a valid checksummed page. Row-only commits skip rewriting an
 unchanged catalog checkpoint record. Disk indexes use ordered composite keys:
 leading equality prefixes and single-column range bounds scan index ranges,
-and a cost-based planner (fixed selectivity estimates, no persisted ANALYZE
-statistics) chooses between those probes and a full scan for SELECT, UPDATE,
-DELETE and equality joins. The full predicate always rechecks every row. Key
+and a cost-based planner chooses between those probes and a full scan for
+SELECT, UPDATE, DELETE and equality joins. The planner uses persisted `ANALYZE`
+row counts and leading-prefix cardinalities when fresh and falls back to fixed
+selectivity estimates otherwise; DDL removes affected table statistics and DML
+clears table statistics (including trigger and cascade targets), so stale
+cardinalities are never used. `ANALYZE` streams existing index entries (bounded
+by one key tuple and its prefix counters) and stores statistics in the catalog
+checkpoint metadata (`stats:` keys); files without those keys load unchanged
+and use the defaults. The full predicate always rechecks every row. Key
 components over 32 encoded bytes are indexed as fixed-size digests; range
 probes on an index that holds a digest fall back to a full scan. Index layout
 marker `3` stores collation-normalized keys for declared `BINARY`/`NOCASE`/

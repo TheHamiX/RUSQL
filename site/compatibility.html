@@ -110,7 +110,7 @@
                 <tr><td>Views and triggers</td><td><span class="status status-yes">Executes</span></td><td>Views, row triggers and <code>INSTEAD OF</code> triggers on views; view DML requires a matching trigger.</td></tr>
                 <tr><td>Constraints and foreign keys</td><td><span class="status status-yes">Executes</span></td><td>Column/composite/named keys, <code>NOT NULL</code>, <code>CHECK</code>, <code>FOREIGN KEY</code> actions, bounded cascades and immediate/deferred validation.</td></tr>
                 <tr><td>Autoincrement</td><td><span class="status status-partial">Limits</span></td><td><code>INTEGER PRIMARY KEY AUTOINCREMENT</code> persists and never reuses keys, but is not exposed as a <code>sqlite_sequence</code> table.</td></tr>
-                <tr><td><code>ANALYZE</code>, <code>EXPLAIN</code>, <code>EXPLAIN QUERY PLAN</code></td><td><span class="status status-no">Planned</span></td><td>Not yet implemented; the planner currently uses fixed selectivity estimates.</td></tr>
+                <tr><td><code>ANALYZE</code>, <code>EXPLAIN</code>, <code>EXPLAIN QUERY PLAN</code></td><td><span class="status status-partial">Limits</span></td><td><code>ANALYZE [table]</code> persists main-table row and leading index-prefix statistics with DDL/DML invalidation; <code>EXPLAIN QUERY PLAN</code> reports top-level access paths and <code>EXPLAIN</code> is a compact plan trace, not SQLite VM bytecode; scalar/IN/EXISTS subquery plans are not itemized.</td></tr>
                 <tr><td><code>WITHOUT ROWID</code>, virtual tables</td><td><span class="status status-no">Not implemented</span></td><td>Listed as remaining SQLite gaps; virtual tables are also outside SQLite import support.</td></tr>
               </tbody>
             </table>

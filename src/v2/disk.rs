@@ -2730,7 +2730,7 @@ fn mutate_table(
             );
         }
         Statement::Analyze { table } => {
-            return analyze_disk(tx, &before.pages, table.as_deref(), b);
+            return analyze_disk(tx, table.as_deref(), b);
         }
         _ => return schema_change(tx, before, s, b, options, spill),
     };
@@ -2740,7 +2740,6 @@ fn mutate_table(
 
 fn analyze_disk(
     tx: &mut Transaction,
-    pages: &DiskSnapshot,
     table: Option<&str>,
     b: &Bindings<'_>,
 ) -> crate::Result<QueryResult> {
@@ -2774,11 +2773,16 @@ fn analyze_disk(
             let table_key = number(tid.0);
             let index_key = number(index as u64);
             let start = vec![Value::Integer(INDEX), table_key.clone(), index_key.clone()];
+            let end = vec![
+                Value::Integer(INDEX),
+                table_key.clone(),
+                number(index as u64 + 1),
+            ];
             let mut entries = 0u64;
             let mut present = vec![0u64; info.keys.len()];
             let mut distinct = vec![0u64; info.keys.len()];
             let mut last: Vec<Option<Vec<Value>>> = vec![None; info.keys.len()];
-            for item in pages.scan(Some(start), None) {
+            for item in tx.rows.scan(Some(start), Some(end)) {
                 b.step(1)?;
                 let (entry_key, _) = item.map_err(sql_error)?;
                 if entry_key.len() < 3
