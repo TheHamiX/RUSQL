@@ -1,6 +1,10 @@
 name: Diagnose
 
-on: workflow_dispatch
+on:
+  push:
+    paths:
+      - ".github/workflows/diagnose.yml"
+  workflow_dispatch:
 
 permissions:
   contents: read
