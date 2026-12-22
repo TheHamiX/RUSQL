@@ -94,8 +94,7 @@ fn or_and_in_index_unions_match_reference_with_nulls_and_duplicates() {
     let temp = Temp::new();
     let mut legacy = MemoryDatabase::new();
     let mut resident = rusql::v2::MemoryDatabase::new();
-    let mut disk =
-        rusql::v2::disk::Database::open(temp.path("or-in.db")).unwrap();
+    let mut disk = rusql::v2::disk::Database::open(temp.path("or-in.db")).unwrap();
     setup_legacy(&mut legacy);
     setup_resident(&mut resident);
     setup_disk(&mut disk);
@@ -263,9 +262,11 @@ CREATE TABLE c(k INT);
         }
         assert_eq!(rows, expected, "{query}");
     }
-    let measured_query =
-        "SELECT a.k FROM a JOIN c ON c.k = a.k JOIN b ON b.k = a.k ORDER BY a.k";
-    assert_eq!(legacy::rows(&mut legacy, measured_query), vec![vec![Value::Integer(1)]]);
+    let measured_query = "SELECT a.k FROM a JOIN c ON c.k = a.k JOIN b ON b.k = a.k ORDER BY a.k";
+    assert_eq!(
+        legacy::rows(&mut legacy, measured_query),
+        vec![vec![Value::Integer(1)]]
+    );
     let limited = temp.path("limited.db");
     let options = DatabaseOptions {
         query_limits: QueryLimits {
@@ -275,8 +276,7 @@ CREATE TABLE c(k INT);
         ..Default::default()
     };
     {
-        let mut disk =
-            rusql::v2::disk::Database::open_with_options(&limited, options).unwrap();
+        let mut disk = rusql::v2::disk::Database::open_with_options(&limited, options).unwrap();
         disk.execute_atomic(&inserts).unwrap();
         assert_eq!(
             disk::rows(&mut disk, measured_query),

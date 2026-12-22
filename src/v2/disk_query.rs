@@ -1349,7 +1349,9 @@ pub(crate) fn join_equality_pairs(
                     .iter()
                     .find(|column| column.name.eq_ignore_ascii_case(name))
                 {
-                    Some(column) => ColumnCollation::Collation(column.collation.unwrap_or_default()),
+                    Some(column) => {
+                        ColumnCollation::Collation(column.collation.unwrap_or_default())
+                    }
                     None => ColumnCollation::Unresolved,
                 }
             }
