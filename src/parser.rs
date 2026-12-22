@@ -162,6 +162,31 @@ impl Parser {
             self.nested(Self::parse_values_statement)
         } else if self.match_word("pragma") {
             self.parse_pragma()
+        } else if self.match_word("analyze") {
+            let table = if self.at_end() || matches!(self.peek(), Token::Symbol(Sym::Semicolon)) {
+                None
+            } else {
+                Some(self.parse_table_name()?)
+            };
+            Ok(Statement::Analyze { table })
+        } else if self.match_word("explain") {
+            let query_plan = if self.match_word("query") {
+                self.expect_word("plan")?;
+                true
+            } else {
+                false
+            };
+            if self.at_end() {
+                return Err(Error::new("EXPLAIN requires a statement"));
+            }
+            let statement = self.nested(Self::parse_statement)?;
+            if matches!(statement, Statement::Explain { .. }) {
+                return Err(Error::new("nested EXPLAIN is not supported"));
+            }
+            Ok(Statement::Explain {
+                query_plan,
+                statement: Box::new(statement),
+            })
         } else if self.match_word("attach") {
             self.match_word("database");
             let path = match self.advance() {

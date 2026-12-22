@@ -89,6 +89,8 @@ pub struct Catalog {
     pub views: BTreeMap<String, ViewDef>,
     /// Row triggers keyed by lower-case name.
     pub triggers: BTreeMap<String, TriggerDef>,
+    /// Persisted `ANALYZE` statistics keyed by lower-case main table name.
+    pub(crate) stats: BTreeMap<String, crate::stats::TableStats>,
     /// Attached databases keyed by lower-case alias. Not serialized with the
     /// main catalog; each attached catalog is saved to its own file.
     pub attached: BTreeMap<String, Catalog>,
@@ -787,6 +789,52 @@ impl Catalog {
         }
     }
 
+    /// Drop persisted statistics for one table affected by DDL.
+    pub(crate) fn invalidate_stats_for_table(&mut self, name: &str) {
+        let key = name.to_ascii_lowercase();
+        if let Some((schema, table)) = key.split_once('.') {
+            match schema {
+                "main" => {
+                    self.stats.remove(table);
+                }
+                "temp" => {}
+                _ => {
+                    if let Some(attached) = self.attached.get_mut(schema) {
+                        attached.stats.remove(table);
+                    }
+                }
+            }
+            return;
+        }
+        if self.temp.tables.contains_key(&key) {
+            return;
+        }
+        self.stats.remove(&key);
+    }
+
+    /// Drop statistics whose rows a DML statement may change, including
+    /// trigger and foreign-key cascade targets in the same catalog.
+    pub(crate) fn invalidate_stats_for_dml(&mut self, target: &str) {
+        let key = target.to_ascii_lowercase();
+        if let Some((schema, _)) = key.split_once('.') {
+            if schema != "main" && schema != "temp" {
+                if let Some(attached) = self.attached.get_mut(schema) {
+                    attached.stats.clear();
+                }
+                return;
+            }
+        }
+        self.stats.clear();
+    }
+
+    /// Drop statistics when an index is removed without an explicit table.
+    pub(crate) fn invalidate_stats_for_index(&mut self, _name: &str) {
+        self.stats.clear();
+        for attached in self.attached.values_mut() {
+            attached.stats.clear();
+        }
+    }
+
     /// Save every writable attached catalog to its own file.
     pub fn save_attached(&self) -> Result<()> {
         for (name, (path, writable)) in &self.attached_files {
@@ -802,17 +850,21 @@ impl Catalog {
     /// Tagged text fields encode identifiers, so quoted SQL names
     /// containing tabs, newlines, backslashes or commas roundtrip without loss.
     pub fn to_storage_string(&self) -> String {
-        let format2 = self.tables.values().any(|t| {
-            t.columns.iter().any(|c| c.collation.is_some())
-                || t.indexes.values().any(|idx| {
-                    idx.where_clause.is_some()
-                        || !idx.keys.iter().all(|key| {
-                            matches!(&key.expr, crate::ast::Expr::Column { table: None, .. })
-                        })
-                })
-        });
+        let format3 = !self.stats.is_empty();
+        let format2 = format3
+            || self.tables.values().any(|t| {
+                t.columns.iter().any(|c| c.collation.is_some())
+                    || t.indexes.values().any(|idx| {
+                        idx.where_clause.is_some()
+                            || !idx.keys.iter().all(|key| {
+                                matches!(&key.expr, crate::ast::Expr::Column { table: None, .. })
+                            })
+                    })
+            });
         let mut s = format!("{MAGIC}\n");
-        if format2 {
+        if format3 {
+            s.push_str("FORMAT\t3\n");
+        } else if format2 {
             s.push_str("FORMAT\t2\n");
         }
         if self.user_version != 0 {
@@ -897,6 +949,13 @@ impl Catalog {
             }
             s.push_str("ENDTABLE\n");
         }
+        for (table, stats) in &self.stats {
+            s.push_str(&format!(
+                "STATS\t{}\t{}\n",
+                encode_name(table),
+                Value::Text(stats.encode()).encode()
+            ));
+        }
         for view in self.views.values() {
             let sql = crate::render::statement_sql(&view.query)
                 .unwrap_or_else(|_| "SELECT NULL WHERE 0".to_string());
@@ -948,7 +1007,7 @@ impl Catalog {
                     let version: u32 = parts[1]
                         .parse()
                         .map_err(|_| Error::new("invalid catalog format version"))?;
-                    if version == 0 || version > 2 {
+                    if version == 0 || version > 3 {
                         return Err(Error::new("unsupported catalog format version"));
                     }
                 }
@@ -1205,6 +1264,24 @@ impl Catalog {
                     t.rebuild_indexes()?;
                     cat.tables.insert(t.name.to_ascii_lowercase(), t);
                 }
+                "STATS" => {
+                    if current.is_some() || parts.len() != 3 {
+                        return Err(invalid());
+                    }
+                    let table = decode_name(parts[1])?;
+                    let text = match Value::decode(parts[2])? {
+                        Value::Text(text) => text,
+                        _ => return Err(Error::new("statistics must use text encoding")),
+                    };
+                    let stats = crate::stats::TableStats::decode(&text)?;
+                    if cat
+                        .stats
+                        .insert(table.to_ascii_lowercase(), stats)
+                        .is_some()
+                    {
+                        return Err(Error::new(format!("duplicate statistics: {table}")));
+                    }
+                }
                 "TRIGGER" => {
                     if current.is_some() || parts.len() != 2 {
                         return Err(invalid());
@@ -1273,6 +1350,9 @@ impl Catalog {
         }
         if current.is_some() {
             return Err(Error::new("unexpected end of database file"));
+        }
+        if cat.stats.keys().any(|key| !cat.tables.contains_key(key)) {
+            return Err(Error::new("statistics refer to a missing table"));
         }
         cat.validate_trigger_targets()?;
         crate::constraints::validate_local(&cat)?;

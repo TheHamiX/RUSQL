@@ -711,6 +711,29 @@ fn run(context: &Context<'_>, statement: &Statement, bindings: &Bindings<'_>) ->
         Statement::Derived(query) => {
             crate::query::with_outer(bindings, None, true, |bound| run(context, query, bound))
         }
+        Statement::Explain {
+            query_plan,
+            statement,
+        } => {
+            let QueryResult::Select { columns, rows } = crate::explain::explain(
+                context.source.catalog(),
+                statement,
+                *query_plan,
+                bindings,
+            )?
+            else {
+                unreachable!("EXPLAIN returns rows")
+            };
+            let mut out = builder(context.config, bindings)?;
+            for row in &rows {
+                bindings.step(1)?;
+                out.push(row)?;
+            }
+            Ok(DiskQuery {
+                columns,
+                rows: out.finish()?,
+            })
+        }
         Statement::With { ctes, body } | Statement::WithRecursive { ctes, body } => {
             let recursive = matches!(statement, Statement::WithRecursive { .. });
             with_ctes(context, ctes, recursive, bindings, |child, bound| {
@@ -986,11 +1009,11 @@ fn source(
 /// Collect `left_expr = right_column` (or the mirrored equality) pairs among
 /// the top-level AND terms of a join condition. Each right column must belong
 /// to the joined table; ambiguous unqualified names are left to evaluation.
-fn join_equality_pairs(
+pub(crate) fn join_equality_pairs(
     on: &Expr,
     right_label: &str,
     right_columns: &[crate::ast::ColumnDef],
-    left_names: &Names,
+    left_names: &[(Rc<str>, Rc<str>, Collation)],
 ) -> Vec<(String, Expr)> {
     fn terms<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
         if let Expr::Binary {
@@ -1009,7 +1032,7 @@ fn join_equality_pairs(
         expr: &Expr,
         right_label: &str,
         right_columns: &[crate::ast::ColumnDef],
-        left_names: &Names,
+        left_names: &[(Rc<str>, Rc<str>, Collation)],
     ) -> Option<String> {
         let Expr::Column { table, name } = expr else {
             return None;

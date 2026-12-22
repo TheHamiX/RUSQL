@@ -43,6 +43,15 @@ pub enum Statement {
         name: String,
         argument: Option<Value>,
     },
+    /// `ANALYZE [table]`: compute and persist table/index statistics.
+    Analyze {
+        table: Option<String>,
+    },
+    /// `EXPLAIN [QUERY PLAN] statement`: describe the chosen access path.
+    Explain {
+        query_plan: bool,
+        statement: Box<Statement>,
+    },
     CreateTrigger {
         name: String,
         if_not_exists: bool,

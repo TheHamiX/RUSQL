@@ -335,6 +335,7 @@ fn is_read(statement: &Statement) -> bool {
         Statement::Select(_) | Statement::CompoundSelect(_) | Statement::Values { .. } => true,
         Statement::Pragma { .. } => false,
         Statement::Derived(query) => is_read(query),
+        Statement::Explain { .. } => true,
         Statement::With { ctes, body } | Statement::WithRecursive { ctes, body } => {
             ctes.iter().all(|c| is_read(&c.query)) && is_read(body)
         }

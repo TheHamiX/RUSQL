@@ -255,6 +255,7 @@ pub(crate) fn is_read(statement: &Statement) -> bool {
             argument.is_none() || !crate::pragma::is_setter(name)
         }
         Statement::Derived(query) => is_read(query),
+        Statement::Explain { .. } => true,
         Statement::With { ctes, body } | Statement::WithRecursive { ctes, body } => {
             ctes.iter().all(|cte| is_read(&cte.query)) && is_read(body)
         }
@@ -742,6 +743,10 @@ fn run(statement: &Statement, bindings: &Bindings<'_>) -> Result<QueryResult> {
             };
             run(body, &bound)
         }
+        Statement::Explain {
+            query_plan,
+            statement,
+        } => crate::explain::explain(context.catalog, statement, *query_plan, bindings),
         _ => Err(Error::new("subquery and WITH bodies must be read queries")),
     }
 }
@@ -885,6 +890,7 @@ pub(crate) fn schema(statement: &Statement, bindings: &Bindings<'_>) -> Result<V
             };
             schema(body, &bound)
         }
+        Statement::Explain { query_plan, .. } => Ok(crate::explain::columns(*query_plan)),
         _ => Err(Error::new("subquery and WITH bodies must be read queries")),
     }
 }
@@ -1127,6 +1133,14 @@ fn expand_statement(
         Statement::Derived(query) => {
             Statement::Derived(Box::new(expand_statement(cat, query, state, stack)?))
         }
+        Statement::Explain {
+            query_plan,
+            statement,
+        } => Statement::Explain {
+            query_plan: *query_plan,
+            statement: Box::new(expand_statement(cat, statement, state, stack)?),
+        },
+        Statement::Analyze { table } => Statement::Analyze { table: table.clone() },
         Statement::InsertSelect {
             table,
             columns,

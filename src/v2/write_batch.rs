@@ -38,6 +38,64 @@ pub(crate) fn load_user_version(
     Ok(())
 }
 
+/// Mirror catalog ANALYZE statistics into metadata keys so WAL records,
+/// checkpoints and recovery carry them with the schema.
+pub(crate) fn sync_stats(catalog: &Catalog, metadata: &mut BTreeMap<String, Vec<u8>>) {
+    let desired: BTreeMap<String, Vec<u8>> = catalog
+        .stats
+        .iter()
+        .map(|(table, stats)| {
+            (
+                format!("stats:{}", table.to_ascii_lowercase()),
+                stats.encode().into_bytes(),
+            )
+        })
+        .collect();
+    let stale: Vec<String> = metadata
+        .keys()
+        .filter(|key| key.starts_with("stats:") && !desired.contains_key(*key))
+        .cloned()
+        .collect();
+    for key in stale {
+        metadata.remove(&key);
+    }
+    for (key, value) in desired {
+        metadata.insert(key, value);
+    }
+}
+
+/// Rebuild catalog statistics from durable metadata after recovery.
+pub(crate) fn load_stats(
+    catalog: &mut Catalog,
+    metadata: &BTreeMap<String, Vec<u8>>,
+) -> Result<()> {
+    catalog.stats.clear();
+    for (key, value) in metadata {
+        let Some(name) = key.strip_prefix("stats:") else {
+            continue;
+        };
+        let name = name.to_ascii_lowercase();
+        if !catalog.tables.contains_key(&name) {
+            continue;
+        }
+        let text = std::str::from_utf8(value).map_err(|_| {
+            Error::new(
+                ErrorKind::Corruption,
+                "statistics metadata is not UTF-8",
+            )
+        })?;
+        let stats = crate::stats::TableStats::decode(text)
+            .map_err(|e| Error::new(ErrorKind::Corruption, e.message))?;
+        if catalog.stats.insert(name, stats).is_some() {
+            return Err(Error::new(
+                ErrorKind::Corruption,
+                "duplicate statistics metadata",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Mirror catalog triggers into metadata keys so checkpoints recover them.
 pub(crate) fn sync_triggers(
     catalog: &Catalog,
@@ -536,6 +594,7 @@ impl State {
         });
         let result = result.map_err(Error::from);
         sync_user_version(&self.catalog, &mut self.metadata);
+        sync_stats(&self.catalog, &mut self.metadata);
         if result.is_err() && !bindings.partial_statement() {
             return Err(result.expect_err("checked error"));
         }
@@ -555,6 +614,7 @@ impl State {
             sync_views(&self.catalog, &mut self.metadata)?;
             sync_triggers(&self.catalog, &mut self.metadata)?;
             sync_attached(&self.catalog, &mut self.metadata)?;
+            sync_stats(&self.catalog, &mut self.metadata);
             return result;
         }
         if !temporary {
@@ -825,6 +885,7 @@ impl State {
             }
         }
         load_user_version(&mut self.catalog, &self.metadata)?;
+        load_stats(&mut self.catalog, &self.metadata)?;
         self.catalog.autoincrement.clear();
         for (key, value) in &self.metadata {
             if let Some(name) = key.strip_prefix("autoinc:") {

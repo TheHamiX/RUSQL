@@ -893,6 +893,8 @@ impl Database {
         let save = tx.rows.savepoint();
         let old = tx.state.clone();
         let result = (|| -> Result<usize> {
+            tx.state.catalog.invalidate_stats_for_dml(table);
+            super::write_batch::sync_stats(&tx.state.catalog, &mut tx.state.metadata);
             let definition = tx.state.catalog.get_table(table)?.clone();
             let tid = table_id(&tx.state, table)?;
             let positions = if columns.is_empty() {
@@ -2060,6 +2062,18 @@ fn mutate(
         _ => None,
     };
     if let Some(table) = target {
+        if matches!(
+            s,
+            Statement::Insert { .. }
+                | Statement::InsertSelect { .. }
+                | Statement::Update { .. }
+                | Statement::Delete { .. }
+        ) {
+            tx.state.catalog.invalidate_stats_for_dml(table);
+            super::write_batch::sync_stats(&tx.state.catalog, &mut tx.state.metadata);
+        }
+    }
+    if let Some(table) = target {
         if table.contains('.')
             && Catalog::main_qualified(table).is_none()
             && Catalog::temp_qualified(table).is_none()
@@ -2715,10 +2729,115 @@ fn mutate_table(
                 spill,
             );
         }
+        Statement::Analyze { table } => {
+            return analyze_disk(tx, &before.pages, table.as_deref(), b);
+        }
         _ => return schema_change(tx, before, s, b, options, spill),
     };
     cascade(tx, before, b, options, spill)?;
     Ok(result)
+}
+
+fn analyze_disk(
+    tx: &mut Transaction,
+    pages: &DiskSnapshot,
+    table: Option<&str>,
+    b: &Bindings<'_>,
+) -> crate::Result<QueryResult> {
+    let targets = crate::stats::analyze_targets(&tx.state.catalog, table).map_err(sql_error)?;
+    let mut computed = Vec::with_capacity(targets.len());
+    for key in targets {
+        let definition = tx
+            .state
+            .catalog
+            .tables
+            .get(&key)
+            .ok_or_else(|| sql_error(format!("no such table: {key}")))?;
+        let rows = tx
+            .state
+            .identities
+            .get(&key)
+            .map_or(0, |identity| identity.rows.len());
+        let rows = u64::try_from(rows).map_err(|_| sql_error("table row count overflow"))?;
+        let definitions = super::plan::index_definitions(&tx.state.catalog, definition);
+        let tid = table_id(&tx.state, &key)?;
+        let mut stats = crate::stats::TableStats {
+            rows,
+            indexes: std::collections::BTreeMap::new(),
+        };
+        for (index, info) in definitions.iter().enumerate() {
+            if info.keys.is_empty() {
+                continue;
+            }
+            let stat_key = crate::stats::index_key(info.name.as_deref(), &info.columns);
+            let expected_len = 3 + info.keys.len() + 1;
+            let table_key = number(tid.0);
+            let index_key = number(index as u64);
+            let start = vec![
+                Value::Integer(INDEX),
+                table_key.clone(),
+                index_key.clone(),
+            ];
+            let mut entries = 0u64;
+            let mut present = vec![0u64; info.keys.len()];
+            let mut distinct = vec![0u64; info.keys.len()];
+            let mut last: Vec<Option<Vec<Value>>> = vec![None; info.keys.len()];
+            for item in pages.scan(Some(start), None) {
+                b.step(1)?;
+                let (entry_key, _) = item.map_err(sql_error)?;
+                if entry_key.len() < 3
+                    || entry_key[0] != Value::Integer(INDEX)
+                    || entry_key[1] != table_key
+                    || entry_key[2] != index_key
+                {
+                    break;
+                }
+                if entry_key.len() != expected_len {
+                    return Err(sql_error("invalid disk index key"));
+                }
+                entries = entries
+                    .checked_add(1)
+                    .ok_or_else(|| sql_error("index statistics overflow"))?;
+                let components = &entry_key[3..entry_key.len() - 1];
+                for prefix in 1..=info.keys.len() {
+                    if components[..prefix].iter().any(Value::is_null) {
+                        continue;
+                    }
+                    present[prefix - 1] = present[prefix - 1]
+                        .checked_add(1)
+                        .ok_or_else(|| sql_error("index statistics overflow"))?;
+                    let tuple = components[..prefix].to_vec();
+                    if last[prefix - 1].as_ref() != Some(&tuple) {
+                        distinct[prefix - 1] = distinct[prefix - 1]
+                            .checked_add(1)
+                            .ok_or_else(|| sql_error("index statistics overflow"))?;
+                        last[prefix - 1] = Some(tuple);
+                    }
+                }
+            }
+            let prefixes = present
+                .into_iter()
+                .zip(distinct)
+                .map(|(present, distinct)| crate::stats::PrefixStats { present, distinct })
+                .collect();
+            stats.indexes.insert(
+                stat_key,
+                crate::stats::IndexStats { entries, prefixes },
+            );
+        }
+        computed.push((key, stats));
+    }
+    let known: std::collections::BTreeSet<String> =
+        tx.state.catalog.tables.keys().cloned().collect();
+    tx.state
+        .catalog
+        .stats
+        .retain(|key, _| known.contains(key));
+    for (key, stats) in computed {
+        tx.state.catalog.stats.insert(key, stats);
+    }
+    super::write_batch::sync_stats(&tx.state.catalog, &mut tx.state.metadata);
+    Ok(QueryResult::command("ANALYZE"))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3692,6 +3811,7 @@ fn schema_change(
     }
     let result =
         crate::exec::execute_stmt_bound(&mut tx.state.catalog, s, b, options.query_limits)?;
+    super::write_batch::sync_stats(&tx.state.catalog, &mut tx.state.metadata);
     // Update only schema identities; data IDs are never kept in an in-memory vector.
     match s {
         Statement::CreateTable { name, .. } | Statement::CreateConstrainedTable { name, .. } => {

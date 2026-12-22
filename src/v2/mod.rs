@@ -597,6 +597,7 @@ impl MemoryDatabase {
             );
         }
         write_batch::sync_user_version(&state.catalog, &mut state.metadata);
+        write_batch::sync_stats(&state.catalog, &mut state.metadata);
         // Preflight the complete import before creating the destination.
         codec::encode(
             &WriteBatch::between(&State::default(), &state),

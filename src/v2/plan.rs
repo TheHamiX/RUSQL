@@ -2,21 +2,23 @@
 //!
 //! The planner reads top-level AND predicates, matches equality and range
 //! terms against declared and constraint-backed indexes (including collated,
-//! expression and partial indexes), estimates candidate cost from fixed
-//! selectivity factors (no persisted ANALYZE statistics exist yet), and returns
-//! one access path. The executor always rechecks the full predicate, so
-//! candidate scans may return extra rows but never miss a match.
+//! expression and partial indexes), estimates candidate cost from persisted
+//! `ANALYZE` table/index cardinalities when available and fixed selectivity
+//! factors otherwise, and returns one access path. The executor always
+//! rechecks the full predicate, so candidate scans may return extra rows but
+//! never miss a match.
 use crate::ast::{BinaryOp, Collation, Expr, TableConstraint, UnaryOp};
 use crate::catalog::{Catalog, IndexKey, Table};
 use crate::params::Bindings;
+use crate::stats::{self, TableStats};
 use crate::Value;
 use std::collections::BTreeSet;
 
 /// Fixed row estimate used while no table statistics are persisted.
 const ESTIMATED_ROWS: f64 = 1024.0;
-/// Selectivity assumed for one equality column.
+/// Selectivity assumed for one equality column without persisted statistics.
 const EQUALITY_SELECTIVITY: f64 = 0.02;
-/// Selectivity assumed for one range bound.
+/// Selectivity assumed for one range bound, applied to the prefix estimate.
 const RANGE_SELECTIVITY: f64 = 0.25;
 /// Index key components with a larger encoded size are stored as fixed-size
 /// digests, so range bounds on such values cannot use an ordered index scan.
@@ -339,26 +341,47 @@ impl TermCollector<'_> {
     }
 }
 
-fn scan_cost() -> f64 {
-    ESTIMATED_ROWS
+fn table_rows(stats: Option<&TableStats>) -> f64 {
+    stats::table_rows(stats).unwrap_or(ESTIMATED_ROWS)
 }
 
-fn probe_cost(columns: usize) -> f64 {
-    ESTIMATED_ROWS.log2() + ESTIMATED_ROWS * EQUALITY_SELECTIVITY.powi(columns as i32)
+fn prefix_rows(rows: f64, stats: Option<&TableStats>, index: &IndexInfo, prefix: usize) -> f64 {
+    let key = stats::index_key(index.name.as_deref(), &index.columns);
+    stats::prefix_estimate(stats, &key, prefix)
+        .unwrap_or_else(|| rows * EQUALITY_SELECTIVITY.powi(prefix as i32))
 }
 
-fn unique_probe_cost() -> f64 {
-    ESTIMATED_ROWS.log2() + 1.0
+fn scan_cost(rows: f64) -> f64 {
+    rows
 }
 
-fn range_cost(equalities: usize) -> f64 {
-    ESTIMATED_ROWS.log2()
-        + ESTIMATED_ROWS * EQUALITY_SELECTIVITY.powi(equalities as i32) * RANGE_SELECTIVITY
+fn probe_cost(rows: f64, estimated: f64) -> f64 {
+    rows.max(1.0).log2() + estimated
 }
 
-fn choose(best: &mut Option<(f64, AccessPlan)>, cost: f64, plan: AccessPlan) {
-    if best.as_ref().is_none_or(|(old, _)| cost < *old) {
-        *best = Some((cost, plan));
+fn unique_probe_cost(rows: f64) -> f64 {
+    rows.max(1.0).log2() + 1.0
+}
+
+fn range_cost(rows: f64, estimated_prefix: f64) -> f64 {
+    rows.max(1.0).log2() + estimated_prefix * RANGE_SELECTIVITY
+}
+
+/// Chosen access path plus the index descriptor used to describe it.
+#[derive(Clone, Debug)]
+pub(crate) struct AccessChoice {
+    pub plan: AccessPlan,
+    pub index: Option<IndexInfo>,
+}
+
+fn choose(
+    best: &mut Option<(f64, AccessPlan, Option<IndexInfo>)>,
+    cost: f64,
+    plan: AccessPlan,
+    index: Option<IndexInfo>,
+) {
+    if best.as_ref().is_none_or(|(old, _, _)| cost < *old) {
+        *best = Some((cost, plan, index));
     }
 }
 
@@ -366,8 +389,10 @@ fn plan_terms(
     indexes: Vec<IndexInfo>,
     collector: &TermCollector<'_>,
     predicate: &Expr,
-) -> AccessPlan {
-    let mut best: Option<(f64, AccessPlan)> = None;
+    stats: Option<&TableStats>,
+) -> AccessChoice {
+    let rows = table_rows(stats);
+    let mut best: Option<(f64, AccessPlan, Option<IndexInfo>)> = None;
     for index in indexes {
         if index.keys.is_empty() {
             continue;
@@ -390,9 +415,9 @@ fn plan_terms(
         let prefix = key.len();
         if prefix == index.keys.len() {
             let cost = if index.unique {
-                unique_probe_cost()
+                unique_probe_cost(rows)
             } else {
-                probe_cost(prefix)
+                probe_cost(rows, prefix_rows(rows, stats, &index, prefix))
             };
             choose(
                 &mut best,
@@ -401,17 +426,19 @@ fn plan_terms(
                     columns: index.columns[..prefix].to_vec(),
                     key,
                 },
+                Some(index),
             );
             continue;
         }
         if prefix > 0 {
             choose(
                 &mut best,
-                probe_cost(prefix),
+                probe_cost(rows, prefix_rows(rows, stats, &index, prefix)),
                 AccessPlan::Probe {
                     columns: index.columns[..prefix].to_vec(),
                     key: key.clone(),
                 },
+                Some(index.clone()),
             );
         }
         let range_key = &index.keys[prefix];
@@ -428,7 +455,7 @@ fn plan_terms(
             if bounds_short && (lower.is_some() || upper.is_some()) {
                 choose(
                     &mut best,
-                    range_cost(prefix),
+                    range_cost(rows, prefix_rows(rows, stats, &index, prefix)),
                     AccessPlan::Range {
                         columns: index.columns[..prefix].to_vec(),
                         key,
@@ -436,14 +463,48 @@ fn plan_terms(
                         lower,
                         upper,
                     },
+                    Some(index),
                 );
             }
         }
     }
     match best {
-        Some((cost, plan)) if cost < scan_cost() => plan,
-        _ => AccessPlan::Scan,
+        Some((cost, plan, index)) if cost < scan_cost(rows) => AccessChoice { plan, index },
+        _ => AccessChoice {
+            plan: AccessPlan::Scan,
+            index: None,
+        },
     }
+}
+
+/// Choose an access path and its index descriptor for one table.
+pub(crate) fn plan_access_details(
+    catalog: &Catalog,
+    table: &Table,
+    labels: &[String],
+    allow_unqualified: bool,
+    predicate: Option<&Expr>,
+    bindings: &Bindings<'_>,
+) -> AccessChoice {
+    let Some(predicate) = predicate else {
+        return AccessChoice {
+            plan: AccessPlan::Scan,
+            index: None,
+        };
+    };
+    let mut collector = TermCollector {
+        table,
+        labels,
+        allow_unqualified,
+        bindings,
+        terms: Vec::new(),
+    };
+    collector.visit(predicate);
+    let indexes = index_definitions(catalog, table);
+    let stats = catalog
+        .stats
+        .get(&table.name.to_ascii_lowercase());
+    plan_terms(indexes, &collector, predicate, stats)
 }
 
 /// Choose an access path for one table under a WHERE/ON predicate.
@@ -455,32 +516,24 @@ pub(crate) fn plan_access(
     predicate: Option<&Expr>,
     bindings: &Bindings<'_>,
 ) -> AccessPlan {
-    let Some(predicate) = predicate else {
-        return AccessPlan::Scan;
-    };
-    let mut collector = TermCollector {
-        table,
-        labels,
-        allow_unqualified,
-        bindings,
-        terms: Vec::new(),
-    };
-    collector.visit(predicate);
-    let indexes = index_definitions(catalog, table);
-    plan_terms(indexes, &collector, predicate)
+    plan_access_details(catalog, table, labels, allow_unqualified, predicate, bindings).plan
 }
 
-/// Plan using only table-owned indexes (no catalog constraints), for resident
-/// table maps and streaming cursors.
-pub(crate) fn plan_table_indexes(
+/// Choose an access path and descriptor using table-owned indexes only, for
+/// resident table maps and streaming cursors.
+pub(crate) fn plan_table_indexes_details(
     table: &Table,
     labels: &[String],
     allow_unqualified: bool,
     predicate: Option<&Expr>,
     bindings: &Bindings<'_>,
-) -> AccessPlan {
+    stats: Option<&TableStats>,
+) -> AccessChoice {
     let Some(predicate) = predicate else {
-        return AccessPlan::Scan;
+        return AccessChoice {
+            plan: AccessPlan::Scan,
+            index: None,
+        };
     };
     let mut collector = TermCollector {
         table,
@@ -501,7 +554,19 @@ pub(crate) fn plan_table_indexes(
             where_clause: index.where_clause.clone(),
         })
         .collect();
-    plan_terms(indexes, &collector, predicate)
+    plan_terms(indexes, &collector, predicate, stats)
+}
+
+/// Plan using only table-owned indexes (no catalog constraints).
+pub(crate) fn plan_table_indexes(
+    table: &Table,
+    labels: &[String],
+    allow_unqualified: bool,
+    predicate: Option<&Expr>,
+    bindings: &Bindings<'_>,
+    stats: Option<&TableStats>,
+) -> AccessPlan {
+    plan_table_indexes_details(table, labels, allow_unqualified, predicate, bindings, stats).plan
 }
 
 /// Choose the longest useful equality prefix of an index from plain columns
@@ -511,6 +576,8 @@ pub(crate) fn choose_equality_prefix(
     table: &Table,
     available: &BTreeSet<String>,
 ) -> Option<Vec<String>> {
+    let stats = catalog.stats.get(&table.name.to_ascii_lowercase());
+    let rows = table_rows(stats);
     let mut best: Option<(f64, Vec<String>)> = None;
     for index in index_definitions(catalog, table) {
         if index.keys.is_empty()
@@ -533,11 +600,11 @@ pub(crate) fn choose_equality_prefix(
             continue;
         }
         let cost = if index.unique && prefix == index.keys.len() {
-            unique_probe_cost()
+            unique_probe_cost(rows)
         } else {
-            probe_cost(prefix)
+            probe_cost(rows, prefix_rows(rows, stats, &index, prefix))
         };
-        if cost >= scan_cost() {
+        if cost >= scan_cost(rows) {
             continue;
         }
         if best.as_ref().is_none_or(|(old, _)| cost < *old) {

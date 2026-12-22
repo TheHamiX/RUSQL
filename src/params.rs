@@ -339,6 +339,9 @@ fn preflight_nodes(mut stack: Vec<(Node<'_>, usize)>, bindings: &Bindings<'_>) -
                 if let Statement::Derived(query) = stmt {
                     stack.push((Node::Statement(query), depth + 1));
                 }
+                if let Statement::Explain { statement, .. } = stmt {
+                    stack.push((Node::Statement(statement), depth + 1));
+                }
             }
         }
     }

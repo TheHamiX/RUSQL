@@ -155,6 +155,38 @@ fn execute_raw(
     query_limits: QueryLimits,
     depth: usize,
 ) -> Result<QueryResult> {
+    let result = execute_raw_inner(cat, stmt, bindings, query_limits, depth);
+    let changed =
+        result.is_ok() || (bindings.partial_statement() && !bindings.rollback_transaction());
+    if changed {
+        match stmt {
+            Statement::Insert { table, .. }
+            | Statement::InsertSelect { table, .. }
+            | Statement::Update { table, .. }
+            | Statement::Delete { table, .. } => cat.invalidate_stats_for_dml(table),
+            Statement::CreateTable { name, .. }
+            | Statement::CreateConstrainedTable { name, .. }
+            | Statement::CreateTableAs { name, .. }
+            | Statement::DropTable { name, .. }
+            | Statement::AlterTable { name, .. } => cat.invalidate_stats_for_table(name),
+            Statement::CreateIndex { table, .. } => cat.invalidate_stats_for_table(table),
+            Statement::DropIndex { name, table, .. } => match table {
+                Some(table) => cat.invalidate_stats_for_table(table),
+                None => cat.invalidate_stats_for_index(name),
+            },
+            _ => {}
+        }
+    }
+    result
+}
+
+fn execute_raw_inner(
+    cat: &mut Catalog,
+    stmt: &Statement,
+    bindings: &Bindings<'_>,
+    query_limits: QueryLimits,
+    depth: usize,
+) -> Result<QueryResult> {
     match stmt {
         Statement::CreateConstrainedTable {
             name,
@@ -227,6 +259,11 @@ fn execute_raw(
         Statement::Attach { path, name } => attach_database(cat, path, name),
         Statement::Detach { name } => detach_database(cat, name),
         Statement::Pragma { .. } => crate::query::execute(cat, stmt, bindings, query_limits),
+        Statement::Analyze { table } => {
+            crate::stats::analyze_catalog(cat, table.as_deref(), bindings)?;
+            Ok(QueryResult::command("ANALYZE"))
+        }
+        Statement::Explain { .. } => crate::query::execute(cat, stmt, bindings, query_limits),
         Statement::CreateIndex {
             name,
             table,
@@ -2454,7 +2491,7 @@ fn update_rows(
             for (_, expr) in &resolved {
                 validate::expression(expr, &binding, false, bindings)?;
             }
-            let positions: Vec<usize> = match lookup_index(t, &label, where_clause, bindings) {
+            let positions: Vec<usize> = match lookup_index(cat, t, &label, where_clause, bindings) {
                 Some(p) => p.into_iter().filter(|&i| i < t.rows.len()).collect(),
                 None => (0..t.rows.len()).collect(),
             };
@@ -2604,7 +2641,7 @@ fn delete_rows(
         }
         let (offset, limit) = limit_offset(limit, offset, bindings)?;
         let names = column_names(&t.name, &t.columns);
-        let positions = lookup_index(t, &t.name, where_clause, bindings)
+        let positions = lookup_index(cat, t, &t.name, where_clause, bindings)
             .unwrap_or_else(|| (0..t.rows.len()).collect());
         let mut matched = Vec::new();
         for ri in positions {
@@ -3726,7 +3763,7 @@ fn build_initial_source(
         if tr.joins.is_empty() {
             let table = crate::query::table(cat, bindings, &tr.name)?;
             let label = crate::query::table_label(&tr.name, &tr.alias);
-            if let Some(positions) = lookup_index(table, &label, where_clause, bindings) {
+            if let Some(positions) = lookup_index(cat, table, &label, where_clause, bindings) {
                 return build_source(cat, from, Some(&positions), bindings, budget);
             }
         }
@@ -3770,18 +3807,21 @@ fn index_prefix_positions(
 
 /// Candidate lookup only: callers always evaluate the complete predicate.
 pub(crate) fn lookup_index(
+    cat: &Catalog,
     table: &Table,
     label: &str,
     where_clause: &Option<Expr>,
     bindings: &Bindings<'_>,
 ) -> Option<Vec<usize>> {
     let predicate = where_clause.as_ref()?;
+    let stats = cat.stats.get(&table.name.to_ascii_lowercase());
     let plan = crate::v2::plan::plan_table_indexes(
         table,
         &[label.to_string()],
         true,
         Some(predicate),
         bindings,
+        stats,
     );
     let safe = |index: &crate::catalog::IndexDef| {
         index

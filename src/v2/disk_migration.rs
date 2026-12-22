@@ -444,6 +444,7 @@ fn install_schema(tx: &mut Transaction, mut state: State, options: &Options) -> 
     }
     tx.state = state;
     super::super::write_batch::load_user_version(&mut tx.state.catalog, &tx.state.metadata)?;
+    super::super::write_batch::load_stats(&mut tx.state.catalog, &tx.state.metadata)?;
     Ok(())
 }
 
@@ -497,7 +498,7 @@ fn import_legacy(plan: Legacy, tx: &mut Transaction, options: &Options) -> Resul
             return Err(corrupt("schema exceeds migration bound"));
         }
         match p[0] {
-            "FORMAT" | "USER_VERSION" | "VIEW" | "TRIGGER" if active.is_none() => {
+            "FORMAT" | "USER_VERSION" | "VIEW" | "TRIGGER" | "STATS" if active.is_none() => {
                 schema.push_str(&l)
             }
             "TABLE" => {
@@ -513,11 +514,11 @@ fn import_legacy(plan: Legacy, tx: &mut Transaction, options: &Options) -> Resul
                 index_seen = false;
                 schema.push_str(&l)
             }
-            "COL" | "CONS" | "IDX" => {
+            "COL" | "CONS" | "IDX" | "IDX2" | "AUTO" => {
                 if active.is_none() || row_seen || (p[0] == "COL" && index_seen) {
                     return Err(corrupt("invalid legacy schema order"));
                 }
-                if p[0] == "IDX" {
+                if p[0] == "IDX" || p[0] == "IDX2" {
                     index_seen = true
                 }
                 schema.push_str(&l)
@@ -580,6 +581,7 @@ fn import_legacy(plan: Legacy, tx: &mut Transaction, options: &Options) -> Resul
     }
     tx.state.catalog = Catalog::from_storage_string(&schema)?;
     super::super::write_batch::sync_user_version(&tx.state.catalog, &mut tx.state.metadata);
+    super::super::write_batch::sync_stats(&tx.state.catalog, &mut tx.state.metadata);
     for (name, t) in &tx.state.catalog.tables {
         let ids = tx
             .state
