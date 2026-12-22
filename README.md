@@ -9,12 +9,15 @@
 [![Rust](https://img.shields.io/badge/Rust-1.89%2B-orange?logo=rust&logoColor=white)](https://www.rust-lang.org)
 [![License](https://img.shields.io/badge/license-GPL--3.0--only-blue)](LICENSE)
 [![Core dependencies](https://img.shields.io/badge/core%20dependencies-0-8a2be2)](#highlights)
+[![Website](https://img.shields.io/badge/website-thehamix.github.io%2FRUSQL-fb936f?logo=githubpages&logoColor=white)](https://thehamix.github.io/RUSQL/)
 
 </div>
 
 ---
 
-rusql is an independently developed SQL engine, API and file format written from scratch in safe Rust. The primary `rusql::Database` API and the default `rusql` CLI execute directly from disk pages: rows, indexes, transaction changes and blocking query results do not need to fit in RAM.
+[Documentation site](https://thehamix.github.io/RUSQL/) · [Compatibility matrix](https://thehamix.github.io/RUSQL/compatibility.html) · [Architecture](https://thehamix.github.io/RUSQL/architecture.html) · [Validation evidence](https://github.com/TheHamiX/RUSQL/blob/main/docs/VALIDATION.md)
+
+**rusql** is an embedded SQL database engine and SQLite-shaped alternative written from scratch in safe Rust. It is a pure-Rust, zero-dependency engine with its own file format, a disk-first pager/WAL and a bounded embedded API. The primary `rusql::Database` API and the default `rusql` CLI execute directly from disk pages: rows, indexes, transaction changes and blocking query results do not need to fit in RAM.
 
 **Version 0.5.0** extends the 0.4.0 SQLite catch-up with `COLLATE` and expression/partial indexes, `RETURNING`, `INSERT OR ...` / `ON CONFLICT` upserts, `CREATE TABLE ... AS SELECT`, temporary tables, `UPDATE ... FROM`, and `INSTEAD OF` triggers on views — across the memory, v2 and disk engines. The current unreleased work adds `GROUPS`/`EXCLUDE` window frames, `FILTER` on aggregates and aggregate window functions, and date/time plus JSON scalar functions. See [CHANGELOG.md](CHANGELOG.md) for the full list and remaining gaps.
 
@@ -372,6 +375,11 @@ Bug reports and reproducible test cases are welcome through [issues](https://git
 
 | Document | Contents |
 | --- | --- |
+| [Website](https://thehamix.github.io/RUSQL/) | public landing page, quick start and project overview |
+| [Documentation guide](https://thehamix.github.io/RUSQL/docs.html) | install, embedded API, SQL, limits, interchange and CLI |
+| [Compatibility matrix](https://thehamix.github.io/RUSQL/compatibility.html) | supported, partial and not implemented SQLite-shaped behavior |
+| [Architecture and platforms](https://thehamix.github.io/RUSQL/architecture.html) | pages, WAL, snapshots, limits and platform support |
+| [معرفی فارسی](https://thehamix.github.io/RUSQL/fa.html) | Persian overview |
 | [docs/DISK.md](docs/DISK.md) | disk architecture, operational bounds, formats and migration |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | architecture notes |
 | [docs/VALIDATION.md](docs/VALIDATION.md) | fresh validation evidence |

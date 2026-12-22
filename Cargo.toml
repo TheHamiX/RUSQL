@@ -5,9 +5,13 @@ version = "0.5.0"
 edition = "2021"
 rust-version = "1.89"
 readme = "README.md"
-description = "A small, safe, from-scratch SQL database engine written in pure Rust"
+description = "A disk-first embedded SQL database engine in safe Rust with SQLite-shaped SQL and zero core dependencies"
+homepage = "https://thehamix.github.io/RUSQL/"
+documentation = "https://thehamix.github.io/RUSQL/docs.html"
 license = "GPL-3.0-only"
 repository = "https://github.com/TheHamiX/RUSQL"
+keywords = ["sql", "database", "embedded-database", "sqlite", "rust"]
+categories = ["database-implementations", "command-line-utilities"]
 
 [dependencies]
 

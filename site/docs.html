@@ -1,0 +1,270 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Documentation — rusql SQL engine in Rust</title>
+  <meta name="description" content="Guide to rusql: install and run the disk-first SQL database in Rust, use the embedded API and prepared statements, configure limits, inspect storage/WAL recovery, and import CSV, SQL and SQLite files.">
+  <meta name="keywords" content="rusql documentation, Rust embedded SQL, SQLite alternative Rust, disk database engine, WAL recovery, prepared statements Rust, SQL dump restore, CSV import">
+  <meta name="author" content="TheHamiX">
+  <meta name="robots" content="index, follow">
+  <meta name="theme-color" content="#0b111b" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#e8efea" media="(prefers-color-scheme: light)">
+  <link rel="canonical" href="https://thehamix.github.io/RUSQL/docs.html">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="assets/style.css">
+  <meta property="og:type" content="article">
+  <meta property="og:site_name" content="rusql">
+  <meta property="og:title" content="rusql documentation — SQL engine in Rust">
+  <meta property="og:description" content="Install, embed, control and inspect the disk-first SQL database engine written in safe Rust.">
+  <meta property="og:url" content="https://thehamix.github.io/RUSQL/docs.html">
+  <meta property="og:image" content="https://thehamix.github.io/RUSQL/assets/og-image.svg">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="rusql documentation — SQL engine in Rust">
+  <meta name="twitter:description" content="Install, embed, control and inspect the disk-first SQL database engine written in safe Rust.">
+  <meta name="twitter:image" content="https://thehamix.github.io/RUSQL/assets/og-image.svg">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "TechArticle",
+    "headline": "rusql documentation",
+    "description": "Guide to installing, embedding, securing and operating rusql, a disk-first SQL database engine in safe Rust.",
+    "mainEntityOfPage": "https://thehamix.github.io/RUSQL/docs.html",
+    "about": {
+      "@type": "SoftwareSourceCode",
+      "name": "rusql",
+      "codeRepository": "https://github.com/TheHamiX/RUSQL"
+    },
+    "author": {
+      "@type": "Person",
+      "name": "TheHamiX",
+      "url": "https://github.com/TheHamiX"
+    },
+    "inLanguage": "en"
+  }
+  </script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="site-header">
+    <div class="wrap">
+      <a class="brand" href="index.html" aria-label="rusql home">
+        <svg class="brand-mark" viewBox="0 0 64 64" aria-hidden="true">
+          <rect x="10" y="8" width="44" height="48" rx="5" fill="none" stroke="currentColor" stroke-width="3"/>
+          <path d="M20 22h24M20 32h24M20 42h14" stroke="currentColor" stroke-width="4" stroke-linecap="square"/>
+          <rect x="39" y="38" width="10" height="10" fill="currentColor"/>
+        </svg>
+        <span>rusql</span>
+      </a>
+      <nav class="site-nav" aria-label="Primary navigation">
+        <a href="index.html">Home</a>
+        <a href="docs.html" aria-current="page">Docs</a>
+        <a href="compatibility.html">Compatibility</a>
+        <a href="architecture.html">Architecture</a>
+        <a href="fa.html" lang="fa" dir="rtl">فارسی</a>
+        <a class="nav-external" href="https://github.com/TheHamiX/RUSQL">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main">
+    <section class="wrap page-hero">
+      <h1>Documentation, without the hand-waving.</h1>
+      <p>Everything here describes the rusql crate and CLI in this repository: the disk-first primary engine, its bounded controls, its own file format and its SQLite-shaped SQL dialect.</p>
+    </section>
+
+    <div class="wrap page-layout">
+      <article class="article">
+        <section class="article-section" id="install">
+          <h2>Install and run</h2>
+          <p>The primary binary is <code>rusql</code>. It requires a database path and executes from disk pages with bounded caches. Rust 1.89 or newer builds from source on Linux, macOS and Windows; tagged releases also provide a prebuilt Linux x86_64 GNU archive.</p>
+          <div class="code-card terminal">
+            <div class="code-head"><span>Try the CLI</span><span>source build</span></div>
+            <pre><code><span class="command"><span class="prompt">$</span> cargo run --release -- app.db -e "
+CREATE TABLE readings(id INT PRIMARY KEY, note TEXT);
+INSERT INTO readings VALUES (1, 'Ada');
+SELECT * FROM readings;
+"</span></code></pre>
+          </div>
+          <p>Scripts can also be read from a file or stdin. The runner buffers one bounded statement at a time, streams SELECT output and stops on the first error. Earlier committed statements stay committed unless you use <code>--atomic</code>, which stages the whole script in one disk transaction and withholds output in a spool until commit.</p>
+          <div class="code-card terminal">
+            <div class="code-head"><span>Scripts and exchange</span><span>CLI</span></div>
+            <pre><code><span class="command">rusql app.db --atomic -f examples/embedded.sql
+rusql app.db --export-csv users users.csv
+rusql app.db --dump backup.sql
+rusql app.db --export exact.snapshot
+rusql app.db --vacuum compact.db</span></code></pre>
+          </div>
+        </section>
+
+        <section class="article-section" id="embedded">
+          <h2>Embed the library</h2>
+          <p><code>Database</code>, <code>DiskDatabase</code> and <code>v2::Database</code> all name the same disk engine. <code>DatabaseOptions</code>, <code>DatabaseError</code> and <code>DatabaseResult</code> expose its configuration and error types. <code>MemoryDatabase</code> and <code>v2::MemoryDatabase</code> are explicit resident reference engines, not the persistence path.</p>
+          <div class="code-card">
+            <div class="code-head"><span>Rust</span><span>disk engine</span></div>
+            <pre><code>use rusql::{Database, DatabaseResult, Value};
+
+fn main() -&gt; DatabaseResult&lt;()&gt; {
+    let mut db = Database::open("app.db")?;
+    db.execute_atomic(
+        "CREATE TABLE readings(id INT PRIMARY KEY, note TEXT);
+         INSERT INTO readings VALUES(1, 'Ada');",
+    )?;
+
+    let insert = db.prepare("INSERT INTO readings VALUES(?,?)")?;
+    db.execute_prepared(
+        &amp;insert,
+        &amp;[Value::Integer(2), Value::Text("Linus".into())],
+    )?;
+
+    for row in db.query_params(
+        "SELECT note FROM readings WHERE id &gt;= ? ORDER BY id",
+        &amp;[Value::Integer(1)],
+    )? {
+        println!("{:?}", row?);
+    }
+    Ok(())
+}</code></pre>
+          </div>
+          <p><code>connect()</code> shares the coordinator with another connection. One writer operates on a private copy-on-write root while immutable snapshots keep earlier roots. <code>begin</code>, <code>commit</code>, <code>rollback</code> and <code>execute_atomic</code> use root savepoints instead of copying table rows. <code>bulk_insert</code> consumes a fallible row iterator.</p>
+          <p><code>query</code>, <code>query_params</code>, <code>query_named</code>, <code>query_prepared</code> and <code>query_prepared_named</code> return owned fallible cursors. A blocking query can spool before its first row while keeping RAM bounded. <code>Snapshot::query_cursor</code> adapts rows to the bounded column-batch interface.</p>
+        </section>
+
+        <section class="article-section" id="parameters">
+          <h2>Prepared statements and parameters</h2>
+          <p>Prepare one statement, then supply Rust <code>Value</code>s without SQL interpolation. Handles own immutable syntax and bind against the current snapshot on every execution.</p>
+          <ul>
+            <li><code>?</code> allocates the next slot; <code>?NNN</code> selects a 1-based slot through 32,766. Positional bindings fill sparse gaps with a supplied value such as <code>Value::Null</code>.</li>
+            <li><code>:name</code>, <code>@name</code> and <code>$name</code> use exact, case-sensitive prefixed names. Repeated identical names share a slot.</li>
+            <li><code>execute_prepared_named</code> and <code>query_prepared_named</code> take <code>&amp;[(&amp;str, Value)]</code>. Missing, duplicate, unknown and extra parameters fail before mutation.</li>
+            <li><code>parameter_count</code>, <code>parameter_name</code> and <code>parameter_index</code> describe slots. Parameters replace values, including LIMIT/OFFSET expressions; they cannot replace identifiers or DDL defaults.</li>
+          </ul>
+          <p><code>execute_sql</code> and <code>execute_atomic</code> preflight unbound parameters across the complete supplied batch before its first statement.</p>
+        </section>
+
+        <section class="article-section" id="sql">
+          <h2>SQL dialect and integrity</h2>
+          <p>Names are ASCII case-insensitive, including quoted names. Strings use single quotes with doubled quotes for escaping; identifiers use double quotes or backticks. NULL comparisons remain unknown; WHERE keeps true values.</p>
+          <div class="code-card">
+            <div class="code-head"><span>SQL</span><span>relations and transactions</span></div>
+            <pre><code>CREATE TABLE users(id INT PRIMARY KEY, name TEXT NOT NULL);
+CREATE TABLE notes(
+  id INT PRIMARY KEY,
+  user_id INT REFERENCES users(id) ON DELETE CASCADE
+);
+BEGIN;
+INSERT INTO users VALUES(1, 'Ada');
+INSERT INTO notes VALUES(10, 1);
+COMMIT;
+SELECT u.name, COUNT(n.id)
+FROM users u LEFT JOIN notes n ON u.id = n.user_id
+GROUP BY u.name;</code></pre>
+          </div>
+          <p>The dialect includes joins, derived sources, correlated subqueries, CTEs and recursive CTEs, <code>UNION</code>/<code>INTERSECT</code>/<code>EXCEPT</code> including <code>ALL</code> forms, window frames with <code>ROWS</code>, <code>RANGE</code>, <code>GROUPS</code> and <code>EXCLUDE</code>, aggregate <code>FILTER</code>, upserts, <code>RETURNING</code>, temporary tables, <code>UPDATE ... FROM</code>, views, row triggers, <code>INSTEAD OF</code> view triggers and attached databases.</p>
+          <p>Foreign-key actions support <code>NO ACTION</code>, <code>RESTRICT</code>, <code>CASCADE</code>, <code>SET NULL</code> and <code>SET DEFAULT</code> with bounded cascades. Atomic batches defer <code>NO ACTION</code> to the final batch state while <code>RESTRICT</code> stays immediate. <code>PRAGMA foreign_keys</code> is a connection-local switch; <code>PRAGMA user_version</code> is transactional and persisted in writable files.</p>
+          <p><a href="compatibility.html">See the compatibility matrix</a> for exact supported, partial and planned features.</p>
+        </section>
+
+        <section class="article-section" id="storage">
+          <h2>Storage, WAL and snapshots</h2>
+          <p>WAL frames, checkpoint descriptors and 4096-byte pages are versioned and CRC-32 validated. Private pages are synced before a fixed-size root journal record is appended and synced; journal sync decides commit.</p>
+          <ul>
+            <li>An ambiguous journal failure reports <code>OutcomeUnknown</code>. Reopen and reconcile instead of assuming rollback.</li>
+            <li>Recovery streams descriptors without reconstructing all rows, truncates only an incomplete WAL tail and fails closed on corrupt, duplicate, gapped or oversized records.</li>
+            <li>Checkpoint publication replaces <code>.checkpoint</code> before rotating the WAL header.</li>
+            <li>Disk commits are incremental. Row-only commits write just data pages and skip the unchanged catalog checkpoint record.</li>
+            <li>Pages orphaned by committed transactions return to an in-memory free list and are reused in place when no snapshot reader is alive.</li>
+          </ul>
+          <p>Keep the root journal, <code>.pages</code> and <code>.checkpoint</code> files together. Use export for a consistent backup. <code>Database::vacuum(DEST)</code> writes a compacted fresh database with only live rows, schema, indexes and metadata while the source and pinned snapshots stay intact.</p>
+          <div class="callout"><strong>Operational boundary:</strong> files are not encrypted; advisory locking assumes cooperating processes and trusted paths. Connected snapshots and writers share one coordinator, and independent processes cannot safely open the same database for writing.</div>
+        </section>
+
+        <section class="article-section" id="limits">
+          <h2>Limits, cancellation and work control</h2>
+          <p>RAM contains bounded schema/metadata, configured cache pages, sort runs/merge readers and individual decoded records. A single record must fit its record limit. Aggregate database size does not determine resident memory.</p>
+          <ul>
+            <li><code>query_limits</code> bound intermediate rows, bytes, distinct/group/join work and payloads.</li>
+            <li><code>execution_limits</code> bound output rows/bytes and deterministic work steps.</li>
+            <li><code>CancellationToken</code> is shared by a database and its cursors; execution work is charged before expensive loops.</li>
+            <li>Set <code>RUSQL_TEMP_DIR</code> to an existing trusted directory on a disk filesystem if the host default is tmpfs.</li>
+          </ul>
+          <p>A SQL work ceiling is not a wall-clock deadline, and an intermediate/output ceiling does not cap total process RSS. Disk defaults lift aggregate intermediate-result quotas while keeping explicit smaller limits active.</p>
+        </section>
+
+        <section class="article-section" id="interchange">
+          <h2>Interchange and SQLite import</h2>
+          <p>Use <code>Value::Blob</code> or <code>X'00FF'</code> literals. BLOB, TEXT, NULL and empty values remain distinct. CSV and SQL APIs accept <code>Read</code>/<code>Write</code>, process bounded records and statements, and allow larger aggregate streams.</p>
+          <ul>
+            <li>CSV import is atomic; headers may be reordered or omitted. Unquoted <code>\N</code> means NULL, quoted text preserves that spelling and blobs use <code>X'HEX'</code>.</li>
+            <li>SQL dump/restore streams schema and typed inserts. Restore rolls back on late data or I/O errors.</li>
+            <li>Exact portable export/import preserves stable identities, REAL bits, schema, indexes and metadata.</li>
+            <li><code>Database::import</code> and CLI <code>--import</code> read SQLite 3 database files in read-only mode, including rowid tables, overflow chains, UTF-8/UTF-16 records and schema replay.</li>
+          </ul>
+          <p>rusql never writes SQLite files. SQLite import rejects <code>WITHOUT ROWID</code> tables, virtual tables, pending <code>-wal</code>/<code>-journal</code> sidecars and unsupported SQLite-only schema syntax explicitly.</p>
+        </section>
+
+        <section class="article-section" id="cli">
+          <h2>CLI and sqlite3-style commands</h2>
+          <p>Scripts passed to the CLI may use these dot commands: <code>.tables [pattern]</code>, <code>.schema</code>, <code>.indexes [pattern]</code>, <code>.databases</code>, <code>.mode list|tabs|csv|column|insert [table]</code>, <code>.headers on|off</code>, <code>.footer on|off</code>, <code>.separator text</code>, <code>.nullvalue text</code>, <code>.read file</code>, <code>.import file table</code>, <code>.dump</code>, <code>.quit</code> and <code>.help</code>.</p>
+          <p>Flags <code>-header</code>, <code>-noheader</code>, <code>-list</code>, <code>-tabs</code>, <code>-csv</code>, <code>-separator</code>, <code>-nullvalue</code> and <code>-cmd command</code> set initial state. Default output keeps tab-separated headers and the <code>(N rows)</code> footer. <code>.mode column</code> buffers the whole result and fails above 1,000,000 rows or 64 MiB of cell text; use <code>list</code> or <code>csv</code> for larger output.</p>
+        </section>
+
+        <section class="article-section" id="development">
+          <h2>Development and validation</h2>
+          <p>The repository forbids unsafe code, denies Clippy warnings and keeps zero dependencies in the core. Hosted CI runs formatting, Clippy, debug and release tests, doc tests and executable examples on Linux, macOS and Windows, plus Rust 1.89 MSRV and four optional experimental crates.</p>
+          <div class="code-card terminal">
+            <div class="code-head"><span>Local checks</span><span>repository root</span></div>
+            <pre><code><span class="command">cargo fmt --all -- --check
+cargo clippy --all-targets -- -D warnings
+cargo test --all-targets
+cargo test --doc
+cargo test --release --all-targets
+cargo +1.89.0 check --all-targets</span></code></pre>
+          </div>
+          <p>Fresh combined evidence lives in <a href="https://github.com/TheHamiX/RUSQL/blob/main/docs/VALIDATION.md">docs/VALIDATION.md</a>. Historical benchmarks and architectural reviews are kept separate from current conformance claims. Optional crates under <code>experimental/</code> cover bounded acceleration, durable BwTree, Linux io_uring and constrained replication; their scope and evidence are separate from the core's zero-dependency claim.</p>
+        </section>
+
+        <section class="article-section" id="faq">
+          <h2>Common questions</h2>
+          <h3>Is rusql a drop-in SQLite replacement?</h3>
+          <p>No. rusql has its own SQL dialect, API and file format. It is SQLite-shaped, tracks many SQLite semantics, and can read SQLite 3 files in read-only mode, but it does not provide the SQLite C API or write SQLite files.</p>
+          <h3>Does bounded RAM mean constant runtime?</h3>
+          <p>No. Bounded storage and external operators prevent the working set from requiring all rows in RAM, but joins, foreign-key checks and other operations can still perform repeated scans or spill to disk. Limits are logical work ceilings, not wall-clock deadlines.</p>
+          <h3>Where should I start?</h3>
+          <p>Run the quick start on the <a href="index.html#quickstart">home page</a>, then read the <a href="architecture.html">architecture notes</a> and the <a href="compatibility.html">compatibility matrix</a> before choosing rusql for production workloads.</p>
+        </section>
+      </article>
+
+      <aside class="toc" aria-label="On this page">
+        <h2>On this page</h2>
+        <ol>
+          <li><a href="#install">Install and run</a></li>
+          <li><a href="#embedded">Embed the library</a></li>
+          <li><a href="#parameters">Prepared statements</a></li>
+          <li><a href="#sql">SQL dialect</a></li>
+          <li><a href="#storage">Storage and WAL</a></li>
+          <li><a href="#limits">Limits and cancellation</a></li>
+          <li><a href="#interchange">Interchange and import</a></li>
+          <li><a href="#cli">CLI commands</a></li>
+          <li><a href="#development">Development and validation</a></li>
+          <li><a href="#faq">Common questions</a></li>
+        </ol>
+      </aside>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap">
+      <p>rusql is a disk-first SQL database engine written in safe Rust. Documentation and validation are part of the repository; this site is the public entry point for the project.</p>
+      <nav class="footer-links" aria-label="Footer navigation">
+        <a href="https://github.com/TheHamiX/RUSQL">GitHub</a>
+        <a href="https://github.com/TheHamiX/RUSQL/blob/main/README.md">README</a>
+        <a href="https://github.com/TheHamiX/RUSQL/blob/main/CHANGELOG.md">Changelog</a>
+        <a href="https://github.com/TheHamiX/RUSQL/issues">Issues</a>
+        <a href="sitemap.xml">Sitemap</a>
+      </nav>
+    </div>
+  </footer>
+</body>
+</html>

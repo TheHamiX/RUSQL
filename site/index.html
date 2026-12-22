@@ -1,0 +1,323 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>rusql — disk-first SQL database engine in safe Rust</title>
+  <meta name="description" content="rusql is a disk-first SQL database engine written in safe Rust: zero core dependencies, SQLite-shaped SQL, WAL recovery, bounded query limits and a small embedded API.">
+  <meta name="keywords" content="rusql, Rust SQL database, embedded database, SQLite alternative, pure Rust, zero dependencies, WAL recovery, SQL engine, database in Rust">
+  <meta name="author" content="TheHamiX">
+  <meta name="robots" content="index, follow">
+  <meta name="theme-color" content="#0b111b" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#e8efea" media="(prefers-color-scheme: light)">
+  <link rel="canonical" href="https://thehamix.github.io/RUSQL/">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="assets/style.css">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="rusql">
+  <meta property="og:title" content="rusql — SQL, from the page up.">
+  <meta property="og:description" content="A disk-first SQL database engine in safe Rust with zero core dependencies, SQLite-shaped SQL, WAL recovery and bounded resources.">
+  <meta property="og:url" content="https://thehamix.github.io/RUSQL/">
+  <meta property="og:image" content="https://thehamix.github.io/RUSQL/assets/og-image.svg">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="rusql — SQL, from the page up.">
+  <meta name="twitter:description" content="A disk-first SQL database engine in safe Rust. Zero core dependencies. Bounded by design.">
+  <meta name="twitter:image" content="https://thehamix.github.io/RUSQL/assets/og-image.svg">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareSourceCode",
+    "name": "rusql",
+    "alternateName": "RUSQL",
+    "description": "A disk-first SQL database engine written in safe Rust with zero core dependencies, its own file format and a SQLite-shaped SQL dialect.",
+    "codeRepository": "https://github.com/TheHamiX/RUSQL",
+    "url": "https://thehamix.github.io/RUSQL/",
+    "programmingLanguage": "Rust",
+    "runtimePlatform": ["Linux", "macOS", "Windows"],
+    "license": "https://www.gnu.org/licenses/gpl-3.0.html",
+    "author": {
+      "@type": "Person",
+      "name": "TheHamiX",
+      "url": "https://github.com/TheHamiX"
+    },
+    "keywords": ["Rust", "SQL database", "embedded database", "SQLite alternative", "WAL", "zero dependencies"]
+  }
+  </script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="site-header">
+    <div class="wrap">
+      <a class="brand" href="index.html" aria-label="rusql home">
+        <svg class="brand-mark" viewBox="0 0 64 64" aria-hidden="true">
+          <rect x="10" y="8" width="44" height="48" rx="5" fill="none" stroke="currentColor" stroke-width="3"/>
+          <path d="M20 22h24M20 32h24M20 42h14" stroke="currentColor" stroke-width="4" stroke-linecap="square"/>
+          <rect x="39" y="38" width="10" height="10" fill="currentColor"/>
+        </svg>
+        <span>rusql</span>
+      </a>
+      <nav class="site-nav" aria-label="Primary navigation">
+        <a href="index.html" aria-current="page">Home</a>
+        <a href="docs.html">Docs</a>
+        <a href="compatibility.html">Compatibility</a>
+        <a href="architecture.html">Architecture</a>
+        <a href="fa.html" lang="fa" dir="rtl">فارسی</a>
+        <a class="nav-external" href="https://github.com/TheHamiX/RUSQL">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main">
+    <section class="wrap hero" aria-labelledby="hero-title">
+      <div class="hero-copy">
+        <h1 id="hero-title">SQL, from the page up.</h1>
+        <p class="hero-lead"><strong>rusql</strong> is an independently built SQL database engine in safe Rust. Pages, indexes, WAL records and external operators stay disk-first while the API stays small enough to embed. Zero core dependencies, explicit limits, and no silent fallback to a resident database.</p>
+        <div class="hero-actions">
+          <a class="button button-primary" href="#quickstart">Install and run</a>
+          <a class="button" href="docs.html">Read the docs</a>
+          <a class="button" href="https://github.com/TheHamiX/RUSQL">View source</a>
+        </div>
+        <p class="hero-note"><code>v0.5.0</code> · Rust 1.89+ · GPL-3.0-only · Linux, macOS and Windows</p>
+      </div>
+
+      <div class="ledger" aria-label="Diagram of a page-based transaction root">
+        <div class="ledger-top">
+          <span><span class="ledger-dot" aria-hidden="true"></span>pager / snapshot</span>
+          <span>RUSQL page format</span>
+        </div>
+        <div class="ledger-grid" aria-hidden="true">
+          <div class="page-cell is-muted">
+            <span>PAGE 01</span>
+            <div><strong>table rows</strong><small>immutable pages</small></div>
+          </div>
+          <div class="page-cell is-muted">
+            <span>PAGE 02</span>
+            <div><strong>index leaf</strong><small>ordered keys</small></div>
+          </div>
+          <div class="page-cell">
+            <span>PAGE 03</span>
+            <div><strong>free list</strong><small>reused in place</small></div>
+          </div>
+          <div class="page-cell is-commit">
+            <span>META</span>
+            <div><strong>commit root</strong><small>generation 42</small></div>
+          </div>
+        </div>
+        <div class="ledger-foot">
+          <span>WAL frame synced</span>
+          <span>commit_seq 41 → 42</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="wrap section" aria-labelledby="why-title">
+      <div class="section-head">
+        <h2 id="why-title">An engine built for the page boundary.</h2>
+        <p class="section-intro">Most embedded SQL libraries ask you to choose between simplicity and knowing what is in memory. rusql takes the page, WAL record and transaction root as the starting point, then builds the SQL layer around those guarantees.</p>
+      </div>
+      <ul class="feature-list">
+        <li>
+          <h3>Disk-first execution <span class="feature-tag">bounded RAM</span></h3>
+          <p>The primary <code>Database</code> API and <code>rusql</code> CLI execute from disk pages. Rows, indexes and blocking operators are read through bounded caches, spill files and external sort/group/join paths. Resident engines exist only for reference testing.</p>
+        </li>
+        <li>
+          <h3>Zero core dependencies <span class="feature-tag">pure safe Rust</span></h3>
+          <p>The library and CLI build without external crates. The project forbids unsafe code, keeps Rust 1.89 as its MSRV and isolates optional acceleration, BwTree, io_uring and replication crates under <code>experimental/</code>.</p>
+        </li>
+        <li>
+          <h3>WAL, checkpoints and recovery <span class="feature-tag">explicit outcomes</span></h3>
+          <p>WAL frames, checkpoint descriptors and 4096-byte pages are versioned and checksummed. A synced root journal decides commits; ambiguous outcomes are reported instead of guessed, and recovery is bounded and repeatable.</p>
+        </li>
+        <li>
+          <h3>SQLite-shaped SQL <span class="feature-tag">own dialect</span></h3>
+          <p>Use familiar SQL patterns: joins, CTEs, window frames with <code>GROUPS</code> and <code>EXCLUDE</code>, upserts, <code>RETURNING</code>, views, triggers, partial and expression indexes, <code>COLLATE</code>, pragmas and date/JSON scalar functions.</p>
+        </li>
+        <li>
+          <h3>Work limits you can inspect <span class="feature-tag">no wall-clock promises</span></h3>
+          <p>Query, output, work-step, cancellation and snapshot-retention ceilings are separate controls. A work limit is deterministic; an intermediate-result ceiling is not a claim about total process RSS or wall-clock time.</p>
+        </li>
+        <li>
+          <h3>Interchange without pretending <span class="feature-tag">read-only import</span></h3>
+          <p>Import CSV, replay SQL dumps, export portable snapshots, compact with <code>vacuum</code> and read SQLite 3 database files. rusql writes its own independently documented format, never the SQLite file format.</p>
+        </li>
+      </ul>
+    </section>
+
+    <section class="wrap section" aria-labelledby="map-title">
+      <div class="section-head">
+        <h2 id="map-title">One engine, visible layers.</h2>
+        <p class="section-intro">The same SQL and constraint rules feed every execution path. The architecture is deliberately split so bounded storage and deterministic limits stay easy to audit.</p>
+      </div>
+      <ol class="engine-flow" aria-label="Execution pipeline">
+        <li><strong>Lexer + parser</strong><small>Bounded tokens and AST depth; reusable prepared syntax.</small></li>
+        <li><strong>Bind + validate</strong><small>Parameters, names, joins, subqueries and schema rules.</small></li>
+        <li><strong>Plan</strong><small>Cost-based access paths and deterministic operators.</small></li>
+        <li><strong>Execute</strong><small>Row values, constraints, triggers and the return contract.</small></li>
+        <li><strong>Pager + WAL</strong><small>Private pages, checksums, checkpoints and recovery.</small></li>
+        <li><strong>SQL + CLI</strong><small>Disk-backed primary API, interchange and sqlite3-style commands.</small></li>
+      </ol>
+      <div class="note-strip">
+        <p class="note-strong">The reference engines are explicit.</p>
+        <p><code>MemoryDatabase</code> and <code>v2::MemoryDatabase</code> are resident reference engines used for SQL equivalence and format tests. Disk execution never falls back to them. See the <a href="architecture.html">architecture page</a> for storage, durability and resource boundaries.</p>
+      </div>
+    </section>
+
+    <section class="wrap section" id="quickstart" aria-labelledby="quickstart-title">
+      <div class="section-head">
+        <h2 id="quickstart-title">Start at the prompt.</h2>
+        <p class="section-intro">Clone the repository, run the CLI against a database file, or use the embedded API. The prebuilt Linux archive is attached to tagged releases; Rust 1.89 or newer builds from source on Linux, macOS and Windows.</p>
+      </div>
+      <div class="split">
+        <div class="prose">
+          <h3>Run SQL from the CLI</h3>
+          <p>The default <code>rusql</code> binary runs scripts one bounded statement at a time, streams query output and returns a nonzero status on the first error. Add <code>--atomic</code> to stage the script in one disk transaction and withhold output until commit.</p>
+          <p>For a quick local build:</p>
+          <div class="code-card terminal">
+            <div class="code-head"><span>shell</span><span>repository root</span></div>
+            <pre><code><span class="command"><span class="prompt">$</span> cargo build --release
+<span class="prompt">$</span> target/release/rusql app.db -e "
+CREATE TABLE readings(id INT PRIMARY KEY, note TEXT);
+INSERT INTO readings VALUES (1, 'Ada');
+SELECT * FROM readings;
+"</span></code></pre>
+          </div>
+          <h3>Use the library</h3>
+          <p>Prepare statements once, bind Rust <code>Value</code>s without interpolation, and keep snapshots explicit. <code>execute_atomic</code> stages one private transaction and publishes only after validation succeeds.</p>
+          <div class="code-card">
+            <div class="code-head"><span>Rust</span><span>embedded API</span></div>
+            <pre><code>use rusql::{Database, DatabaseResult, Value};
+
+fn main() -&gt; DatabaseResult&lt;()&gt; {
+    let mut db = Database::open("app.db")?;
+    db.execute_atomic(
+        "CREATE TABLE readings(id INT PRIMARY KEY, note TEXT);
+         INSERT INTO readings VALUES(1, 'Ada');",
+    )?;
+    let insert = db.prepare("INSERT INTO readings VALUES(?,?)")?;
+    db.execute_prepared(&amp;insert, &amp;[Value::Integer(2), Value::Text("Linus".into())])?;
+    for row in db.query_params(
+        "SELECT note FROM readings WHERE id &gt;= ? ORDER BY id",
+        &amp;[Value::Integer(1)],
+    )? {
+        println!("{:?}", row?);
+    }
+    Ok(())
+}</code></pre>
+          </div>
+        </div>
+        <div>
+          <div class="code-card terminal">
+            <div class="code-head"><span>feature flags</span><span>what changes</span></div>
+            <pre><code><span class="comment"># disk engine, CLI and WAL</span>
+cargo run --release -- app.db \
+  --atomic -f examples/embedded.sql
+
+<span class="comment"># inspect the schema</span>
+cargo run --release -- app.db \
+  -e "SELECT name FROM pragma_table_list"
+
+<span class="comment"># optional companion crates</span>
+cargo test --manifest-path \
+  experimental/rusql-bwtree/Cargo.toml</code></pre>
+          </div>
+          <div class="code-card">
+            <div class="code-head"><span>Install</span><span>source</span></div>
+            <pre><code>cargo install --git \
+  https://github.com/TheHamiX/RUSQL.git \
+  --tag v0.5.0 --bin rusql</code></pre>
+          </div>
+          <div class="note-strip">
+            <p class="note-strong">Storage is local and cooperative.</p>
+            <p>Use trusted paths and cooperating processes. Page files, sidecars and scratch leases are documented in <a href="docs.html#storage">storage and durability</a>.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="wrap section" aria-labelledby="compat-title">
+      <div class="section-head">
+        <h2 id="compat-title">SQLite-shaped, with the limits written down.</h2>
+        <p class="section-intro">rusql is not a byte-compatible SQLite clone. It has its own SQL dialect, API and file format, while deliberately tracking familiar SQLite behavior and documenting where it differs.</p>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th scope="col">Area</th><th scope="col">Status</th><th scope="col">Notes</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>SQL queries and DML</td><td><span class="status status-yes">Supported</span></td><td>Joins, CTEs, subqueries, upserts, <code>RETURNING</code>, window frames and common scalar/date/JSON functions.</td></tr>
+            <tr><td>Disk storage and WAL</td><td><span class="status status-yes">Supported</span></td><td>Private pages, checksums, snapshots, checkpoints, recovery, vacuum and explicit resource limits.</td></tr>
+            <tr><td>SQLite file format</td><td><span class="status status-partial">Import only</span></td><td>Read-only SQLite 3 import in <code>Database::import</code> and CLI <code>--import</code>; rusql never writes SQLite files.</td></tr>
+            <tr><td>JSON operators and aggregates</td><td><span class="status status-partial">Partial</span></td><td>Scalar JSON and private JSONB BLOB functions exist; <code>-&gt;</code>/<code>-&gt;&gt;</code> operators and aggregate/table-valued JSON are not implemented.</td></tr>
+            <tr><td><code>WITHOUT ROWID</code>, C API, virtual tables</td><td><span class="status status-no">Not implemented</span></td><td>Tracked as explicit roadmap gaps rather than implied compatibility.</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p><a href="compatibility.html">Read the full SQLite compatibility matrix and known gaps</a>.</p>
+    </section>
+
+    <section class="wrap section" aria-labelledby="verify-title">
+      <div class="section-head">
+        <h2 id="verify-title">Claims with a paper trail.</h2>
+        <p class="section-intro">The repository records fresh validation evidence instead of promising universal correctness. CI checks format, Clippy, debug and release tests, doc tests and examples across hosted platforms, plus the MSRV check.</p>
+      </div>
+      <div class="split">
+        <dl class="stat-ledger">
+          <div class="stat-row"><dt>Core deps</dt><dd>0<small>No external crates in the core library or CLI.</small></dd></div>
+          <div class="stat-row"><dt>MSRV</dt><dd>Rust 1.89<small>Checked in the MSRV CI job on every push.</small></dd></div>
+          <div class="stat-row"><dt>Hosts</dt><dd>Linux · macOS · Windows<small>Debug and release suites, doc tests and executable examples.</small></dd></div>
+          <div class="stat-row"><dt>Durability</dt><dd>Checksummed pages + WAL<small>Synced root journal decides commits; outcome-unknown is explicit.</small></dd></div>
+          <div class="stat-row"><dt>Limits</dt><dd>Rows · bytes · work · cancellation<small>Independent ceilings, documented per API and cursor.</small></dd></div>
+        </dl>
+        <div class="prose">
+          <h3>Read the evidence</h3>
+          <p><a href="https://github.com/TheHamiX/RUSQL/blob/main/docs/VALIDATION.md">docs/VALIDATION.md</a> records fresh combined checks, commit-specific CI matrices and explicit limits. Historical benchmarks and architectural reviews remain separate from current conformance claims.</p>
+          <h3>Inspect the contract</h3>
+          <p><a href="https://github.com/TheHamiX/RUSQL/blob/main/docs/READINESS.md">docs/READINESS.md</a> defines the embedded database contract and compatibility boundaries. <a href="https://github.com/TheHamiX/RUSQL/blob/main/docs/DISK.md">docs/DISK.md</a> describes the disk engine, formats and migration paths.</p>
+          <h3>Follow the roadmap</h3>
+          <p><a href="https://github.com/TheHamiX/RUSQL/blob/main/docs/ROADMAP.md">docs/ROADMAP.md</a> lists the remaining SQLite parity gaps: <code>WITHOUT ROWID</code>, additional window functions, JSON operators/aggregates, persisted planner statistics and a fuller CLI.</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="wrap section" aria-labelledby="docs-title">
+      <div class="section-head">
+        <h2 id="docs-title">Go deeper.</h2>
+        <p class="section-intro">Start with the guide that matches the job: run SQL, understand the storage engine or check whether a feature you rely on is supported.</p>
+      </div>
+      <div class="cards-as-rows">
+        <article>
+          <h3><a href="docs.html">Documentation guide</a></h3>
+          <p>Embedded API, parameters, CLI, transactions, storage, durability, limits, import/export and testing.</p>
+        </article>
+        <article>
+          <h3><a href="compatibility.html">Compatibility matrix</a></h3>
+          <p>What rusql executes, what is partial, what is deliberately absent, and where SQLite behavior differs.</p>
+        </article>
+        <article>
+          <h3><a href="architecture.html">Architecture and storage</a></h3>
+          <p>Pages, WAL commits, snapshots, external operators, reference engines, validation and platform support.</p>
+        </article>
+      </div>
+      <div class="note-strip">
+        <p class="note-strong">A note on compatibility.</p>
+        <p>rusql is an independently developed dialect, API and file format. It tracks SQLite semantics where practical, rejects unsupported syntax explicitly and never claims byte or C API compatibility. See <a href="https://github.com/TheHamiX/RUSQL/blob/main/LICENSE">GPL-3.0-only</a> for licensing.</p>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap">
+      <p>rusql is a disk-first SQL database engine written in safe Rust. Documentation and validation are part of the repository; this site is the public entry point for the project.</p>
+      <nav class="footer-links" aria-label="Footer navigation">
+        <a href="https://github.com/TheHamiX/RUSQL">GitHub</a>
+        <a href="https://github.com/TheHamiX/RUSQL/blob/main/README.md">README</a>
+        <a href="https://github.com/TheHamiX/RUSQL/blob/main/CHANGELOG.md">Changelog</a>
+        <a href="https://github.com/TheHamiX/RUSQL/issues">Issues</a>
+        <a href="sitemap.xml">Sitemap</a>
+      </nav>
+    </div>
+  </footer>
+</body>
+</html>

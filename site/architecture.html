@@ -1,0 +1,201 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Architecture and storage — rusql SQL engine in Rust</title>
+  <meta name="description" content="How rusql works: disk pages, WAL commits, snapshots, external operators, bounded recovery, resource limits, reference engines and platform support for the Rust SQL database.">
+  <meta name="keywords" content="rusql architecture, Rust database engine, WAL recovery, disk pager, MVCC snapshots, embedded SQL engine, Rust storage engine">
+  <meta name="author" content="TheHamiX">
+  <meta name="robots" content="index, follow">
+  <meta name="theme-color" content="#0b111b" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#e8efea" media="(prefers-color-scheme: light)">
+  <link rel="canonical" href="https://thehamix.github.io/RUSQL/architecture.html">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="assets/style.css">
+  <meta property="og:type" content="article">
+  <meta property="og:site_name" content="rusql">
+  <meta property="og:title" content="Architecture and storage — rusql">
+  <meta property="og:description" content="Disk pages, WAL commits, snapshots, external operators, limits and platform support in the rusql SQL engine.">
+  <meta property="og:url" content="https://thehamix.github.io/RUSQL/architecture.html">
+  <meta property="og:image" content="https://thehamix.github.io/RUSQL/assets/og-image.svg">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Architecture and storage — rusql">
+  <meta name="twitter:description" content="How the disk-first SQL engine, WAL and snapshots fit together.">
+  <meta name="twitter:image" content="https://thehamix.github.io/RUSQL/assets/og-image.svg">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "TechArticle",
+    "headline": "rusql architecture and storage",
+    "description": "Technical overview of rusql: page storage, WAL commits, snapshots, external operators, limits, platforms and reference engines.",
+    "mainEntityOfPage": "https://thehamix.github.io/RUSQL/architecture.html",
+    "about": {
+      "@type": "SoftwareSourceCode",
+      "name": "rusql",
+      "codeRepository": "https://github.com/TheHamiX/RUSQL"
+    },
+    "author": {
+      "@type": "Person",
+      "name": "TheHamiX",
+      "url": "https://github.com/TheHamiX"
+    },
+    "inLanguage": "en"
+  }
+  </script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="site-header">
+    <div class="wrap">
+      <a class="brand" href="index.html" aria-label="rusql home">
+        <svg class="brand-mark" viewBox="0 0 64 64" aria-hidden="true">
+          <rect x="10" y="8" width="44" height="48" rx="5" fill="none" stroke="currentColor" stroke-width="3"/>
+          <path d="M20 22h24M20 32h24M20 42h14" stroke="currentColor" stroke-width="4" stroke-linecap="square"/>
+          <rect x="39" y="38" width="10" height="10" fill="currentColor"/>
+        </svg>
+        <span>rusql</span>
+      </a>
+      <nav class="site-nav" aria-label="Primary navigation">
+        <a href="index.html">Home</a>
+        <a href="docs.html">Docs</a>
+        <a href="compatibility.html">Compatibility</a>
+        <a href="architecture.html" aria-current="page">Architecture</a>
+        <a href="fa.html" lang="fa" dir="rtl">فارسی</a>
+        <a class="nav-external" href="https://github.com/TheHamiX/RUSQL">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main">
+    <section class="wrap page-hero">
+      <h1>Pages first, then everything else.</h1>
+      <p>rusql is built around a page-oriented storage engine and explicit transaction roots. SQL parsing, binding, planning and execution sit above that layer and share the same limits and validation model.</p>
+    </section>
+
+    <div class="wrap page-layout">
+      <article class="article">
+        <section class="article-section" id="layers">
+          <h2>Execution layers</h2>
+          <p>The project is split into small modules with explicit boundaries. This keeps the storage and durability code independent from SQL evaluation and lets the reference engines reuse the same SQL, constraint and interchange rules.</p>
+          <ol class="engine-flow" aria-label="Execution pipeline">
+            <li><strong>Lexer and parser</strong><small>Bounded tokens, nested comments, parser depth 64 and AST depth 128.</small></li>
+            <li><strong>Bind and validate</strong><small>Parameters, names, joins, subqueries, DDL and schema rules.</small></li>
+            <li><strong>Plan</strong><small>Cost-based access paths for equality prefixes, ranges and joins.</small></li>
+            <li><strong>Execute</strong><small>Rows, constraints, triggers, returning rows and deterministic work charging.</small></li>
+            <li><strong>Pager and WAL</strong><small>Private pages, checksums, root descriptors, checkpoints and recovery.</small></li>
+            <li><strong>API and CLI</strong><small>Disk-backed primary API, SQL/CSV interchange and sqlite3-style commands.</small></li>
+          </ol>
+          <p>The parser and AST are shared by the <code>Database</code> disk engine, the explicit <code>MemoryDatabase</code> reference engine and the <code>v2::MemoryDatabase</code> resident adapter. The disk execution path never falls back to a resident table.</p>
+        </section>
+
+        <section class="article-section" id="storage">
+          <h2>Page storage and WAL</h2>
+          <p>The primary database uses private page roots and 4096-byte checksummed pages. A transaction stages private pages and publishes a root descriptor only after constraints and validation succeed.</p>
+          <ul>
+            <li><strong>Private pages and overflow values.</strong> Large values and external operator relations spill to temporary files instead of requiring all live rows in memory.</li>
+            <li><strong>Versioned descriptors.</strong> WAL frames, checkpoint descriptors and pages carry type, layout, identity and generation information; mismatches fail closed.</li>
+            <li><strong>Root journal.</strong> Private pages are synced before a fixed-size root journal record is appended and synced. Journal sync decides commit; a later redundant-manifest failure preserves the committed receipt and fences writes until reopen.</li>
+            <li><strong>Recovery.</strong> Recovery streams descriptors without reconstructing all rows, truncates only an incomplete WAL tail and rejects corrupt, duplicate, gapped or oversized records.</li>
+            <li><strong>Checkpoint publication.</strong> Checkpoint publication replaces <code>.checkpoint</code> before rotating the WAL header.</li>
+          </ul>
+          <div class="code-card terminal">
+            <div class="code-head"><span>Commit path</span><span>conceptual</span></div>
+            <pre><code><span class="comment"># stage private pages in a transaction root</span>
+put page / data / index changes
+sync private pages
+<span class="comment"># fixed-size root descriptor becomes the commit decision</span>
+append root journal
+sync root journal
+<span class="comment"># subsequent checkpoint publication rotates the WAL</span>
+publish checkpoint .checkpoint</code></pre>
+          </div>
+        </section>
+
+        <section class="article-section" id="snapshots">
+          <h2>Snapshots, free pages and vacuum</h2>
+          <p>Immutable committed roots let readers keep their earlier view while a writer advances the current root. A snapshot includes clones, cursors and pinned snapshots; pages freed by commits are not reused while any snapshot is alive.</p>
+          <p>Disk commits are incremental. A row-only commit writes just its data pages and skips the unchanged catalog checkpoint record. Pages orphaned by a committed transaction return to an in-memory free list and are reused in place by later commits when no snapshot reader is alive. The free list is not persisted: after reopen those pages stay until <code>vacuum</code> copies only live rows, schema, indexes and metadata.</p>
+          <p><code>Database::vacuum(DEST)</code> writes a compacted fresh database with preserved identities and exact REAL bits while the source and its pinned snapshots remain intact. The destination must be fresh and must not alias the source or its reserved sidecars.</p>
+        </section>
+
+        <section class="article-section" id="limits">
+          <h2>Bounded operators and limits</h2>
+          <p>RAM contains bounded schema/metadata, configured cache pages, sort runs, merge readers and individual decoded records. A single record must fit its record limit; aggregate database size does not determine resident memory.</p>
+          <p>Blocking query shapes use external operators: joins probe indexes or scan sources with bounded pair budgets, grouping and distinct keys spill and sort independently, and sort/merge relations stay on disk. The full predicate is always rechecked after an index candidate scan, so a candidate scan is a superset rather than a correctness shortcut.</p>
+          <ul>
+            <li><strong>Query limits:</strong> intermediate rows/bytes, join pairs, distinct/group/order/hash payloads and related work.</li>
+            <li><strong>Execution limits:</strong> output rows/bytes and deterministic work steps charged before expensive evaluation loops.</li>
+            <li><strong>Cancellation:</strong> one shared token can interrupt execution; it stays cancelled until reset.</li>
+            <li><strong>Retention:</strong> old snapshot pins count toward retained-byte and age limits before a new writer is admitted.</li>
+          </ul>
+          <div class="callout"><strong>No wall-clock promise:</strong> a work limit is a deterministic ceiling, not a deadline. Bounded RAM does not imply constant runtime; repeated scans and foreign-key checks remain possible.</div>
+        </section>
+
+        <section class="article-section" id="constraints">
+          <h2>Constraints and schema evolution</h2>
+          <p>Constraints are staged with the candidate catalog. Local keys, <code>CHECK</code> constraints and index uniqueness are validated before publication; foreign-key actions use bounded breadth-first cascades and immediate or deferred validation according to the statement or atomic batch.</p>
+          <p>Renames preserve constraint references and stable identities. Schema replay emits foreign references after all tables and indexes so cyclic schemas and dumps can restore. The catalog's rendered SQL is the persistent representation; stored constraint clauses are parser-checked and replay-validated when loading.</p>
+        </section>
+
+        <section class="article-section" id="safety">
+          <h2>Safety and dependency boundary</h2>
+          <p>The crate forbids unsafe code and denies undocumented unsafe blocks. The core library and CLI have zero external dependencies; the standard library and project modules provide parsing, storage, hashing, sorting, spilling and synchronization. Optional crates under <code>experimental/</code> cover acceleration, durable BwTree, Linux io_uring and constrained replication with their own scope and evidence.</p>
+          <p>This is not a cryptographic system: files are not encrypted; CRC-32 detects accidental corruption, not adversarial modification. Advisory file locks assume cooperating processes and trusted directories.</p>
+        </section>
+
+        <section class="article-section" id="platforms">
+          <h2>Platform support</h2>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th scope="col">Platform</th><th scope="col">Status</th><th scope="col">Notes</th></tr></thead>
+              <tbody>
+                <tr><td>Linux x86_64 GNU</td><td><span class="status status-yes">CI verified</span></td><td>Debug/release/doc/example checks, MSRV, optional crates and Linux-only hard-memory acceptance. Tagged v0.5.0 prebuilt archive is Linux x86_64 GNU.</td></tr>
+                <tr><td>macOS</td><td><span class="status status-yes">CI verified</span></td><td>Disk engine, CLI, tests and examples build and run in hosted CI; Unix directory sync and persistent v2 tests are enabled.</td></tr>
+                <tr><td>Windows</td><td><span class="status status-yes">CI verified</span></td><td>Primary disk engine, CLI, tests and examples build and run in hosted CI. Durable storage syncs files and relies on NTFS metadata journaling for directory durability. The separate persistent v2 adapter is Unix-only.</td></tr>
+                <tr><td>Other targets</td><td><span class="status status-partial">Source only</span></td><td>Source builds where Rust 1.89 and the standard library work; no universal hardware/filesystem durability claim is made.</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <p class="matrix-note">Verification scope and fresh results live in <a href="https://github.com/TheHamiX/RUSQL/blob/main/docs/VALIDATION.md">docs/VALIDATION.md</a>. Hosted CI cannot certify every controller, power-loss boundary or filesystem.</p>
+        </section>
+
+        <section class="article-section" id="reference">
+          <h2>Reference engines and interchange</h2>
+          <p><code>MemoryDatabase</code> and <code>v2::MemoryDatabase</code> are explicit resident engines used for SQL equivalence, format comparisons and migration tests. The persistent v2 adapter uses a row WAL and optional paged projection; it is not the primary disk API.</p>
+          <p>Disk interchange supports SQL dump/restore, CSV import/export, exact portable snapshots and read-only SQLite 3 import. SQLite import parses rowid table B-trees, overflow chains and UTF-8/UTF-16 records, then replays tables, indexes, views and triggers in one validated transaction. rusql never writes the SQLite file format.</p>
+          <p>See <a href="docs.html#interchange">the documentation guide</a> for commands and <a href="compatibility.html">the compatibility matrix</a> for the precise feature boundaries.</p>
+        </section>
+      </article>
+
+      <aside class="toc" aria-label="On this page">
+        <h2>On this page</h2>
+        <ol>
+          <li><a href="#layers">Execution layers</a></li>
+          <li><a href="#storage">Page storage and WAL</a></li>
+          <li><a href="#snapshots">Snapshots and vacuum</a></li>
+          <li><a href="#limits">Bounded operators</a></li>
+          <li><a href="#constraints">Constraints and schema</a></li>
+          <li><a href="#safety">Safety and dependencies</a></li>
+          <li><a href="#platforms">Platform support</a></li>
+          <li><a href="#reference">Reference engines</a></li>
+        </ol>
+      </aside>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap">
+      <p>rusql is a disk-first SQL database engine written in safe Rust. Architecture and validation are documented in the repository; this site is the public entry point for the project.</p>
+      <nav class="footer-links" aria-label="Footer navigation">
+        <a href="https://github.com/TheHamiX/RUSQL">GitHub</a>
+        <a href="https://github.com/TheHamiX/RUSQL/blob/main/docs/ARCHITECTURE.md">Architecture notes</a>
+        <a href="https://github.com/TheHamiX/RUSQL/blob/main/docs/DISK.md">Disk engine</a>
+        <a href="https://github.com/TheHamiX/RUSQL/blob/main/docs/VALIDATION.md">Validation</a>
+        <a href="sitemap.xml">Sitemap</a>
+      </nav>
+    </div>
+  </footer>
+</body>
+</html>

@@ -1,0 +1,11 @@
+# rusql
+
+> A disk-first embedded SQL database engine in safe Rust: SQLite-shaped SQL, zero core dependencies, WAL recovery and explicit resource limits.
+
+Project site: https://thehamix.github.io/RUSQL/
+Source: https://github.com/TheHamiX/RUSQL
+Documentation: https://thehamix.github.io/RUSQL/docs.html
+Compatibility: https://thehamix.github.io/RUSQL/compatibility.html
+Architecture: https://thehamix.github.io/RUSQL/architecture.html
+Persian overview: https://thehamix.github.io/RUSQL/fa.html
+Validation: https://github.com/TheHamiX/RUSQL/blob/main/docs/VALIDATION.md

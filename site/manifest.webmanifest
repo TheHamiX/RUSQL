@@ -1,0 +1,16 @@
+{
+  "name": "rusql — SQL, from the page up.",
+  "short_name": "rusql",
+  "description": "A disk-first SQL database engine in safe Rust with zero core dependencies.",
+  "start_url": "./index.html",
+  "display": "standalone",
+  "background_color": "#0b111b",
+  "theme_color": "#0b111b",
+  "icons": [
+    {
+      "src": "assets/favicon.svg",
+      "type": "image/svg+xml",
+      "sizes": "any"
+    }
+  ]
+}

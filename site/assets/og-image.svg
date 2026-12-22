@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 630" role="img" aria-label="rusql — SQL, from the page up.">
+  <defs>
+    <pattern id="grid" width="48" height="48" patternUnits="userSpaceOnUse">
+      <path d="M48 0H0V48" fill="none" stroke="#2b394b" stroke-width="1" opacity=".55"/>
+    </pattern>
+    <radialGradient id="glow" cx="78%" cy="14%" r="55%">
+      <stop offset="0" stop-color="#fb936f" stop-opacity=".22"/>
+      <stop offset="1" stop-color="#fb936f" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect width="1200" height="630" fill="#0b111b"/>
+  <rect width="1200" height="630" fill="url(#grid)"/>
+  <rect width="1200" height="630" fill="url(#glow)"/>
+  <g fill="none" stroke="#a9bdf4" stroke-width="2">
+    <rect x="70" y="64" width="56" height="56" rx="12" stroke="#2b394b"/>
+    <path d="M84 84h28M84 94h28M84 104h18" stroke="#9bd7c5" stroke-width="4" stroke-linecap="square"/>
+    <rect x="102" y="96" width="12" height="12" fill="#fb936f" stroke="none"/>
+  </g>
+  <text x="148" y="100" fill="#f3f0e9" font-family="Vazirmatn, Arial, sans-serif" font-size="34" font-weight="800">rusql</text>
+  <text x="70" y="255" fill="#f3f0e9" font-family="Vazirmatn, Arial, sans-serif" font-size="86" font-weight="850" letter-spacing="-4">SQL, from the</text>
+  <text x="70" y="345" fill="#9bd7c5" font-family="Vazirmatn, Arial, sans-serif" font-size="86" font-weight="850" letter-spacing="-4">page up.</text>
+  <text x="73" y="412" fill="#9aa8b9" font-family="Vazirmatn, Arial, sans-serif" font-size="27">A disk-first SQL database engine in safe Rust.</text>
+  <text x="73" y="452" fill="#9aa8b9" font-family="Vazirmatn, Arial, sans-serif" font-size="27">Zero core dependencies. Bounded by design.</text>
+  <g transform="translate(760 180)">
+    <rect width="360" height="300" rx="6" fill="#151f2d" stroke="#40536a" stroke-width="2"/>
+    <rect x="0" y="0" width="360" height="48" rx="6" fill="#1b2838"/>
+    <circle cx="28" cy="24" r="5" fill="#9bd7c5"/>
+    <text x="48" y="31" fill="#9aa8b9" font-family="monospace" font-size="16">pager / snapshot</text>
+    <g stroke="#2b394b" stroke-width="1">
+      <path d="M0 48h360M180 48v252M0 174h360"/>
+    </g>
+    <g font-family="monospace" font-size="13" fill="#6e7e92">
+      <text x="18" y="78">PAGE 01</text>
+      <text x="198" y="78">PAGE 02</text>
+      <text x="18" y="204">PAGE 03</text>
+      <text x="198" y="204">META</text>
+    </g>
+    <g font-family="Vazirmatn, Arial, sans-serif" font-weight="700" fill="#f3f0e9">
+      <text x="18" y="108" font-size="19">table rows</text>
+      <text x="198" y="108" font-size="19">index leaf</text>
+      <text x="18" y="234" font-size="19">free list</text>
+      <text x="198" y="234" font-size="19" fill="#fb936f">commit root</text>
+    </g>
+    <g font-family="monospace" font-size="12" fill="#9aa8b9">
+      <text x="18" y="132">immutable pages</text>
+      <text x="198" y="132">ordered keys</text>
+      <text x="18" y="258">reused in place</text>
+      <text x="198" y="258" fill="#9bd7c5">gen 42</text>
+    </g>
+  </g>
+  <text x="70" y="580" fill="#6e7e92" font-family="monospace" font-size="20">github.com/TheHamiX/RUSQL</text>
+</svg>

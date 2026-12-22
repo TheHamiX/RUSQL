@@ -1,0 +1,119 @@
+name: Deploy GitHub Pages
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'site/**'
+      - '.github/workflows/pages.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate the static site bundle
+        run: |
+          python3 - <<'PY'
+          from html.parser import HTMLParser
+          from pathlib import Path
+          import re
+          root = Path('site')
+          required = [
+              'index.html', 'docs.html', 'compatibility.html', 'architecture.html',
+              'fa.html', '404.html', 'robots.txt', 'sitemap.xml', 'manifest.webmanifest',
+              'assets/style.css', 'assets/favicon.svg', 'assets/og-image.svg',
+              'assets/fonts/Vazirmatn.ttf', 'assets/fonts/CodeMono.ttf',
+          ]
+          for name in required:
+              path = root / name
+              assert path.is_file() and path.stat().st_size > 0, f'missing or empty {path}'
+          void = {
+              'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link',
+              'meta', 'param', 'source', 'track', 'wbr',
+          }
+          class Checker(HTMLParser):
+              def __init__(self, file):
+                  super().__init__(convert_charrefs=True)
+                  self.file = file
+                  self.stack = []
+              def handle_starttag(self, tag, attrs):
+                  if tag not in void:
+                      self.stack.append(tag)
+              def handle_endtag(self, tag):
+                  assert self.stack and self.stack[-1] == tag, (
+                      f'{self.file}: mismatched </{tag}>, open: {self.stack[-4:]}'
+                  )
+                  self.stack.pop()
+          for page in sorted(root.glob('*.html')):
+              text = page.read_text()
+              checker = Checker(page)
+              checker.feed(text)
+              checker.close()
+              assert not checker.stack, f'{page}: unclosed tags {checker.stack[-5:]}'
+              for tag in ('html', 'head', 'body', 'main'):
+                  assert f'<{tag}' in text and f'</{tag}>' in text, f'{page}: missing {tag}'
+              for attr in re.findall(r'(?:href|src)="([^"]+)"', text):
+                  if attr.startswith(('http://', 'https://', 'mailto:', '#', '/RUSQL/')):
+                      continue
+                  target = attr.split('#', 1)[0]
+                  assert (page.parent / target).exists(), f'{page}: missing {attr}'
+          css = (root / 'assets/style.css').read_text()
+          for url in re.findall(r'url\("?([^")]+)"?\)', css):
+              if url.startswith('data:'):
+                  continue
+              assert (root / 'assets' / url).resolve().exists(), f'CSS missing {url}'
+          print(f'validated {len(list(root.glob("*.html")))} HTML pages and local assets')
+          PY
+      - name: Try to enable Pages with the workflow token
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set +e
+          gh api --method POST "repos/${GITHUB_REPOSITORY}/pages" \
+            -f build_type=workflow >/tmp/pages.json 2>/tmp/pages.err
+          status=$?
+          if [ "$status" -ne 0 ]; then
+            cat /tmp/pages.err
+            echo "Pages may already exist or require the repository administrator to enable GitHub Actions as the Pages source."
+          fi
+      - name: Update repository description and topics (best effort)
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh repo edit "${GITHUB_REPOSITORY}" \
+            --description "A disk-first embedded SQL database engine in safe Rust with SQLite-shaped SQL and zero core dependencies" \
+            --homepage "https://thehamix.github.io/RUSQL/" \
+            --add-topic rust \
+            --add-topic sql \
+            --add-topic database \
+            --add-topic embedded-database \
+            --add-topic sqlite \
+            --add-topic sqlite-alternative \
+            --add-topic zero-dependencies
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+  deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

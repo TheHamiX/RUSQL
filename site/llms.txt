@@ -1,0 +1,22 @@
+# rusql
+
+> A disk-first SQL database engine in safe Rust with zero core dependencies, a SQLite-shaped SQL dialect, WAL recovery and explicit resource limits.
+
+rusql is an independently developed SQL engine, API and file format. The primary `Database` API and `rusql` CLI execute directly from disk pages; rows, indexes, transaction changes and blocking operators do not need to fit in RAM.
+
+## Canonical pages
+
+- [Home](https://thehamix.github.io/RUSQL/): overview, quick start, engine map and verification summary.
+- [Documentation](https://thehamix.github.io/RUSQL/docs.html): install, embedded API, parameters, SQL, storage, WAL, limits, interchange and CLI.
+- [SQLite compatibility matrix](https://thehamix.github.io/RUSQL/compatibility.html): supported, partial and not implemented behavior.
+- [Architecture](https://thehamix.github.io/RUSQL/architecture.html): pages, WAL, snapshots, external operators, limits and platform support.
+- [Persian overview](https://thehamix.github.io/RUSQL/fa.html): معرفی فارسی.
+
+## Source and docs
+
+- GitHub: https://github.com/TheHamiX/RUSQL
+- README: https://github.com/TheHamiX/RUSQL/blob/main/README.md
+- Validation: https://github.com/TheHamiX/RUSQL/blob/main/docs/VALIDATION.md
+- Readiness contract: https://github.com/TheHamiX/RUSQL/blob/main/docs/READINESS.md
+- Disk engine: https://github.com/TheHamiX/RUSQL/blob/main/docs/DISK.md
+- Roadmap: https://github.com/TheHamiX/RUSQL/blob/main/docs/ROADMAP.md
