@@ -47,9 +47,9 @@ jobs:
       - name: Check every workload reported a match
         run: |
           set -euo pipefail
-          if grep -q "| mismatch |" "$REPORT"; then
-            echo "cross-engine checksum mismatch:"
-            grep -n "| mismatch |" "$REPORT"
+          if grep -q "mismatch" "$REPORT"; then
+            echo "cross-engine checksum or sample mismatch:"
+            grep -n "mismatch" "$REPORT"
             exit 1
           fi
           if grep -q "| missing |" "$REPORT"; then
