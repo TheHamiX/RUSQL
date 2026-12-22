@@ -423,69 +423,61 @@ impl Snapshot {
         let lookup = Self::main_name(name);
         let table = self.state.catalog.get_table(name)?;
         let definitions = super::plan::index_definitions(&self.state.catalog, table);
-        let mut selected = None;
-        for (index_number, candidate) in definitions.iter().enumerate() {
-            if candidate.where_clause.is_some()
-                || candidate.columns.len() != candidate.keys.len()
-                || !required.iter().all(|column| {
-                    candidate
-                        .columns
-                        .iter()
-                        .any(|covered| covered.eq_ignore_ascii_case(column))
-                })
-            {
-                continue;
-            }
-            let prefix_matches = match range_column {
-                None => {
-                    candidate.columns.len() >= columns.len()
-                        && candidate.columns[..columns.len()]
+        let selected = definitions
+            .iter()
+            .enumerate()
+            .find_map(|(index_number, candidate)| {
+                if candidate.where_clause.is_some()
+                    || candidate.columns.len() != candidate.keys.len()
+                    || !required.iter().all(|column| {
+                        candidate
+                            .columns
                             .iter()
-                            .zip(columns)
-                            .all(|(a, b)| a.eq_ignore_ascii_case(b))
-                }
-                Some(range) => {
-                    candidate.columns.len() > columns.len()
-                        && candidate.columns[..columns.len()]
-                            .iter()
-                            .zip(columns)
-                            .all(|(a, b)| a.eq_ignore_ascii_case(b))
-                        && candidate.columns[columns.len()].eq_ignore_ascii_case(range)
-                }
-            };
-            if !prefix_matches {
-                continue;
-            }
-            let mut positions = Vec::with_capacity(candidate.keys.len());
-            let mut valid = true;
-            for key in &candidate.keys {
-                if !key.collation.is_binary() {
-                    valid = false;
-                    break;
-                }
-                let Expr::Column { table: None, name } = &key.expr else {
-                    valid = false;
-                    break;
-                };
-                let Some(position) = table.column_index(name) else {
-                    valid = false;
-                    break;
-                };
-                if !table.columns[position]
-                    .collation
-                    .unwrap_or_default()
-                    .is_binary()
+                            .any(|covered| covered.eq_ignore_ascii_case(column))
+                    })
                 {
-                    valid = false;
-                    break;
+                    return None;
                 }
-                positions.push(position);
-            }
-            if valid {
-                selected = Some((index_number, candidate, positions));
-                break;
-            }
-        }
+                let prefix_matches = match range_column {
+                    None => {
+                        candidate.columns.len() >= columns.len()
+                            && candidate.columns[..columns.len()]
+                                .iter()
+                                .zip(columns)
+                                .all(|(a, b)| a.eq_ignore_ascii_case(b))
+                    }
+                    Some(range) => {
+                        candidate.columns.len() > columns.len()
+                            && candidate.columns[..columns.len()]
+                                .iter()
+                                .zip(columns)
+                                .all(|(a, b)| a.eq_ignore_ascii_case(b))
+                            && candidate.columns[columns.len()].eq_ignore_ascii_case(range)
+                    }
+                };
+                if !prefix_matches {
+                    return None;
+                }
+                let mut positions = Vec::with_capacity(candidate.keys.len());
+                for key in &candidate.keys {
+                    if !key.collation.is_binary() {
+                        return None;
+                    }
+                    let Expr::Column { table: None, name } = &key.expr else {
+                        return None;
+                    };
+                    let position = table.column_index(name)?;
+                    if !table.columns[position]
+                        .collation
+                        .unwrap_or_default()
+                        .is_binary()
+                    {
+                        return None;
+                    }
+                    positions.push(position);
+                }
+                Some((index_number, candidate, positions))
+            });
         let Some((index_number, candidate, positions)) = selected else {
             return Ok(None);
         };

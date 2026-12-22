@@ -140,8 +140,14 @@ fn or_and_in_index_unions_match_reference_with_nulls_and_duplicates() {
         legacy::rows(&mut legacy, queries[10]),
         vec![i(1), i(2), i(3), i(4), i(5), i(6), i(7), i(8)]
     );
-    assert_eq!(legacy::rows(&mut legacy, queries[11]), Vec::new());
-    assert_eq!(legacy::rows(&mut legacy, queries[12]), Vec::new());
+    assert_eq!(
+        legacy::rows(&mut legacy, queries[11]),
+        Vec::<Vec<Value>>::new()
+    );
+    assert_eq!(
+        legacy::rows(&mut legacy, queries[12]),
+        Vec::<Vec<Value>>::new()
+    );
 
     let or_plan = disk::plan(&mut disk, "SELECT id FROM t WHERE k = 1 OR k = 2");
     assert_eq!(or_plan.len(), 1);
