@@ -163,14 +163,22 @@ pub(crate) struct PagerWrite {
     identity: Arc<()>,
     /// Pages orphaned by this private transaction. They become reusable only
     /// after the root descriptor is durable and no snapshot reader is alive.
-    garbage: BTreeSet<PageId>,
+    garbage: Vec<PageId>,
+}
+
+#[derive(Clone)]
+enum GarbageSave {
+    // Public savepoints can restore a different branch of the same transaction.
+    Full(Vec<PageId>),
+    // SQL statement marks are scoped and always restored in stack order.
+    Prefix(usize),
 }
 
 #[derive(Clone)]
 pub(crate) struct PagerSavepoint {
     identity: Arc<()>,
     root: PagerRoot,
-    garbage: BTreeSet<PageId>,
+    garbage: GarbageSave,
 }
 fn err(kind: StorageErrorKind, text: impl Into<String>) -> StorageError {
     StorageError::new(kind, text)
@@ -513,7 +521,7 @@ impl PagedMap {
             current: PagerRoot { generation, ..base },
             failed: false,
             identity: Arc::new(()),
-            garbage: BTreeSet::new(),
+            garbage: Vec::new(),
         })
     }
     pub(crate) fn snapshot_at(&self, root: PagerRoot) -> StorageResult<PagedSnapshot> {
@@ -655,7 +663,7 @@ impl PagedMap {
                 false,
             )?
         } else {
-            let mut unused = BTreeSet::new();
+            let mut unused = Vec::new();
             insert(
                 &mut inner,
                 self.root,
@@ -974,7 +982,14 @@ impl PagerWrite {
         PagerSavepoint {
             identity: self.identity.clone(),
             root: self.current,
-            garbage: self.garbage.clone(),
+            garbage: GarbageSave::Full(self.garbage.clone()),
+        }
+    }
+    pub(crate) fn statement_savepoint(&self) -> PagerSavepoint {
+        PagerSavepoint {
+            identity: self.identity.clone(),
+            root: self.current,
+            garbage: GarbageSave::Prefix(self.garbage.len()),
         }
     }
     pub(crate) fn restore(&mut self, savepoint: &PagerSavepoint) -> StorageResult<()> {
@@ -989,7 +1004,11 @@ impl PagerWrite {
                 "private page transaction failed",
             ));
         }
-        self.garbage = savepoint.garbage.clone();
+        match &savepoint.garbage {
+            GarbageSave::Full(pages) => self.garbage.clone_from(pages),
+            GarbageSave::Prefix(n) if *n <= self.garbage.len() => self.garbage.truncate(*n),
+            GarbageSave::Prefix(_) => return Err(corrupt("expired statement savepoint")),
+        }
         self.current = savepoint.root;
         Ok(())
     }
@@ -1002,7 +1021,7 @@ impl PagerWrite {
         }
         if let Ok(mut inner) = self.inner.lock() {
             if inner.live.load(AtomicOrdering::SeqCst) == 0 {
-                inner.free.append(&mut self.garbage);
+                inner.free.extend(self.garbage.drain(..));
             } else {
                 self.garbage.clear();
             }
@@ -1227,7 +1246,7 @@ fn insert(
     generation: u64,
     lsn: u64,
     depth: usize,
-    garbage: &mut BTreeSet<PageId>,
+    garbage: &mut Vec<PageId>,
     reuse: bool,
 ) -> StorageResult<Vec<(Key, PageId)>> {
     if depth > 64 {
@@ -1240,7 +1259,7 @@ fn insert(
                     if reuse {
                         let old = std::mem::replace(&mut entries[i].1, value);
                         free_value_chain(inner, &old, garbage)?;
-                        garbage.insert(id);
+                        garbage.push(id);
                     } else {
                         entries[i].1 = value;
                     }
@@ -1248,7 +1267,7 @@ fn insert(
                 Err(i) => {
                     entries.insert(i, (key, value));
                     if reuse {
-                        garbage.insert(id);
+                        garbage.push(id);
                     }
                 }
             }
@@ -1274,7 +1293,7 @@ fn insert(
             )?;
             children.splice(i..=i, split);
             if reuse {
-                garbage.insert(id);
+                garbage.push(id);
             }
             Node::Branch(children)
         }
@@ -1353,7 +1372,7 @@ fn alloc_page(
 fn free_value_chain(
     inner: &mut Inner,
     value: &ValueRef,
-    garbage: &mut BTreeSet<PageId>,
+    garbage: &mut Vec<PageId>,
 ) -> StorageResult<()> {
     if value.deleted || value.page == 0 {
         return Ok(());
@@ -1369,7 +1388,7 @@ fn free_value_chain(
         if seen > limit {
             return Err(corrupt("overflow chain cycle/length mismatch"));
         }
-        garbage.insert(id);
+        garbage.push(id);
         let p = inner.read(id)?;
         if p[4] != 3 {
             return Err(corrupt("invalid overflow page"));

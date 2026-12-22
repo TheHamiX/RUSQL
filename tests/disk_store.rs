@@ -730,3 +730,28 @@ fn manifest_swap_faults_preserve_wal_receipt_and_repin_on_reopen() {
         assert_eq!(store.commit(tx).unwrap().commit_seq, 3);
     }
 }
+
+#[test]
+fn savepoint_branches_keep_their_own_reclamation_history() {
+    let temp = Temp::new();
+    let mut store = DiskStore::create_new(&temp.file(), options()).unwrap();
+    let mut tx = store.begin().unwrap();
+    tx.put(key(1), vec![1; 7000]).unwrap();
+    tx.put(key(2), vec![2; 7000]).unwrap();
+    let start = tx.savepoint();
+    tx.put(key(1), vec![3; 7000]).unwrap();
+    let first = tx.savepoint();
+    tx.restore(&start).unwrap();
+    tx.put(key(2), vec![4; 7000]).unwrap();
+    tx.restore(&first).unwrap();
+    store.commit(tx).unwrap();
+    for i in 0..20 {
+        let mut tx = store.begin().unwrap();
+        tx.put(key(9), vec![i; 7000]).unwrap();
+        store.commit(tx).unwrap();
+    }
+    drop(store);
+    let store = DiskStore::open(&temp.file(), options()).unwrap();
+    assert_eq!(store.snapshot().get(&key(1)).unwrap(), Some(vec![3; 7000]));
+    assert_eq!(store.snapshot().get(&key(2)).unwrap(), Some(vec![2; 7000]));
+}

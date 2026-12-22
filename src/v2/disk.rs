@@ -1050,7 +1050,7 @@ impl Database {
             self.begin()?
         }
         let tx = self.tx.as_mut().unwrap();
-        let save = tx.rows.savepoint();
+        let save = tx.rows.statement_savepoint();
         let old = tx.state.clone();
         let result = (|| -> Result<usize> {
             tx.state.catalog.invalidate_stats_for_dml(table);
@@ -1414,7 +1414,7 @@ impl Database {
         if own {
             self.begin()?
         }
-        let save = self.tx.as_ref().unwrap().rows.savepoint();
+        let save = self.tx.as_ref().unwrap().rows.statement_savepoint();
         let state = self.tx.as_ref().unwrap().state.clone();
         let result = (|| {
             let mut out = Vec::new();
@@ -1609,7 +1609,7 @@ impl Database {
         }
         let before = self.snapshot()?;
         let tx = self.tx.as_mut().unwrap();
-        let save = tx.rows.savepoint();
+        let save = tx.rows.statement_savepoint();
         let old = tx.state.clone();
         let spill = self.spill;
         let options = self.options.clone();

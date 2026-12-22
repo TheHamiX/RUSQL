@@ -363,6 +363,9 @@ impl DiskTxn {
     pub fn remove(&mut self, key: Vec<Value>) -> StorageResult<()> {
         self.pages.change(key, None)
     }
+    pub(crate) fn statement_savepoint(&self) -> DiskSavepoint {
+        DiskSavepoint(self.pages.statement_savepoint())
+    }
     pub fn savepoint(&self) -> DiskSavepoint {
         DiskSavepoint(self.pages.savepoint())
     }
