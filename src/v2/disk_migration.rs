@@ -28,28 +28,19 @@ fn directory_sync(path: &Path) -> Result<()> {
 }
 
 #[derive(Clone, Copy)]
-struct Crc(u32, u32);
+struct Crc(u32, fn(u32, &[u8]) -> u32);
 impl Crc {
     fn new() -> Self {
-        Self(!0, 0x82f63b78)
+        Self(0, crate::storage::wal::extend_checksum)
     }
     fn ieee() -> Self {
-        Self(!0, 0xedb8_8320)
+        Self(0, crate::storage::extend_ieee)
     }
     fn add(&mut self, bytes: &[u8]) {
-        if self.1 == 0x82f63b78 {
-            self.0 = !crate::storage::wal::extend_checksum(!self.0, bytes);
-            return;
-        }
-        for &b in bytes {
-            self.0 ^= b as u32;
-            for _ in 0..8 {
-                self.0 = (self.0 >> 1) ^ (self.1 & (0u32.wrapping_sub(self.0 & 1)));
-            }
-        }
+        self.0 = (self.1)(self.0, bytes);
     }
     fn finish(self) -> u32 {
-        !self.0
+        self.0
     }
 }
 fn regular(path: &Path) -> Result<()> {

@@ -3,7 +3,7 @@
 //! `RUSQL_TEMP_DIR` selects an existing trusted scratch directory; otherwise the
 //! operating system's temporary directory is used. Set it on a child process to
 //! choose disk storage when the host's default temporary directory is a tmpfs.
-use crate::{CancellationToken, Error, Result, Row, Value};
+use crate::{storage::wal::checksum, CancellationToken, Error, Result, Row, Value};
 use std::cmp::Ordering;
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, BufWriter, Read, Write};
@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::Arc;
 
-const MAGIC: &[u8; 8] = b"RSPILL1\0";
+const MAGIC: &[u8; 8] = b"RSPILL2\0";
 const LEVELS: usize = 64;
 
 #[path = "buffered.rs"]
@@ -540,9 +540,4 @@ fn decode(mut bytes: &[u8], max: usize) -> Result<Row> {
         return Err(Error::new("trailing spill row bytes"));
     }
     Ok(row)
-}
-fn checksum(bytes: &[u8]) -> u32 {
-    bytes.iter().fold(0x811c9dc5u32, |h, byte| {
-        (h ^ u32::from(*byte)).wrapping_mul(0x01000193)
-    })
 }

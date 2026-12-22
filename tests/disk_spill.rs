@@ -255,9 +255,7 @@ fn row_byte_bound_also_covers_decoded_wide_null_rows() {
     let relation = builder.finish().unwrap();
     let mut payload = 64u64.to_le_bytes().to_vec();
     payload.extend_from_slice(&[0; 64]);
-    let checksum = payload.iter().fold(0x811c9dc5u32, |hash, &byte| {
-        (hash ^ u32::from(byte)).wrapping_mul(0x01000193)
-    });
+    let checksum = rusql::storage::wal::checksum(&payload);
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .open(relation.file_path())
@@ -268,4 +266,19 @@ fn row_byte_bound_also_covers_decoded_wide_null_rows() {
     let mut rows = relation.iter().unwrap();
     assert!(rows.next().unwrap().is_err());
     assert!(rows.next().is_none());
+}
+
+#[test]
+fn temporary_record_crc_covers_exact_encoded_bytes() {
+    let mut builder = RelationBuilder::new(tiny()).unwrap();
+    builder
+        .push(&[Value::Text("تست".into()), Value::Blob(vec![5; 128])])
+        .unwrap();
+    let relation = builder.finish().unwrap();
+    let bytes = std::fs::read(relation.file_path()).unwrap();
+    assert_eq!(
+        &bytes[16..20],
+        &rusql::storage::wal::checksum(&bytes[20..]).to_le_bytes()
+    );
+    assert_eq!(&bytes[..8], b"RSPILL2\0");
 }

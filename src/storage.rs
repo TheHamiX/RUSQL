@@ -62,8 +62,11 @@ const fn checksum_table() -> [u32; 256] {
 
 // IEEE CRC-32, with the standard check value cbf43926 for "123456789".
 fn checksum(bytes: &[u8]) -> u32 {
+    extend_ieee(0, bytes)
+}
+pub(crate) fn extend_ieee(prior: u32, bytes: &[u8]) -> u32 {
     const TABLE: [u32; 256] = checksum_table();
-    let mut crc = !0u32;
+    let mut crc = !prior;
     for &byte in bytes {
         crc = (crc >> 8) ^ TABLE[((crc ^ u32::from(byte)) & 0xff) as usize];
     }
