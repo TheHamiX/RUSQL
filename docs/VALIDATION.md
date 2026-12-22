@@ -1,3 +1,94 @@
+# Planner OR/IN index unions, covering scans and join ordering (2026-12-22)
+
+Code and test commit `763cea20e787771d9d27c9b8685ac02971e458b9` on `main`
+passed the Linux and Windows GitHub Actions jobs
+([run 51047481803](https://github.com/TheHamiX/RUSQL/actions/runs/51047481803));
+the macOS job was cancelled before runner acquisition by GitHub hosted
+capacity after 15m2s:
+
+| Job | Measured result |
+| --- | --- |
+| `msrv` (`cargo +1.89.0 check --all-targets`) | passed — 16s |
+| `check (ubuntu-latest)` | passed — 16m51s: fmt, denied-warning Clippy, debug/doc/release all-target tests, examples and CLI smoke |
+| `check (windows-latest)` | passed — 14m46s: fmt, Clippy, debug/doc/release tests and examples; Unix-only disk cases skipped |
+| `check (macos-latest)` | cancelled — 15m2s: runner of type hosted was not acquired after multiple attempts (hosted capacity), not a test failure |
+| `optional (accelerated\|bwtree\|replication\|uring)` | all passed — 34s/31s/35s/32s |
+| `disk-memory` | skipped — manual `workflow_dispatch` 512 MiB/128 MiB acceptance |
+
+The quick all-target job
+([run 51047481736](https://github.com/TheHamiX/RUSQL/actions/runs/51047481736),
+job `157610828024`) passed in 3m19s: Clippy with denied warnings and
+all-target debug tests on Ubuntu. The temporary quick workflow was removed
+after this validation; this commit changes only documentation and that
+workflow file.
+
+Behavior added in this change:
+
+- The shared cost planner flattens nested `OR` predicates and collects constant
+  non-negated `IN` lists per term. Each OR branch must plan to an index
+  probe/range or IN union, and the union is used only when every branch is
+  indexable and the summed branch cost is below a full scan. `NULL` list
+  entries are ignored, normalized values are sorted and deduplicated, and
+  `NOT IN`, empty/NULL-only lists, subquery or non-constant lists and any
+  scan-only OR branch fall back to scans. `AccessPlan::Union` holds
+  Probe/Range/nested-Union branches; union cost sums the branch probes. Union
+  candidates are merged by row id and deduplicated, and the full predicate is
+  still rechecked. Constant `IN` lists also produce a range candidate when
+  every equality key and bound is at most 32 encoded bytes, choosing the range
+  only when it is cheaper than the union.
+- Single-table disk SELECTs whose projection, WHERE, GROUP BY, HAVING,
+  ORDER BY and LIMIT/OFFSET expressions (or `*`) reference only columns of a
+  simple BINARY non-partial index use covering reads. The snapshot's
+  `covering_probe`/`covering_range_probe` read ordered index entries
+  directly, rebuild rows from indexed keys and leave uncovered columns `NULL`
+  for callers that only read covered columns; `COUNT(*)` can be answered from
+  the entries. NOCASE/RTRIM, expression, partial and digest-marked indexes,
+  temporary/attached tables and old index layouts fall back to ordinary probes
+  that fetch table rows. `EXPLAIN QUERY PLAN` reports `USING COVERING INDEX`
+  for these paths.
+- Disk joins execute inner-join steps before the next LEFT JOIN barrier in
+  estimated probe/scan cost order, choosing only steps whose qualified `ON`
+  columns are already joined; a step with unqualified `ON` columns keeps
+  original order in its segment. Equality index probes require right-table
+  columns and binary effective comparison collations (column declarations and
+  explicit `COLLATE`); mismatched collations scan. The complete ON predicate
+  still decides every match, the join-pair budget still counts candidate rows,
+  and final output columns are restored to SQL order so `SELECT *` keeps the
+  written column layout; without `ORDER BY`, row order follows execution
+  order. Reordered join scopes now include right-table columns when their
+  ON conditions are evaluated.
+- No disk format or metadata fields changed; no SQL evaluation rules or
+  column names changed outside plan selection.
+
+New deterministic tests in `tests/planner_improvements.rs` (3 Unix-gated
+tests) compare the legacy memory, v2 memory and disk engines:
+
+- 13 OR/IN queries cover equality unions, an OR branch with `NULL`, an OR
+  branch on a non-indexed REAL column, IN lists with missing/NULL/mixed
+  numeric values, residual AND predicates, `NOT IN`, a 10-value IN range and
+  empty tables; plan assertions cover union, range and scan fallback on all
+  three engines.
+- Covering probe, covering range, `COUNT(*)`, non-covering projections/star
+  and residual WHERE, long-text digest fallback and an empty index; disk
+  covering and non-covering `EXPLAIN QUERY PLAN` results are asserted.
+- 100-row `a`, 1-row indexed `b` and 50-row `c` fixtures cover cost-ordered
+  inner joins, LEFT JOIN barriers, `SELECT *` column layout with distinct
+  values, and join-pair limits: disk succeeds at 200 pairs by reordering
+  (51 candidate pairs) while disk and legacy both fail at 40. Existing
+  suites, including `disk_query`'s custom `DiskRead` sources, passed in the
+  same run.
+
+Explicit limits: OR/IN range probes require short inline constants; `NOT IN`,
+subquery/non-constant/empty lists and any scan-only OR branch scan. Covering
+reads apply only to single-table base disk snapshots with simple BINARY
+non-partial indexes and no digest-marked index; NOCASE/RTRIM, expression,
+partial and digest-marked indexes fetch table rows. Join reordering is
+disk-only, holds LEFT barriers and unqualified ON order, requires binary
+comparison collations for equality probes, and has no cross-table cardinality
+statistics beyond per-index prefix estimates; deterministic row order still
+requires `ORDER BY`. The macOS runtime for this commit was not acquired due
+to hosted capacity and is not claimed as run.
+
 # Persisted ANALYZE statistics and EXPLAIN plans (2026-12-22)
 
 Code and tests landed in commit `e052dff25c2798ecb913e25130c7b97ccd0c57d1`.

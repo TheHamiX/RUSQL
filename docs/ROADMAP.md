@@ -60,7 +60,9 @@ text JSON scalar functions with a private RUSQL JSONB envelope, PRAGMA
 setters for connection-local `foreign_keys`, `case_sensitive_like`,
 `busy_timeout`, fixed `journal_mode` and transactional persisted `user_version`,
 and persisted `ANALYZE` table/index statistics with DDL/DML invalidation,
-stats-aware cost estimates plus `EXPLAIN` and `EXPLAIN QUERY PLAN` plan output.
+stats-aware cost estimates plus `EXPLAIN` and `EXPLAIN QUERY PLAN` plan output;
+then planner OR/IN index unions, covering/index-only reads and cost-ordered
+disk joins with collation-safe equality probes.
 
 RUSQL still writes only its own file format and dialect; remaining catch-up is
 behavioral parity, not byte compatibility. Known SQLite gaps that still need

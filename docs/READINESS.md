@@ -149,6 +149,20 @@ readers, WAL and page projection have their own documented semantics and limits.
   top-level access paths and `EXPLAIN` a compact plan trace without executing
   the inner statement; neither itemizes scalar/IN/EXISTS subquery plans, and
   `EXPLAIN` is not SQLite VM bytecode.
+- The cost planner turns indexable `OR` and constant `IN` predicates into index
+  unions or short ranges (each OR branch must be indexable, NULL list entries
+  are ignored, normalized values are sorted/deduplicated, and NOT IN,
+  non-constant, empty or scan-only branches scan). Eligible single-table SELECTs
+  whose projection, WHERE, GROUP BY, HAVING, ORDER BY and LIMIT/OFFSET
+  expressions reference only columns of a simple BINARY non-partial index read
+  covering index entries and leave uncovered columns NULL; NOCASE/RTRIM,
+  expression, partial and digest-marked indexes fall back to ordinary probes.
+  Disk joins order inner-join steps before the next LEFT JOIN barrier by
+  estimated probe/scan cost, keep original order for unqualified ON columns,
+  and use equality index probes only with binary comparison collations. Full
+  predicates and ON conditions always recheck, join-pair budgets still count
+  candidates, and final columns are restored to SQL order; without ORDER BY,
+  row order follows execution order.
 - `INSTEAD OF INSERT|UPDATE|DELETE` triggers can target views in the memory,
   v2 and disk engines. `BEFORE`/`AFTER` require tables and `INSTEAD OF`
   requires existing views; `UPDATE OF` and `WHEN` validate against view output
@@ -240,10 +254,12 @@ temporary tables, `UPDATE ... FROM` and `INSTEAD OF` triggers on views,
 including trigger-aware schema and SQL dumps. Existing files remain readable
 and no disk format version changed. Unreleased work after 0.5.0 adds GROUPS and
 EXCLUDE window frames, aggregate and window FILTER clauses, seven date/time and
-text JSON scalar functions (JSONB uses a private RUSQL BLOB envelope), and
-PRAGMA setters for `foreign_keys`, `case_sensitive_like`, `busy_timeout`,
-transactional persisted `user_version` and fixed `journal_mode` reporting
-(legacy saves add an optional `USER_VERSION` record only when nonzero).
+text JSON scalar functions (JSONB uses a private RUSQL BLOB envelope),
+planner OR/IN index unions, covering index-only reads and cost-ordered disk
+joins with collation-safe equality probes, and PRAGMA setters for
+`foreign_keys`, `case_sensitive_like`, `busy_timeout`, transactional persisted
+`user_version` and fixed `journal_mode` reporting (legacy saves add an optional
+`USER_VERSION` record only when nonzero).
 Replication, network server protocols, multiple concurrent writers and full
 SQLite SQL/API/file compatibility remain outside the contract; remaining
 SQLite gaps are listed in [ROADMAP.md](ROADMAP.md). Each new capability keeps

@@ -83,25 +83,50 @@ root must name a valid checksummed page. Row-only commits skip rewriting an
 unchanged catalog checkpoint record. Disk indexes use ordered composite keys:
 leading equality prefixes and single-column range bounds scan index ranges,
 and a cost-based planner chooses between those probes and a full scan for
-SELECT, UPDATE, DELETE and equality joins. The planner uses persisted `ANALYZE`
-row counts and leading-prefix cardinalities when fresh and falls back to fixed
-selectivity estimates otherwise; DDL removes affected table statistics and DML
-clears table statistics (including trigger and cascade targets), so stale
-cardinalities are never used. `ANALYZE` streams existing index entries (bounded
-by one key tuple and its prefix counters) and stores statistics in the catalog
-checkpoint metadata (`stats:` keys); files without those keys load unchanged
-and use the defaults. The full predicate always rechecks every row. Key
-components over 32 encoded bytes are indexed as fixed-size digests; range
-probes on an index that holds a digest fall back to a full scan. Index layout
-marker `3` stores collation-normalized keys for declared `BINARY`/`NOCASE`/
-`RTRIM` columns, deterministic expression keys and partial-index predicates
-(rows excluded by a false/NULL predicate have no index entry). The planner uses
-a key only when the predicate expression and effective collation match and, for
-a partial index, the query contains its predicate as a top-level conjunct;
-otherwise it scans. Existing unmarked hashed-layout files remain readable
-through their legacy probe/scan and upgrade on first write; older ordered
-layout marker `2` files remain readable through scans and rebuild as marker
-`3` on their first write.
+SELECT, UPDATE, DELETE and joins. OR predicates and constant IN lists on
+indexed columns plan as unions of equality probes (or one short-bounded range
+when cheaper); every OR branch must be indexable, NULL list entries are
+ignored, normalized values are sorted/deduplicated, and NOT IN, non-constant or
+empty lists and scan-only OR branches fall back to a scan. Union candidates
+are merged by row id and deduplicated, and the full predicate always rechecks
+every row. Always-false OR branches (such as `k = NULL`) fall back to a scan.
+
+Eligible single-table SELECTs whose projection, WHERE, GROUP BY, HAVING,
+ORDER BY and LIMIT/OFFSET expressions reference only columns of a simple
+BINARY non-partial index read index entries directly and rebuild rows from
+index keys with uncovered columns NULL (`USING COVERING INDEX` in
+`EXPLAIN QUERY PLAN`).
+The caller never reads uncovered columns; NOCASE/RTRIM, expression, partial
+indexes and digest-marked indexes fall back to ordinary probes that fetch
+table rows.
+
+Disk joins execute inner-join steps before the next LEFT JOIN barrier in
+estimated probe/scan cost order, only when all qualified ON columns are
+already joined; ON predicates with unqualified columns keep original order in
+their segment. Equality index probes are used only for right-table columns
+whose effective comparison collation is BINARY (column declarations and
+explicit COLLATE), and mismatched collations fall back to a scan. The complete
+ON predicate still decides every match, the join-pair budget still counts
+candidates, and final output columns are restored to SQL order so `SELECT *`
+keeps the written column layout; without ORDER BY, row order follows execution
+order. The planner uses persisted `ANALYZE` row counts and leading-prefix
+cardinalities when fresh and falls back to fixed selectivity estimates
+otherwise; DDL removes affected table statistics and DML clears table
+statistics (including trigger and cascade targets), so stale cardinalities are
+never used. `ANALYZE` streams existing index entries (bounded by one key tuple
+and its prefix counters) and stores statistics in the catalog checkpoint
+metadata (`stats:` keys); files without those keys load unchanged and use the
+defaults. Key components over 32 encoded bytes are indexed as fixed-size
+digests; range probes on an index that holds a digest fall back to a full scan.
+Index layout marker `3` stores collation-normalized keys for declared
+`BINARY`/`NOCASE`/`RTRIM` columns, deterministic expression keys and
+partial-index predicates (rows excluded by a false/NULL predicate have no
+index entry). The planner uses a key only when the predicate expression and
+effective collation match and, for a partial index, the query contains its
+predicate as a top-level conjunct; otherwise it scans. Existing unmarked
+hashed-layout files remain readable through their legacy probe/scan and
+upgrade on first write; older ordered layout marker `2` files remain readable
+through scans and rebuild as marker `3` on their first write.
 
 ### Commit, checkpoint and recovery protocol
 
