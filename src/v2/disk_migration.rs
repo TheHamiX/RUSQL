@@ -443,6 +443,7 @@ fn install_schema(tx: &mut Transaction, mut state: State, options: &Options) -> 
         }
     }
     tx.state = state;
+    super::super::write_batch::load_user_version(&mut tx.state.catalog, &tx.state.metadata)?;
     Ok(())
 }
 
@@ -496,6 +497,9 @@ fn import_legacy(plan: Legacy, tx: &mut Transaction, options: &Options) -> Resul
             return Err(corrupt("schema exceeds migration bound"));
         }
         match p[0] {
+            "FORMAT" | "USER_VERSION" | "VIEW" | "TRIGGER" if active.is_none() => {
+                schema.push_str(&l)
+            }
             "TABLE" => {
                 if active.is_some() || p.len() != 2 {
                     return Err(corrupt("invalid legacy TABLE"));
@@ -575,6 +579,7 @@ fn import_legacy(plan: Legacy, tx: &mut Transaction, options: &Options) -> Resul
         return Err(corrupt("unterminated legacy table"));
     }
     tx.state.catalog = Catalog::from_storage_string(&schema)?;
+    super::super::write_batch::sync_user_version(&tx.state.catalog, &mut tx.state.metadata);
     for (name, t) in &tx.state.catalog.tables {
         let ids = tx
             .state
@@ -794,6 +799,7 @@ fn logical<R: Read>(
         }
         super::super::check_metadata(&tx.state, options)?;
     }
+    super::super::write_batch::load_user_version(&mut tx.state.catalog, &tx.state.metadata)?;
     tx.state.schema_version = front[0];
     tx.state.next_table = front[1];
     tx.state.next_column = front[2];
@@ -1053,6 +1059,7 @@ fn migrate_with_hook(
         })),
         tx: None,
         temp: crate::catalog::TempCatalog::default(),
+        pragmas: crate::execution::PragmaSettings::default(),
         options: options.clone(),
         spill: Config::default(),
         connection: 1,
@@ -1092,6 +1099,10 @@ fn migrate_with_hook(
     } else {
         let snapshot = db.snapshot()?;
         let control = ExecutionControl::new(options.execution_limits, options.cancellation.clone());
+        control.set_pragmas(crate::execution::PragmaSettings {
+            foreign_keys: false,
+            ..Default::default()
+        });
         let empty = Bindings::empty();
         let bindings = Bindings::Controlled {
             bindings: &empty,
@@ -1231,7 +1242,12 @@ pub(crate) fn export_legacy_with_observer(
     destination: impl AsRef<Path>,
     observer: Option<&dyn Fn(crate::storage::wal::CreateBarrier) -> io::Result<()>>,
 ) -> Result<()> {
-    if !snapshot.state.metadata.is_empty() {
+    if snapshot
+        .state
+        .metadata
+        .keys()
+        .any(|key| key != crate::pragma::USER_VERSION_KEY)
+    {
         return Err(Error::new(
             ErrorKind::NotCommitted,
             "legacy export cannot represent metadata",

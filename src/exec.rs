@@ -68,6 +68,11 @@ pub(crate) fn execute_stmt_depth(
 ) -> Result<QueryResult> {
     crate::params::preflight(stmt, bindings)?;
     bindings.step(0)?;
+    if let Statement::Pragma { name, argument } = stmt {
+        if argument.is_some() && crate::pragma::is_setter(name) {
+            return crate::pragma::set(cat, name, argument.as_ref(), bindings);
+        }
+    }
     let expanded = crate::query::expand_views(cat, stmt)?;
     let stmt = &expanded;
     if crate::query::is_read(stmt) {

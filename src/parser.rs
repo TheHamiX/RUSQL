@@ -240,9 +240,33 @@ impl Parser {
     }
 
     fn parse_pragma_value(&mut self) -> Result<Value> {
+        let sign = if self.match_symbol(Sym::Minus) {
+            Some(true)
+        } else if self.match_symbol(Sym::Plus) {
+            Some(false)
+        } else {
+            None
+        };
+        if let Some(negative) = sign {
+            return match self.advance() {
+                Token::Int(n) if negative => Ok(Value::Integer(
+                    n.checked_neg()
+                        .ok_or_else(|| Error::new("pragma value out of range"))?,
+                )),
+                Token::Int(n) => Ok(Value::Integer(n)),
+                Token::MinIntegerMagnitude if negative => Ok(Value::Integer(i64::MIN)),
+                Token::Real(f) => Ok(Value::Real(if negative { -f } else { f })),
+                other => Err(Error::new(format!(
+                    "expected pragma value, found {}",
+                    describe(&other)
+                ))),
+            };
+        }
         match self.advance() {
             Token::Int(n) => Ok(Value::Integer(n)),
-            Token::MinIntegerMagnitude => Ok(Value::Integer(i64::MIN)),
+            Token::MinIntegerMagnitude => Err(Error::new(
+                "integer out of range: 9223372036854775808 (only valid after unary minus)",
+            )),
             Token::Real(f) => Ok(Value::Real(f)),
             Token::Str(s) => Ok(Value::Text(s)),
             Token::QuotedIdent(s) => Ok(Value::Text(s)),

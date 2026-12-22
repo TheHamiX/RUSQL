@@ -692,8 +692,12 @@ fn run(context: &Context<'_>, statement: &Statement, bindings: &Bindings<'_>) ->
             offset,
         } => values_rows(context, rows, order_by, limit, offset, bindings),
         Statement::Pragma { name, argument } => {
-            let (columns, rows) =
-                crate::pragma::rows(context.source.catalog(), name, argument.as_ref())?;
+            let (columns, rows) = crate::pragma::rows(
+                context.source.catalog(),
+                name,
+                argument.as_ref(),
+                bindings.pragma_settings(),
+            )?;
             let mut out = builder(context.config, bindings)?;
             for row in &rows {
                 bindings.step(1)?;

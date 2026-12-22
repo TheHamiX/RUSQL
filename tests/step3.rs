@@ -301,7 +301,10 @@ fn pragmas_report_schema_in_introspection_engines() {
     assert!(db.execute_sql("PRAGMA unsupported_thing").is_err());
     assert!(db.execute_sql("PRAGMA table_info").is_err());
     assert!(db.execute_sql("PRAGMA table_info(1)").is_err());
-    assert!(db.execute_sql("PRAGMA foreign_keys = OFF").is_err());
+    assert!(db.execute_sql("PRAGMA foreign_keys = OFF").is_ok());
+    assert_eq!(rows(&mut db, "PRAGMA foreign_keys"), vec![vec![i(0)]]);
+    assert!(db.execute_sql("PRAGMA foreign_keys = ON").is_ok());
+    assert_eq!(rows(&mut db, "PRAGMA foreign_keys"), vec![vec![i(1)]]);
     assert!(db.execute_sql("PRAGMA database_list(1)").is_err());
 
     let mut v2 = rusql::v2::MemoryDatabase::new();

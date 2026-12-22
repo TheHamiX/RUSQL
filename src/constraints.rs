@@ -223,8 +223,14 @@ pub(crate) fn validate_local_bound(cat: &Catalog, bindings: &Bindings<'_>) -> Re
 pub(crate) fn validate_catalog(cat: &Catalog) -> Result<()> {
     validate_catalog_bound(cat, &Bindings::empty())
 }
+pub(crate) fn validate_local(cat: &Catalog) -> Result<()> {
+    validate_local_bound(cat, &Bindings::empty())
+}
 pub(crate) fn validate_catalog_bound(cat: &Catalog, bindings: &Bindings<'_>) -> Result<()> {
     validate_local_bound(cat, bindings)?;
+    if !bindings.foreign_keys() {
+        return Ok(());
+    }
     for (name, _, table, constraints) in cat.constraint_entries()? {
         for constraint in constraints {
             if let TableConstraint::ForeignKey {
@@ -324,6 +330,9 @@ pub(crate) fn apply_references_bound(
     after: &mut Catalog,
     bindings: &Bindings<'_>,
 ) -> Result<()> {
+    if !bindings.foreign_keys() {
+        return Ok(());
+    }
     let mut changes = Vec::new();
     // UPDATE keeps row positions and DELETE keeps survivor order. Retain those
     // identities while cascade deletes compact the staged tables; key swaps

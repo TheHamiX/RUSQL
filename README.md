@@ -209,7 +209,7 @@ SELECT u.name,COUNT(n.id) FROM users u LEFT JOIN notes n ON u.id=n.user_id GROUP
 | Composition | UNION / UNION ALL / INTERSECT / INTERSECT ALL / EXCEPT / EXCEPT ALL (left-to-right fold), recursive and nonrecursive CTEs, nonlateral derived sources (including `(VALUES ...) AS v`), views in FROM/JOIN/subqueries/DML, scalar / EXISTS / IN subqueries with correlation |
 | Views | CREATE/DROP VIEW (IF [NOT] EXISTS, optional column list); views in FROM/JOIN/subqueries/CTEs/DML predicates; view DML through matching `INSTEAD OF` triggers (`INSERT [column list or SELECT]`, `UPDATE`, `DELETE`, `RETURNING` view rows, ORDER BY/LIMIT/OFFSET); no view defaults, constraints or value coercion; `UPDATE ... FROM` and conflict clauses rejected on views |
 | Triggers | `CREATE TRIGGER [IF NOT EXISTS] name [BEFORE\|AFTER\|INSTEAD OF] {INSERT\|UPDATE [OF cols]\|DELETE} ON table_or_view [FOR EACH ROW] [WHEN expr] BEGIN <DML>; ... END`, `DROP TRIGGER [IF EXISTS]`; BEFORE/AFTER on tables, INSTEAD OF on views; `OLD.col`/`NEW.col` scope; nesting and 64-level depth limit; persistent in catalog/WAL and included in schema and dumps |
-| Introspection | read-only `PRAGMA table_info(t)`, `table_xinfo(t)`, `table_list`, `index_list(t)`, `index_info(i)`, `foreign_key_list(t)`, `integrity_check`, `foreign_keys`, `database_list`, `encoding`, `journal_mode`, `page_size`, `collation_list` |
+| Pragmas | read-only introspection `PRAGMA table_info(t)`, `table_xinfo(t)`, `table_list`, `index_list(t)`, `index_info(i)`, `foreign_key_list(t)`, `integrity_check`, `database_list`, `encoding`, `page_size`, `collation_list`; connection setters `foreign_keys`, `case_sensitive_like`, `busy_timeout`, `journal_mode`; transactional persisted `user_version` |
 | Attach | `ATTACH [DATABASE] 'file' AS name`, `DETACH [DATABASE] name`; `name.table`, `name.table.col` and `name.table.*` references |
 | Expressions | arithmetic, bitwise `&` `\|` `<<` `>>` `~`, comparison, three-valued AND/OR/NOT, concatenation, IS [NOT] NULL, IS / IS NOT, BETWEEN/IN/LIKE/GLOB, CASE, CAST, postfix `COLLATE BINARY\|NOCASE\|RTRIM` |
 | Aggregates | COUNT, SUM, AVG, MIN, MAX; DISTINCT arguments and COUNT(*) |
@@ -222,7 +222,7 @@ SELECT u.name,COUNT(n.id) FROM users u LEFT JOIN notes n ON u.id=n.user_id GROUP
 
 ### Constraints and foreign keys
 
-Foreign-key actions support NO ACTION, RESTRICT, CASCADE, SET NULL and SET DEFAULT. Cascades are bounded to 64 rounds. Atomic batches defer NO ACTION checking to the final batch state; RESTRICT stays immediate. Statement failures restore their private savepoint. Renames preserve constraint references and stable identities. Cyclic references roundtrip through SQL dump/restore.
+Foreign-key actions support NO ACTION, RESTRICT, CASCADE, SET NULL and SET DEFAULT. Cascades are bounded to 64 rounds. Atomic batches defer NO ACTION checking to the final batch state; RESTRICT stays immediate. Statement failures restore their private savepoint. Renames preserve constraint references and stable identities. Cyclic references roundtrip through SQL dump/restore. `PRAGMA foreign_keys` is a connection-local switch (default `ON`): `OFF` skips foreign-key checks and cascades for that connection without rescanning existing rows; re-enabling affects later mutations and commits. Local keys, CHECK constraints and index uniqueness remain enforced.
 
 ### Compound queries, CTEs and windows
 
@@ -272,7 +272,17 @@ Triggers run per row in the memory, v2 and disk engines. `CREATE TRIGGER [IF NOT
 
 ### Pragmas
 
-Pragmas are read-only introspection statements that return rows: `PRAGMA table_info(table)` (cid, name, type, notnull, dflt_value, pk), `table_xinfo(table)`, `table_list`, `index_list(table)`, `index_info(index)`, `foreign_key_list(table)`, `integrity_check`, `foreign_keys` (always 1), `database_list`, `encoding`, `journal_mode`, `page_size` and `collation_list`. Unknown pragmas, missing/extra arguments and setter forms (`PRAGMA x = y`) are rejected.
+Read-only introspection statements return rows: `PRAGMA table_info(table)` (cid, name, type, notnull, dflt_value, pk), `table_xinfo(table)`, `table_list`, `index_list(table)`, `index_info(index)`, `foreign_key_list(table)`, `integrity_check`, `database_list`, `encoding`, `page_size` and `collation_list`. Unknown pragmas and missing/extra arguments are rejected.
+
+Setters accept both `PRAGMA name = value` and `PRAGMA name(value)` forms in the memory, v2 and disk engines and the CLI:
+
+- `foreign_keys = ON|OFF` (connection-local, default `ON`) controls foreign-key checks and cascades. `OFF` allows unmatched child rows; existing rows are not rescanned when enabling, while later mutations and commits enforce references when `ON`. Reloads validate local/unique/CHECK constraints; foreign-key row links are checked by connection mutations and commits while enforcement is enabled.
+- `case_sensitive_like = ON|OFF` (connection-local, default `OFF`) selects ASCII case-sensitive `LIKE` matching; the `like()` function follows it, while `GLOB` stays case-sensitive.
+- `busy_timeout = milliseconds` (connection-local, default `0`) sets a non-negative integer timeout and returns the `timeout` row; on the legacy file connection it is used for file lock waits, and the other engines retain/report it. `NULL` leaves the current timeout unchanged.
+- `user_version = integer` (32-bit signed, default `0`) is transactional and persists with `ROLLBACK`, savepoints and atomic batches. It survives reopen in writable legacy, v2 and disk files (legacy `USER_VERSION` record; v2/disk WAL/checkpoint metadata), and is shared by connections to the same database while in-memory engines retain it until dropped. `NULL` sets `0`.
+- `journal_mode = wal` reports the fixed `wal` mode as a `journal_mode` row; only `wal` is accepted and `NULL` leaves it unchanged. Other modes fail clearly.
+
+Boolean setters accept `ON`/`OFF`, `TRUE`/`FALSE`, `YES`/`NO` and `0`/`1`; `NULL` means `OFF` for the boolean setters. `foreign_keys`, `case_sensitive_like` and `user_version` setters return no rows; `busy_timeout` and `journal_mode` setters report their resulting row. Connection-local settings reset to defaults on `connect()` and reopen. Unsupported pragmas, wrong arity and unsupported values return explicit errors.
 
 ### ATTACH
 
@@ -280,7 +290,7 @@ Pragmas are read-only introspection statements that return rows: `PRAGMA table_i
 
 ### Expressions and scalar functions
 
-Bitwise operators work on 64-bit integers; REAL operands truncate, and TEXT/BLOB operands fail (unlike SQLite's implicit numeric conversion). A negative shift count reverses the direction, and counts of 64 or more yield zero or the sign fill. `IS` / `IS NOT` is null-safe value equality with RUSQL's typed values, so `1 IS '1'` is false. `GLOB` is case-sensitive and supports `*`, `?`, `[...]`, `^` negation and `a-z` ranges. `min(a, b, ...)` and `max(a, b, ...)` are scalar when given two or more arguments and aggregates with one; any NULL argument makes the scalar form NULL. `printf`/`format` supports flags `- + space 0 #`, width and precision (including `*`), and conversions `d i u o x X f e E g G s q Q w c %`; unknown conversions are emitted literally and missing arguments act as NULL or 0.
+Bitwise operators work on 64-bit integers; REAL operands truncate, and TEXT/BLOB operands fail (unlike SQLite's implicit numeric conversion). A negative shift count reverses the direction, and counts of 64 or more yield zero or the sign fill. `IS` / `IS NOT` is null-safe value equality with RUSQL's typed values, so `1 IS '1'` is false. `LIKE` compares ASCII letters case-insensitively by default and honors `PRAGMA case_sensitive_like = ON`; `like(pattern, text)` follows the same setting. `GLOB` is case-sensitive and supports `*`, `?`, `[...]`, `^` negation and `a-z` ranges. `min(a, b, ...)` and `max(a, b, ...)` are scalar when given two or more arguments and aggregates with one; any NULL argument makes the scalar form NULL. `printf`/`format` supports flags `- + space 0 #`, width and precision (including `*`), and conversions `d i u o x X f e E g G s q Q w c %`; unknown conversions are emitted literally and missing arguments act as NULL or 0.
 
 ### Date/time and JSON functions
 
@@ -290,7 +300,7 @@ JSON scalar functions parse RFC-8259 and JSON5 text (depth limit 1000), interpre
 
 ### Unsupported syntax
 
-Unsupported syntax returns an error: `INTERSECT DISTINCT` / `EXCEPT DISTINCT`, `VALUES` as a compound arm, DISTINCT ordering outside its select list, JSON `->`/`->>` operators, JSON aggregate/table-valued functions, and PRAGMA setters. This is an independently developed dialect, API and file format.
+Unsupported syntax returns an error: `INTERSECT DISTINCT` / `EXCEPT DISTINCT`, `VALUES` as a compound arm, DISTINCT ordering outside its select list, JSON `->`/`->>` operators, and JSON aggregate/table-valued functions. This is an independently developed dialect, API and file format.
 
 ## Interchange and CLI
 

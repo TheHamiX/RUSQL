@@ -575,6 +575,9 @@ fn handle_command(cmd: &str, db: &mut Database, connection_options: OpenOptions)
 fn print_result(result: QueryResult) {
     match result {
         QueryResult::Select { columns, rows } => {
+            if columns.is_empty() && rows.is_empty() {
+                return;
+            }
             let mut widths: Vec<usize> = columns.iter().map(|c| c.chars().count()).collect();
             let display: Vec<Vec<String>> = rows
                 .iter()

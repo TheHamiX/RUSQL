@@ -5,9 +5,41 @@ use crate::{
     catalog::{Catalog, Table},
     exec,
     params::Bindings,
+    pragma::USER_VERSION_KEY,
     QueryResult, Row, Value,
 };
 use std::collections::{BTreeMap, HashSet};
+
+/// Mirror `PRAGMA user_version` into metadata so WAL/checkpoints retain it.
+pub(crate) fn sync_user_version(
+    catalog: &Catalog,
+    metadata: &mut BTreeMap<String, Vec<u8>>,
+) {
+    if catalog.user_version == 0 {
+        metadata.remove(USER_VERSION_KEY);
+    } else {
+        metadata.insert(
+            USER_VERSION_KEY.into(),
+            catalog.user_version.to_le_bytes().to_vec(),
+        );
+    }
+}
+
+/// Rebuild the catalog's user version from durable metadata after recovery.
+pub(crate) fn load_user_version(
+    catalog: &mut Catalog,
+    metadata: &BTreeMap<String, Vec<u8>>,
+) -> Result<()> {
+    catalog.user_version = match metadata.get(USER_VERSION_KEY) {
+        None => 0,
+        Some(bytes) => {
+            let bytes = <&[u8; 4]>::try_from(bytes.as_slice())
+                .map_err(|_| Error::new(ErrorKind::Corruption, "invalid user_version metadata"))?;
+            i32::from_le_bytes(*bytes)
+        }
+    };
+    Ok(())
+}
 
 /// Mirror catalog triggers into metadata keys so checkpoints recover them.
 pub(crate) fn sync_triggers(
@@ -506,6 +538,7 @@ impl State {
             exec::execute_stmt_bound(&mut self.catalog, stmt, bindings, limits)
         });
         let result = result.map_err(Error::from);
+        sync_user_version(&self.catalog, &mut self.metadata);
         if result.is_err() && !bindings.partial_statement() {
             return Err(result.expect_err("checked error"));
         }
@@ -794,6 +827,7 @@ impl State {
                 }
             }
         }
+        load_user_version(&mut self.catalog, &self.metadata)?;
         self.catalog.autoincrement.clear();
         for (key, value) in &self.metadata {
             if let Some(name) = key.strip_prefix("autoinc:") {
@@ -951,7 +985,7 @@ impl State {
             t.rebuild_indexes()
                 .map_err(|e| Error::new(ErrorKind::Corruption, e.message))?;
         }
-        crate::constraints::validate_catalog(&self.catalog)
+        crate::constraints::validate_local(&self.catalog)
             .map_err(|e| Error::new(ErrorKind::Corruption, e.message))?;
         Ok(())
     }

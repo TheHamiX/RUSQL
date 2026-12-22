@@ -1,10 +1,154 @@
-//! Read-only PRAGMA introspection over a catalog.
+//! PRAGMA introspection and connection-local/persistent setters over a catalog.
 
 use crate::ast::{Expr, ForeignKeyAction, TableConstraint};
 use crate::catalog::Catalog;
 use crate::error::{Error, Result};
+use crate::execution::PragmaSettings;
+use crate::params::Bindings;
 use crate::value::Value;
-use crate::Row;
+use crate::{QueryResult, Row};
+
+pub(crate) const USER_VERSION_KEY: &str = "pragma:user_version";
+
+pub(crate) fn is_session_setter(name: &str) -> bool {
+    matches!(
+        name,
+        "foreign_keys" | "case_sensitive_like" | "busy_timeout" | "journal_mode"
+    )
+}
+
+pub(crate) fn is_setter(name: &str) -> bool {
+    is_session_setter(name) || name == "user_version"
+}
+
+fn empty_select() -> QueryResult {
+    QueryResult::Select {
+        columns: Vec::new(),
+        rows: Vec::new(),
+    }
+}
+
+fn timeout_select(millis: u64) -> QueryResult {
+    QueryResult::Select {
+        columns: vec!["timeout".into()],
+        rows: vec![vec![Value::Integer(
+            millis.min(i64::MAX as u64) as i64
+        )]],
+    }
+}
+
+fn journal_select() -> QueryResult {
+    QueryResult::Select {
+        columns: vec!["journal_mode".into()],
+        rows: vec![vec![Value::Text("wal".into())]],
+    }
+}
+
+fn boolean_value(name: &str, value: &Value) -> Result<bool> {
+    match value {
+        Value::Null => Ok(false),
+        Value::Boolean(flag) => Ok(*flag),
+        Value::Integer(0) => Ok(false),
+        Value::Integer(1) => Ok(true),
+        Value::Text(text) => match text.to_ascii_lowercase().as_str() {
+            "on" | "true" | "yes" | "1" => Ok(true),
+            "off" | "false" | "no" | "0" => Ok(false),
+            _ => Err(Error::new(format!("PRAGMA {name} requires ON or OFF"))),
+        },
+        _ => Err(Error::new(format!("PRAGMA {name} requires ON or OFF"))),
+    }
+}
+
+fn timeout_value(value: &Value) -> Result<u64> {
+    let invalid = || {
+        Error::new(
+            "PRAGMA busy_timeout requires a non-negative integer number of milliseconds",
+        )
+    };
+    match value {
+        Value::Integer(value) if *value >= 0 => Ok(*value as u64),
+        Value::Text(text)
+            if !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()) =>
+        {
+            text.parse().map_err(|_| invalid())
+        }
+        _ => Err(invalid()),
+    }
+}
+
+fn user_version_value(value: &Value) -> Result<i32> {
+    let invalid = || Error::new("PRAGMA user_version requires a 32-bit signed integer");
+    match value {
+        Value::Null => Ok(0),
+        Value::Integer(value) => i32::try_from(*value).map_err(|_| invalid()),
+        Value::Text(text) => text.trim().parse::<i32>().map_err(|_| invalid()),
+        _ => Err(invalid()),
+    }
+}
+
+fn journal_mode_value(value: &Value) -> Result<&'static str> {
+    match value {
+        Value::Null => Ok("wal"),
+        Value::Text(mode) if mode.eq_ignore_ascii_case("wal") => Ok("wal"),
+        other => Err(Error::new(format!(
+            "unsupported journal_mode: {} (only wal is supported)",
+            other.to_display()
+        ))),
+    }
+}
+
+/// Validate and apply a connection-local PRAGMA setter.
+pub(crate) fn set_session(
+    name: &str,
+    arg: Option<&Value>,
+    settings: &mut PragmaSettings,
+) -> Result<QueryResult> {
+    let value = arg.ok_or_else(|| Error::new(format!("PRAGMA {name} requires a value")))?;
+    match name {
+        "foreign_keys" => {
+            settings.foreign_keys = boolean_value(name, value)?;
+            Ok(empty_select())
+        }
+        "case_sensitive_like" => {
+            settings.case_sensitive_like = boolean_value(name, value)?;
+            Ok(empty_select())
+        }
+        "busy_timeout" => {
+            if !matches!(value, Value::Null) {
+                settings.busy_timeout_ms = timeout_value(value)?;
+            }
+            Ok(timeout_select(settings.busy_timeout_ms))
+        }
+        "journal_mode" => {
+            journal_mode_value(value)?;
+            Ok(journal_select())
+        }
+        _ => Err(Error::new(format!("unsupported pragma: {name}"))),
+    }
+}
+
+/// Apply a PRAGMA setter in the shared statement executor.
+pub(crate) fn set(
+    cat: &mut Catalog,
+    name: &str,
+    arg: Option<&Value>,
+    bindings: &Bindings<'_>,
+) -> Result<QueryResult> {
+    let value = arg.ok_or_else(|| Error::new(format!("PRAGMA {name} requires a value")))?;
+    if is_session_setter(name) {
+        let mut settings = bindings.pragma_settings();
+        let result = set_session(name, Some(value), &mut settings)?;
+        bindings.set_foreign_keys(settings.foreign_keys);
+        bindings.set_case_sensitive_like(settings.case_sensitive_like);
+        bindings.set_busy_timeout_ms(settings.busy_timeout_ms);
+        return Ok(result);
+    }
+    if name == "user_version" {
+        cat.user_version = user_version_value(value)?;
+        return Ok(empty_select());
+    }
+    Err(Error::new(format!("unsupported pragma: {name}")))
+}
 
 fn table_argument<'a>(name: &str, arg: Option<&'a Value>) -> Result<&'a str> {
     match arg {
@@ -106,8 +250,26 @@ pub(crate) fn schema(name: &str, arg: Option<&Value>) -> Result<Vec<String>> {
         }
         "integrity_check" => &["integrity_check"],
         "foreign_keys" => {
-            no_argument(name, arg)?;
-            &["foreign_keys"]
+            if arg.is_some() {
+                &[]
+            } else {
+                &["foreign_keys"]
+            }
+        }
+        "case_sensitive_like" => {
+            if arg.is_some() {
+                &[]
+            } else {
+                &["case_sensitive_like"]
+            }
+        }
+        "busy_timeout" => &["timeout"],
+        "user_version" => {
+            if arg.is_some() {
+                &[]
+            } else {
+                &["user_version"]
+            }
         }
         "database_list" => {
             no_argument(name, arg)?;
@@ -117,10 +279,7 @@ pub(crate) fn schema(name: &str, arg: Option<&Value>) -> Result<Vec<String>> {
             no_argument(name, arg)?;
             &["encoding"]
         }
-        "journal_mode" => {
-            no_argument(name, arg)?;
-            &["journal_mode"]
-        }
+        "journal_mode" => &["journal_mode"],
         "page_size" => {
             no_argument(name, arg)?;
             &["page_size"]
@@ -140,8 +299,19 @@ pub(crate) fn rows(
     cat: &Catalog,
     name: &str,
     arg: Option<&Value>,
+    settings: PragmaSettings,
 ) -> Result<(Vec<String>, Vec<Row>)> {
     let columns = schema(name, arg)?;
+    if arg.is_some() && is_setter(name) {
+        let rows = match name {
+            "busy_timeout" => vec![vec![Value::Integer(
+                settings.busy_timeout_ms.min(i64::MAX as u64) as i64,
+            )]],
+            "journal_mode" => vec![vec![Value::Text("wal".into())]],
+            _ => Vec::new(),
+        };
+        return Ok((columns, rows));
+    }
     let rows = match name {
         "table_info" => {
             let table = table_argument(name, arg)?;
@@ -314,7 +484,12 @@ pub(crate) fn rows(
             rows
         }
         "integrity_check" => vec![vec![Value::Text("ok".into())]],
-        "foreign_keys" => vec![vec![Value::Integer(1)]],
+        "foreign_keys" => vec![vec![Value::Integer(i64::from(settings.foreign_keys))]],
+        "case_sensitive_like" => vec![vec![Value::Integer(i64::from(settings.case_sensitive_like))]],
+        "busy_timeout" => vec![vec![Value::Integer(
+            settings.busy_timeout_ms.min(i64::MAX as u64) as i64,
+        )]],
+        "user_version" => vec![vec![Value::Integer(i64::from(cat.user_version))]],
         "database_list" => vec![vec![
             Value::Integer(0),
             Value::Text("main".into()),

@@ -58,12 +58,17 @@ apply when the envelope remains identifiable.
 for catalogs without collations, expression keys or partial indexes. New
 features extend that plain record stream compatibly: `COL` accepts optional
 trailing AUTOINCREMENT and `COLLATE` fields, expression/partial index records
-use `IDX2`, and a catalog using those features starts with a `FORMAT` record
-carrying version 2 after `RUSQL`. Older plain `RUSQL` files without `FORMAT`
-remain readable and load as version 1; `FORMAT` versions other than 1 or 2 are
-rejected.
-`from_storage_string` accepts both envelope and plain forms and verifies
-envelopes before parsing catalog records. `max_storage_bytes` bounds physical file bytes, including
+use `IDX2`, a nonzero `PRAGMA user_version` emits an optional top-level
+`USER_VERSION` record, and a catalog using the format-2 features starts with a
+`FORMAT` record carrying version 2 after `RUSQL`. Older plain `RUSQL` files
+without `FORMAT` remain readable and load as version 1; `FORMAT` versions other
+than 1 or 2 are rejected. `USER_VERSION` is parsed as a 32-bit signed integer;
+malformed, duplicate or nested records fail explicitly. `from_storage_string`
+accepts both envelope and plain forms and verifies envelopes before parsing
+catalog records. Loading validates local/unique/CHECK constraints and rebuilds
+indexes; cross-table foreign-key row links are checked by connection
+mutations/commits while `PRAGMA foreign_keys` is `ON`, so a database written
+with enforcement `OFF` remains reopenable. `max_storage_bytes` bounds physical file bytes, including
 envelope metadata. A legacy file near that limit may need a larger limit after
 its first successful save. The catalog and snapshot payload are still
 materialized in memory; this format does not introduce an on-disk B-tree.
@@ -103,7 +108,9 @@ a published redo decision and is therefore also rejected. The legacy infallible
 `try_table_names` and `try_schema_text` check connection health.
 
 Opening a writable database performs recovery under its exclusive lock before
-loading. Recovery validates both the journal envelope and catalog constraints.
+loading. Recovery validates both the journal envelope and local catalog
+constraints; foreign-key row links are checked when connection mutations or
+commits run with `PRAGMA foreign_keys = ON`.
 An incomplete or corrupt journal is retained and opening fails without
 replacing the main file. A valid next-generation journal restores a missing,
 truncated or corrupt main file. A matching journal is only cleaned up; a stale

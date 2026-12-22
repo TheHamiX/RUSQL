@@ -156,6 +156,9 @@ fn describe(error: rusql::v2::Error) -> String {
 fn print_result(result: QueryResult) {
     match result {
         QueryResult::Select { columns, rows } => {
+            if columns.is_empty() && rows.is_empty() {
+                return;
+            }
             println!("{}", columns.join("\t"));
             for row in &rows {
                 println!(

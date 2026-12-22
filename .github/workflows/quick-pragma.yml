@@ -1,0 +1,24 @@
+name: quick PRAGMA check
+on:
+  push:
+permissions:
+  contents: write
+jobs:
+  quick:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - run: cargo fmt --all
+      - run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if ! git diff --cached --quiet; then
+            git commit -m "style: format PRAGMA setters"
+            git push
+          fi
+      - run: cargo check --all-targets --message-format short
+      - run: cargo test --test pragmas --test step3 --test step6 -- --nocapture

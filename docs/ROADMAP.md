@@ -56,17 +56,18 @@ triggers on views in the memory, v2 and disk engines.
 
 Delivered after 0.5.0 (unreleased): GROUPS and EXCLUDE window frames, FILTER
 on aggregates and aggregate window functions, seven date/time scalar functions,
-and text JSON scalar functions with a private RUSQL JSONB envelope.
+text JSON scalar functions with a private RUSQL JSONB envelope, and PRAGMA
+setters for connection-local `foreign_keys`, `case_sensitive_like`,
+`busy_timeout`, fixed `journal_mode` and transactional persisted `user_version`.
 
 RUSQL still writes only its own file format and dialect; remaining catch-up is
 behavioral parity, not byte compatibility. Known SQLite gaps that still need
 work: `WITHOUT ROWID` tables, remaining built-in window functions
 (`percent_rank`, `cume_dist`, `ntile`, `lag`, `lead`, `first_value`,
 `last_value`, `nth_value`), JSON `->`/`->>` operators, aggregate/table-valued
-JSON functions, SQLite-native JSONB bytes, timezone-aware `localtime`, PRAGMA
-setters, `WITHOUT ROWID`/virtual-table
-import, interactive CLI mode, CLI `.schema`/`.dump` pattern filters and writing
-SQLite files.
+JSON functions, SQLite-native JSONB bytes, timezone-aware `localtime`,
+`WITHOUT ROWID`/virtual-table import, interactive CLI mode, CLI `.schema`/`.dump`
+pattern filters and writing SQLite files.
 Further releases may also select persisted planner statistics, full index
 tombstone cleanup or stronger platform/hardware durability certification.
 The additive v2 profile below supplies immutable committed snapshot readers and

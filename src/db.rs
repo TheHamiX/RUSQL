@@ -170,17 +170,7 @@ use crate::statement_cache::StatementCache;
 use crate::{CancellationToken, ExecutionLimits, PreparedStatement, QueryLimits, Value};
 
 fn is_read_query(statement: &Statement) -> bool {
-    match statement {
-        Statement::Select(_)
-        | Statement::CompoundSelect(_)
-        | Statement::Values { .. }
-        | Statement::Pragma { .. } => true,
-        Statement::Derived(query) => is_read_query(query),
-        Statement::With { ctes, body } | Statement::WithRecursive { ctes, body } => {
-            ctes.iter().all(|cte| is_read_query(&cte.query)) && is_read_query(body)
-        }
-        _ => false,
-    }
+    crate::query::is_read(statement)
 }
 
 pub struct Database {
@@ -191,6 +181,8 @@ pub struct Database {
     cancellation: CancellationToken,
     read_only: bool,
     busy_timeout: Duration,
+    foreign_keys: bool,
+    case_sensitive_like: bool,
     poisoned: Cell<bool>,
     lock: Option<std::fs::File>,
     path: Option<PathBuf>,
@@ -221,6 +213,8 @@ impl Database {
             cancellation: CancellationToken::new(),
             read_only: false,
             busy_timeout: Duration::ZERO,
+            foreign_keys: true,
+            case_sensitive_like: false,
             poisoned: Cell::new(false),
             lock: None,
             path: None,
@@ -288,6 +282,8 @@ impl Database {
             cancellation: CancellationToken::new(),
             read_only: options.read_only,
             busy_timeout: options.busy_timeout,
+            foreign_keys: true,
+            case_sensitive_like: false,
             poisoned: Cell::new(false),
             lock: Some(lock),
             path: Some(target),
@@ -340,6 +336,33 @@ impl Database {
 
     pub fn cancellation_token(&self) -> CancellationToken {
         self.cancellation.clone()
+    }
+
+    fn pragma_settings(&self) -> crate::execution::PragmaSettings {
+        crate::execution::PragmaSettings {
+            foreign_keys: self.foreign_keys,
+            case_sensitive_like: self.case_sensitive_like,
+            busy_timeout_ms: self.busy_timeout.as_millis().min(u64::MAX as u128) as u64,
+        }
+    }
+
+    fn apply_pragma_settings(&mut self, settings: crate::execution::PragmaSettings) {
+        self.foreign_keys = settings.foreign_keys;
+        self.case_sensitive_like = settings.case_sensitive_like;
+        self.busy_timeout = Duration::from_millis(settings.busy_timeout_ms);
+    }
+
+    fn session_pragma(&mut self, statement: &Statement) -> Result<Option<QueryResult>> {
+        if let Statement::Pragma { name, argument } = statement {
+            if argument.is_some() && crate::pragma::is_session_setter(name) {
+                let mut settings = self.pragma_settings();
+                let result =
+                    crate::pragma::set_session(name, argument.as_ref(), &mut settings)?;
+                self.apply_pragma_settings(settings);
+                return Ok(Some(result));
+            }
+        }
+        Ok(None)
     }
 
     /// Parse and validate an entire CSV import before publishing one INSERT.
@@ -446,6 +469,7 @@ impl Database {
             values.to_vec(),
             self.query_limits,
             control,
+            self.pragma_settings(),
         )
     }
 
@@ -556,11 +580,16 @@ impl Database {
         let mut staged = self.tx.as_ref().unwrap_or(&self.catalog).clone();
         let mut results = Vec::with_capacity(statements.len());
         for statement in statements {
+            if let Some(result) = self.session_pragma(&statement)? {
+                results.push(result);
+                continue;
+            }
             let mut control = crate::execution::ExecutionControl::new(
                 self.execution_limits,
                 self.cancellation.clone(),
             );
             control.defer_constraints = true;
+            control.set_pragmas(self.pragma_settings());
             let empty = Bindings::empty();
             let bindings = Bindings::Controlled {
                 bindings: &empty,
@@ -578,6 +607,7 @@ impl Database {
             self.execution_limits,
             self.cancellation.clone(),
         );
+        final_control.set_pragmas(self.pragma_settings());
         let empty = Bindings::empty();
         let final_bindings = Bindings::Controlled {
             bindings: &empty,
@@ -698,10 +728,14 @@ impl Database {
     }
     fn execute_bound(&mut self, stmt: &Statement, bindings: &Bindings<'_>) -> Result<QueryResult> {
         self.ensure_healthy()?;
+        if let Some(result) = self.session_pragma(stmt)? {
+            return Ok(result);
+        }
         let control = crate::execution::ExecutionControl::new(
             self.execution_limits,
             self.cancellation.clone(),
         );
+        control.set_pragmas(self.pragma_settings());
         let controlled = Bindings::Controlled {
             bindings,
             control: &control,

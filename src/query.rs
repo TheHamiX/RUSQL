@@ -250,10 +250,10 @@ pub(crate) fn contains_subquery(statement: &Statement) -> bool {
 
 pub(crate) fn is_read(statement: &Statement) -> bool {
     match statement {
-        Statement::Select(_)
-        | Statement::CompoundSelect(_)
-        | Statement::Values { .. }
-        | Statement::Pragma { .. } => true,
+        Statement::Select(_) | Statement::CompoundSelect(_) | Statement::Values { .. } => true,
+        Statement::Pragma { name, argument } => {
+            argument.is_none() || !crate::pragma::is_setter(name)
+        }
         Statement::Derived(query) => is_read(query),
         Statement::With { ctes, body } | Statement::WithRecursive { ctes, body } => {
             ctes.iter().all(|cte| is_read(&cte.query)) && is_read(body)
@@ -723,7 +723,12 @@ fn run(statement: &Statement, bindings: &Bindings<'_>) -> Result<QueryResult> {
             offset,
         } => exec::values_rows(rows, order_by, limit, offset, bindings),
         Statement::Pragma { name, argument } => {
-            let (columns, rows) = crate::pragma::rows(context.catalog, name, argument.as_ref())?;
+            let (columns, rows) = crate::pragma::rows(
+                context.catalog,
+                name,
+                argument.as_ref(),
+                bindings.pragma_settings(),
+            )?;
             Ok(QueryResult::Select { columns, rows })
         }
         Statement::With { ctes, body } | Statement::WithRecursive { ctes, body } => {

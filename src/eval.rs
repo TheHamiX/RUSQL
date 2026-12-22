@@ -2131,6 +2131,7 @@ fn like_match(text: &str, pattern: &str, bindings: &Bindings<'_>) -> Result<bool
         .ok_or_else(|| Error::new("execution work limit exceeded"))?;
     bindings.step(work)?;
     let t: Vec<char> = text.chars().collect();
+    let case_sensitive = bindings.case_sensitive_like();
     let mut dp = vec![false; t.len() + 1];
     dp[0] = true;
     for character in pattern.chars() {
@@ -2142,7 +2143,14 @@ fn like_match(text: &str, pattern: &str, bindings: &Bindings<'_>) -> Result<bool
             dp[j] = match character {
                 '%' => dp[j] || dp[j - 1],
                 '_' => diagonal,
-                c => diagonal && t[j - 1] == c,
+                c => {
+                    diagonal
+                        && if case_sensitive {
+                            t[j - 1] == c
+                        } else {
+                            t[j - 1].eq_ignore_ascii_case(&c)
+                        }
+                }
             };
             diagonal = previous;
         }

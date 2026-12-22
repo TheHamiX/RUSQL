@@ -88,6 +88,7 @@ impl Database {
             self.options.execution_limits,
             self.options.cancellation.clone(),
         );
+        control.set_pragmas(self.pragmas);
         control.step(0)?;
         let own = self.tx.is_none();
         let mut saved = None;

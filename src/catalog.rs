@@ -83,6 +83,8 @@ pub struct Catalog {
     pub autoincrement: BTreeMap<String, i64>,
     /// Connection-local temporary tables and their metadata; never serialized.
     pub temp: TempCatalog,
+    /// User version stored by `PRAGMA user_version`.
+    pub user_version: i32,
     /// Named read-only views, stored as rendered query text.
     pub views: BTreeMap<String, ViewDef>,
     /// Row triggers keyed by lower-case name.
@@ -813,6 +815,9 @@ impl Catalog {
         if format2 {
             s.push_str("FORMAT\t2\n");
         }
+        if self.user_version != 0 {
+            s.push_str(&format!("USER_VERSION\t{}\n", self.user_version));
+        }
         for t in self.tables.values() {
             s.push_str(&format!("TABLE\t{}\n", encode_name(&t.name)));
             for c in &t.columns {
@@ -924,6 +929,7 @@ impl Catalog {
         }
         let mut cat = Catalog::default();
         let mut current: Option<Table> = None;
+        let mut user_version_seen = false;
         // One reusable field buffer keeps loading free of a heap allocation
         // per record.
         let mut parts: Vec<&str> = Vec::new();
@@ -945,6 +951,15 @@ impl Catalog {
                     if version == 0 || version > 2 {
                         return Err(Error::new("unsupported catalog format version"));
                     }
+                }
+                "USER_VERSION" => {
+                    if current.is_some() || parts.len() != 2 || user_version_seen {
+                        return Err(invalid());
+                    }
+                    cat.user_version = parts[1]
+                        .parse()
+                        .map_err(|_| Error::new("invalid catalog user_version"))?;
+                    user_version_seen = true;
                 }
                 "TABLE" => {
                     if current.is_some() || parts.len() != 2 {
@@ -1260,7 +1275,7 @@ impl Catalog {
             return Err(Error::new("unexpected end of database file"));
         }
         cat.validate_trigger_targets()?;
-        crate::constraints::validate_catalog(&cat)?;
+        crate::constraints::validate_local(&cat)?;
         Ok(cat)
     }
 

@@ -188,6 +188,7 @@ pub struct MemorySnapshot {
     page_error: Option<Error>,
     pin: Arc<Pin>,
     options: Options,
+    pragmas: crate::execution::PragmaSettings,
 }
 impl crate::query::cursor::CatalogSource for MemorySnapshot {
     fn catalog(&self) -> &crate::catalog::Catalog {
@@ -305,7 +306,15 @@ impl MemorySnapshot {
         }
         statements
             .iter()
-            .map(|s| read(&self.state.catalog, s, &Bindings::empty(), &self.options))
+            .map(|s| {
+                read(
+                    &self.state.catalog,
+                    s,
+                    &Bindings::empty(),
+                    &self.options,
+                    self.pragmas,
+                )
+            })
             .collect()
     }
     pub fn execute_prepared(
@@ -320,6 +329,7 @@ impl MemorySnapshot {
             &prepared.inner.statement,
             &bindings,
             &self.options,
+            self.pragmas,
         )
     }
 }
@@ -335,6 +345,7 @@ pub struct MemoryDatabase {
     shared: Arc<Shared>,
     tx: Option<Transaction>,
     temp: crate::catalog::TempCatalog,
+    pragmas: crate::execution::PragmaSettings,
     statement_cache: StatementCache,
 }
 impl Default for MemoryDatabase {
@@ -376,11 +387,13 @@ fn read(
     stmt: &Statement,
     bindings: &Bindings<'_>,
     options: &Options,
+    pragmas: crate::execution::PragmaSettings,
 ) -> Result<QueryResult> {
     let control = crate::execution::ExecutionControl::new(
         options.execution_limits,
         options.cancellation.clone(),
     );
+    control.set_pragmas(pragmas);
     let controlled = Bindings::Controlled {
         bindings,
         control: &control,
@@ -452,6 +465,7 @@ impl MemoryDatabase {
             }),
             tx: None,
             temp: crate::catalog::TempCatalog::default(),
+            pragmas: crate::execution::PragmaSettings::default(),
             statement_cache: StatementCache::default(),
         }
     }
@@ -512,6 +526,7 @@ impl MemoryDatabase {
             shared: self.shared.clone(),
             tx: None,
             temp: crate::catalog::TempCatalog::default(),
+            pragmas: crate::execution::PragmaSettings::default(),
             statement_cache: StatementCache::default(),
         }
     }
@@ -581,6 +596,7 @@ impl MemoryDatabase {
                 },
             );
         }
+        write_batch::sync_user_version(&state.catalog, &mut state.metadata);
         // Preflight the complete import before creating the destination.
         codec::encode(
             &WriteBatch::between(&State::default(), &state),
@@ -604,7 +620,11 @@ impl MemoryDatabase {
         db.begin()?;
         db.admit_write()?;
         db.tx.as_mut().expect("active transaction").staged = Some(state);
-        db.commit()?;
+        let foreign_keys = db.pragmas.foreign_keys;
+        db.pragmas.foreign_keys = false;
+        let committed = db.commit();
+        db.pragmas.foreign_keys = foreign_keys;
+        committed?;
         Ok(db)
     }
     /// Export a committed SQL catalog to a new legacy-format file. v2-only
@@ -617,7 +637,12 @@ impl MemoryDatabase {
             ));
         }
         let snapshot = self.snapshot()?;
-        if !snapshot.state.metadata.is_empty() {
+        if snapshot
+            .state
+            .metadata
+            .keys()
+            .any(|key| key != crate::pragma::USER_VERSION_KEY)
+        {
             return Err(Error::new(
                 ErrorKind::Sql,
                 "legacy export cannot represent v2 metadata",
@@ -683,6 +708,7 @@ impl MemoryDatabase {
                 shared: Arc::downgrade(&self.shared),
             }),
             options: self.shared.options.clone(),
+            pragmas: self.pragmas,
         })
     }
     pub fn begin(&mut self) -> Result<()> {
@@ -1217,11 +1243,22 @@ impl MemoryDatabase {
         self.execute_bound(&stmt, &Bindings::empty())
     }
     fn execute_bound(&mut self, stmt: &Statement, bindings: &Bindings<'_>) -> Result<QueryResult> {
+        if let Statement::Pragma { name, argument } = stmt {
+            if argument.is_some() && crate::pragma::is_session_setter(name) {
+                return crate::pragma::set_session(
+                    name,
+                    argument.as_ref(),
+                    &mut self.pragmas,
+                )
+                .map_err(Error::from);
+            }
+        }
         let mut control = crate::execution::ExecutionControl::new(
             self.shared.options.execution_limits,
             self.shared.options.cancellation.clone(),
         );
         control.defer_constraints = bindings.defer_constraints();
+        control.set_pragmas(self.pragmas);
         let controlled = Bindings::Controlled {
             bindings,
             control: &control,
@@ -1258,24 +1295,43 @@ impl MemoryDatabase {
                 if let Some(tx) = &self.tx {
                     let state = tx.staged.as_ref().unwrap_or(&tx.base.state);
                     if !state.catalog.temp.is_empty() || self.temp.is_empty() {
-                        read(&state.catalog, stmt, bindings, &self.shared.options)
+                        read(
+                            &state.catalog,
+                            stmt,
+                            bindings,
+                            &self.shared.options,
+                            self.pragmas,
+                        )
                     } else {
                         let mut catalog = state.catalog.clone();
                         catalog.temp = self.temp.clone();
-                        read(&catalog, stmt, bindings, &self.shared.options)
+                        read(
+                            &catalog,
+                            stmt,
+                            bindings,
+                            &self.shared.options,
+                            self.pragmas,
+                        )
                     }
                 } else {
                     let snapshot = self.snapshot()?;
                     if snapshot.state.catalog.temp.is_empty() && !self.temp.is_empty() {
                         let mut catalog = snapshot.state.catalog.clone();
                         catalog.temp = self.temp.clone();
-                        read(&catalog, stmt, bindings, &self.shared.options)
+                        read(
+                            &catalog,
+                            stmt,
+                            bindings,
+                            &self.shared.options,
+                            self.pragmas,
+                        )
                     } else {
                         read(
                             &snapshot.state.catalog,
                             stmt,
                             bindings,
                             &self.shared.options,
+                            self.pragmas,
                         )
                     }
                 }
@@ -1331,6 +1387,7 @@ impl MemoryDatabase {
             self.shared.options.execution_limits,
             self.shared.options.cancellation.clone(),
         );
+        control.set_pragmas(self.pragmas);
         let empty = Bindings::empty();
         let bindings = Bindings::Controlled {
             bindings: &empty,
@@ -1380,6 +1437,7 @@ impl MemoryDatabase {
                     self.shared.options.cancellation.clone(),
                 );
                 control.defer_constraints = true;
+                control.set_pragmas(self.pragmas);
                 let empty = Bindings::empty();
                 let bindings = Bindings::Controlled {
                     bindings: &empty,

@@ -241,6 +241,45 @@ impl<'a> Bindings<'a> {
             _ => crate::CancellationToken::new(),
         }
     }
+    pub(crate) fn pragma_settings(&self) -> crate::execution::PragmaSettings {
+        if let Some(control) = self.control() {
+            return control.pragmas();
+        }
+        match self {
+            Self::Query { bindings, .. }
+            | Self::Disk { bindings, .. }
+            | Self::DiskGroup { bindings, .. }
+            | Self::Resident { bindings } => bindings.pragma_settings(),
+            _ => crate::execution::PragmaSettings::default(),
+        }
+    }
+    pub(crate) fn foreign_keys(&self) -> bool {
+        self.pragma_settings().foreign_keys
+    }
+    pub(crate) fn case_sensitive_like(&self) -> bool {
+        self.pragma_settings().case_sensitive_like
+    }
+    pub(crate) fn set_foreign_keys(&self, value: bool) {
+        if let Some(control) = self.control() {
+            let mut settings = control.pragmas();
+            settings.foreign_keys = value;
+            control.set_pragmas(settings);
+        }
+    }
+    pub(crate) fn set_case_sensitive_like(&self, value: bool) {
+        if let Some(control) = self.control() {
+            let mut settings = control.pragmas();
+            settings.case_sensitive_like = value;
+            control.set_pragmas(settings);
+        }
+    }
+    pub(crate) fn set_busy_timeout_ms(&self, value: u64) {
+        if let Some(control) = self.control() {
+            let mut settings = control.pragmas();
+            settings.busy_timeout_ms = value;
+            control.set_pragmas(settings);
+        }
+    }
 }
 pub(crate) fn preflight_expr(expr: &Expr, bindings: &Bindings<'_>) -> Result<()> {
     preflight_nodes(vec![(Node::Expr(expr), 1)], bindings)

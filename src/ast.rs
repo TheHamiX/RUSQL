@@ -38,7 +38,7 @@ pub enum Statement {
         name: String,
         if_exists: bool,
     },
-    /// Read-only introspection statement such as `PRAGMA table_info(t)`.
+    /// Introspection or setter statement such as `PRAGMA table_info(t)` or `PRAGMA foreign_keys = OFF`.
     Pragma {
         name: String,
         argument: Option<Value>,

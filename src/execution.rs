@@ -45,9 +45,28 @@ impl Default for ExecutionLimits {
     }
 }
 
+/// Connection-local PRAGMA settings threaded through execution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PragmaSettings {
+    pub foreign_keys: bool,
+    pub case_sensitive_like: bool,
+    pub busy_timeout_ms: u64,
+}
+
+impl Default for PragmaSettings {
+    fn default() -> Self {
+        Self {
+            foreign_keys: true,
+            case_sensitive_like: false,
+            busy_timeout_ms: 0,
+        }
+    }
+}
+
 pub(crate) struct ExecutionControl {
     pub(crate) limits: ExecutionLimits,
     pub(crate) defer_constraints: bool,
+    pragmas: Cell<PragmaSettings>,
     token: CancellationToken,
     remaining: Cell<u64>,
     partial_statement: Cell<bool>,
@@ -62,11 +81,18 @@ impl ExecutionControl {
         Self {
             limits,
             defer_constraints: false,
+            pragmas: Cell::new(PragmaSettings::default()),
             token,
             remaining: Cell::new(limits.max_work_steps),
             partial_statement: Cell::new(false),
             rollback_transaction: Cell::new(false),
         }
+    }
+    pub(crate) fn pragmas(&self) -> PragmaSettings {
+        self.pragmas.get()
+    }
+    pub(crate) fn set_pragmas(&self, pragmas: PragmaSettings) {
+        self.pragmas.set(pragmas);
     }
     pub(crate) fn flag_partial_statement(&self) {
         self.partial_statement.set(true);

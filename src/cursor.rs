@@ -69,7 +69,9 @@ impl QueryCursor {
         values: Vec<Value>,
         limits: QueryLimits,
         control: ExecutionControl,
+        pragmas: crate::execution::PragmaSettings,
     ) -> Result<Self> {
+        control.set_pragmas(pragmas);
         let positional = Bindings::positional(&prepared.inner.parameters, &values)?;
         let bindings = Bindings::Controlled {
             bindings: &positional,
@@ -259,17 +261,7 @@ impl Iterator for QueryCursor {
 impl FusedIterator for QueryCursor {}
 
 fn read_query(statement: &Statement) -> bool {
-    match statement {
-        Statement::Select(_)
-        | Statement::CompoundSelect(_)
-        | Statement::Values { .. }
-        | Statement::Pragma { .. } => true,
-        Statement::Derived(query) => read_query(query),
-        Statement::With { ctes, body } | Statement::WithRecursive { ctes, body } => {
-            ctes.iter().all(|cte| read_query(&cte.query)) && read_query(body)
-        }
-        _ => false,
-    }
+    crate::query::is_read(statement)
 }
 fn row_bytes(row: &Row) -> usize {
     row.iter()

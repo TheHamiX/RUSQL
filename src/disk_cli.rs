@@ -49,6 +49,8 @@ files); --export DEST writes an exact portable snapshot; --vacuum DEST
 writes a compacted fresh database with dead pages removed.
 Output flags: -header | -noheader, -list | -tabs | -csv, -separator S,
 -nullvalue TEXT, -cmd COMMAND (run before input).
+PRAGMA setters: foreign_keys=ON|OFF, case_sensitive_like=ON|OFF,
+busy_timeout=MS, user_version=N, journal_mode=WAL.
 Scripts accept sqlite3-style dot commands: .tables .schema .indexes
 .databases .mode .headers .footer .separator .nullvalue .read .import
 .dump .quit .help.
@@ -330,10 +332,8 @@ pub fn run() -> Result<(), String> {
 
 fn is_read(statement: &Statement) -> bool {
     match statement {
-        Statement::Select(_)
-        | Statement::CompoundSelect(_)
-        | Statement::Values { .. }
-        | Statement::Pragma { .. } => true,
+        Statement::Select(_) | Statement::CompoundSelect(_) | Statement::Values { .. } => true,
+        Statement::Pragma { .. } => false,
         Statement::Derived(query) => is_read(query),
         Statement::With { ctes, body } | Statement::WithRecursive { ctes, body } => {
             ctes.iter().all(|c| is_read(&c.query)) && is_read(body)
@@ -672,8 +672,32 @@ impl Shell {
                     QueryResult::Command { tag, affected } => {
                         writeln!(self.output, "{tag} {affected}").map_err(|e| e.to_string())?
                     }
-                    QueryResult::Select { .. } => {
-                        return Err("read statement was not routed to streaming output".into())
+                    QueryResult::Select { columns, rows } => {
+                        if columns.is_empty() && rows.is_empty() {
+                            continue;
+                        }
+                        if matches!(self.format.mode, Mode::Column) {
+                            self.format
+                                .write_column(&mut self.output, &columns, &rows)
+                                .map_err(|e| e.to_string())?;
+                            if self.format.footer {
+                                writeln!(self.output, "({} rows)", rows.len())
+                                    .map_err(|e| e.to_string())?;
+                            }
+                        } else {
+                            self.format
+                                .write_header(&mut self.output, &columns)
+                                .map_err(|e| e.to_string())?;
+                            for row in &rows {
+                                self.format
+                                    .write_row(&mut self.output, row)
+                                    .map_err(|e| e.to_string())?;
+                            }
+                            if self.format.footer && matches!(self.format.mode, Mode::List) {
+                                writeln!(self.output, "({} rows)", rows.len())
+                                    .map_err(|e| e.to_string())?;
+                            }
+                        }
                     }
                 }
             }

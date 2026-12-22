@@ -130,6 +130,7 @@ pub struct Snapshot {
     pages: DiskSnapshot,
     options: Options,
     spill: Config,
+    pragmas: crate::execution::PragmaSettings,
 }
 impl Snapshot {
     pub fn resident_row_count(&self) -> usize {
@@ -188,6 +189,7 @@ impl Snapshot {
             self.options.execution_limits,
             self.options.cancellation.clone(),
         );
+        control.set_pragmas(self.pragmas);
         let empty = Bindings::empty();
         let bindings = Bindings::Controlled {
             bindings: &empty,
@@ -251,6 +253,7 @@ impl Snapshot {
             self.options.execution_limits,
             self.options.cancellation.clone(),
         );
+        control.set_pragmas(self.pragmas);
         control.step(0)?;
         let bindings = Bindings::Controlled {
             bindings: values,
@@ -301,6 +304,7 @@ impl Snapshot {
             self.options.execution_limits,
             self.options.cancellation.clone(),
         );
+        control.set_pragmas(self.pragmas);
         control.step(0)?;
         let bindings = Bindings::Controlled {
             bindings: values,
@@ -677,6 +681,7 @@ pub struct Database {
     shared: Arc<Mutex<Shared>>,
     tx: Option<Transaction>,
     temp: crate::catalog::TempCatalog,
+    pragmas: crate::execution::PragmaSettings,
     options: Options,
     spill: Config,
     connection: u64,
@@ -710,6 +715,7 @@ impl Database {
             })),
             tx: None,
             temp: crate::catalog::TempCatalog::default(),
+            pragmas: crate::execution::PragmaSettings::default(),
             options,
             spill: Config::default(),
             connection: 1,
@@ -877,6 +883,7 @@ impl Database {
             self.options.execution_limits,
             self.options.cancellation.clone(),
         );
+        entry_control.set_pragmas(self.pragmas);
         entry_control.step(0)?;
         let own = self.tx.is_none();
         if own {
@@ -904,6 +911,7 @@ impl Database {
                 self.options.execution_limits,
                 self.options.cancellation.clone(),
             );
+            control.set_pragmas(self.pragmas);
             let mut count = 0;
             for source in rows {
                 control.step(1)?;
@@ -966,6 +974,7 @@ impl Database {
             shared: self.shared.clone(),
             tx: None,
             temp: crate::catalog::TempCatalog::default(),
+            pragmas: crate::execution::PragmaSettings::default(),
             options: self.options.clone(),
             spill: self.spill,
             connection: g.next_connection,
@@ -997,6 +1006,7 @@ impl Database {
             pages,
             options,
             spill,
+            pragmas: crate::execution::PragmaSettings::default(),
         })
     }
     pub fn snapshot(&self) -> Result<Snapshot> {
@@ -1006,13 +1016,15 @@ impl Database {
                 pages: tx.rows.snapshot(),
                 options: self.options.clone(),
                 spill: self.spill,
+                pragmas: self.pragmas,
             });
         }
         let g = self
             .shared
             .lock()
             .map_err(|_| Error::new(ErrorKind::Sql, "coordinator poisoned"))?;
-        let snapshot = Self::load(g.store.snapshot(), self.options.clone(), self.spill)?;
+        let mut snapshot = Self::load(g.store.snapshot(), self.options.clone(), self.spill)?;
+        snapshot.pragmas = self.pragmas;
         if self.temp.is_empty() {
             return Ok(snapshot);
         }
@@ -1023,6 +1035,7 @@ impl Database {
             pages: snapshot.pages,
             options: snapshot.options,
             spill: snapshot.spill,
+            pragmas: self.pragmas,
         })
     }
     pub fn begin(&mut self) -> Result<()> {
@@ -1134,6 +1147,7 @@ impl Database {
             self.options.execution_limits,
             self.options.cancellation.clone(),
         );
+        control.set_pragmas(self.pragmas);
         let empty = Bindings::empty();
         let b = Bindings::Controlled {
             bindings: &empty,
@@ -1228,6 +1242,7 @@ impl Database {
                 self.options.execution_limits,
                 self.options.cancellation.clone(),
             );
+            control.set_pragmas(self.pragmas);
             let empty = Bindings::empty();
             let b = Bindings::Controlled {
                 bindings: &empty,
@@ -1350,6 +1365,16 @@ impl Database {
         values: &Bindings<'_>,
         defer: bool,
     ) -> Result<QueryResult> {
+        if let Statement::Pragma { name, argument } = s {
+            if argument.is_some() && crate::pragma::is_session_setter(name) {
+                return crate::pragma::set_session(
+                    name,
+                    argument.as_ref(),
+                    &mut self.pragmas,
+                )
+                .map_err(Error::from);
+            }
+        }
         match s {
             Statement::Begin => {
                 self.begin()?;
@@ -1382,6 +1407,7 @@ impl Database {
             self.options.cancellation.clone(),
         );
         control.defer_constraints = defer;
+        control.set_pragmas(self.pragmas);
         control.step(0)?;
         let bindings = Bindings::Controlled {
             bindings: values,
@@ -1490,6 +1516,7 @@ fn view(tx: &Transaction, options: &Options, spill: Config) -> Snapshot {
         pages: tx.rows.snapshot(),
         options: options.clone(),
         spill,
+        pragmas: crate::execution::PragmaSettings::default(),
     }
 }
 fn table_id(state: &State, name: &str) -> crate::Result<TableId> {
@@ -3659,6 +3686,14 @@ fn schema_change(
     spill: Config,
 ) -> crate::Result<QueryResult> {
     let old = tx.state.catalog.clone();
+    if matches!(s, Statement::Pragma { .. }) {
+        let result =
+            crate::exec::execute_stmt_bound(&mut tx.state.catalog, s, b, options.query_limits)?;
+        super::write_batch::sync_user_version(&tx.state.catalog, &mut tx.state.metadata);
+        let after = view(tx, options, spill);
+        validate(&after, b, spill, !b.defer_constraints()).map_err(sql_error)?;
+        return Ok(result);
+    }
     let result =
         crate::exec::execute_stmt_bound(&mut tx.state.catalog, s, b, options.query_limits)?;
     // Update only schema identities; data IDs are never kept in an in-memory vector.
@@ -3834,7 +3869,11 @@ fn parent_positions(cat: &Catalog, name: &str, columns: &[String]) -> crate::Res
 }
 fn validate(source: &Snapshot, b: &Bindings<'_>, spill: Config, foreign: bool) -> Result<()> {
     b.step(0)?;
-    crate::constraints::validate_catalog_bound(&source.state.catalog, b)?;
+    if foreign {
+        crate::constraints::validate_catalog_bound(&source.state.catalog, b)?;
+    } else {
+        crate::constraints::validate_local_bound(&source.state.catalog, b)?;
+    }
     for (name, table) in &source.state.catalog.tables {
         let unique = super::plan::index_definitions(&source.state.catalog, table)
             .into_iter()
@@ -3905,7 +3944,7 @@ fn validate(source: &Snapshot, b: &Bindings<'_>, spill: Config, foreign: bool) -
                         referenced_table,
                         referenced_columns,
                         ..
-                    } if foreign => {
+                    } if foreign && b.foreign_keys() => {
                         let child = key(&row, &resolve_columns(&table.columns, columns)?);
                         if child.iter().any(Value::is_null) {
                             continue;
@@ -3959,6 +3998,9 @@ fn cascade(
 ) -> crate::Result<()> {
     // Original relationships and direct child assignments remain pinned in a
     // root; pending demands are keyed on disk, never an array of every row.
+    if !b.foreign_keys() {
+        return Ok(());
+    }
     let direct = view(tx, options, spill);
     if !definitions_have_foreign_keys(&before.state.catalog) {
         return Ok(());

@@ -61,6 +61,19 @@ readers, WAL and page projection have their own documented semantics and limits.
   Ordinary statements/explicit transactions check references immediately;
   atomic batches defer NO ACTION to final validation, while RESTRICT stays
   immediate. Candidate errors publish no statement changes.
+- `PRAGMA` setters accept `= value` and `(value)` forms for `foreign_keys`,
+  `case_sensitive_like`, `busy_timeout`, `user_version` and `journal_mode`.
+  `foreign_keys` (default ON) and `case_sensitive_like` (default OFF) are
+  connection-local booleans; OFF/LIKE semantics cover ASCII case folding and
+  write enforcement without rescanning existing rows. `busy_timeout` stores a
+  non-negative millisecond timeout (NULL leaves it unchanged); `journal_mode`
+  reports fixed `wal` and rejects other modes. `user_version` is a 32-bit
+  signed, transactional, persisted value (NULL clears to zero), surviving
+  rollback/savepoints/atomic batches and writable reopen in the legacy, v2 and
+  disk engines and CLI. Connection-local settings reset on reopen/connect;
+  unsupported values and unsupported pragmas fail explicitly. Legacy catalog
+  storage emits an optional `USER_VERSION` record when nonzero; v2/disk retain
+  it in WAL/checkpoint metadata.
 - INSERT SELECT and correlated DML read a statement-start snapshot. Schema
   replay emits foreign references after all tables/indexes; atomic dump restore
   can therefore recreate cyclic relationships before final data validation.
@@ -176,7 +189,8 @@ additive. `Statement::Insert` and `Statement::InsertSelect` gained optional
 `Statement::CreateTable` and `Statement::CreateConstrainedTable` gained a
 `temporary` field, `Statement::CreateTableAs` is new, and `Statement::Update`
 gained `alias` and `from` fields; `Catalog` gained a connection-local `temp`
-namespace (`TempCatalog`). `ColumnDef` gained `collation`, `Expr` gained
+namespace (`TempCatalog`) and a `user_version` field. `ColumnDef` gained
+`collation`, `Expr` gained
 `Collate`, `IndexDef` gained `keys`/`where_clause`, and `Statement::CreateIndex`
 gained `keys`/`where_clause` fields. `TriggerTiming` gained `InsteadOf` for view
 triggers, so exhaustive matches need the new arm. `Expr::Function` and
@@ -204,7 +218,7 @@ Version 0.4.0 extends this contract with the work delivered after 0.3.0:
 INTERSECT/EXCEPT and the ALL forms, recursive CTEs, savepoints, window
 functions with ROWS/RANGE frames, GROUP BY/ORDER BY ordinals and aliases, type
 parameters, AUTOINCREMENT, HAVING aliases, NATURAL JOIN/USING, UPDATE/DELETE
-ORDER BY/LIMIT, standalone VALUES, read-only views, read-only introspection
+ORDER BY/LIMIT, standalone VALUES, read-only views, introspection
 pragmas, row triggers, ATTACH/DETACH, ordered composite/range disk indexes with
 a cost-based planner, in-place page reuse, incremental commits, read-only
 SQLite 3 file import, SQLite-style API helpers, sqlite3-style CLI dot commands,
@@ -215,8 +229,11 @@ SQLite-style expressions and scalar functions, more read-only pragmas and
 temporary tables, `UPDATE ... FROM` and `INSTEAD OF` triggers on views,
 including trigger-aware schema and SQL dumps. Existing files remain readable
 and no disk format version changed. Unreleased work after 0.5.0 adds GROUPS and
-EXCLUDE window frames, aggregate and window FILTER clauses, and the seven
-date/time plus JSON scalar functions (JSONB uses a private RUSQL BLOB envelope).
+EXCLUDE window frames, aggregate and window FILTER clauses, seven date/time and
+text JSON scalar functions (JSONB uses a private RUSQL BLOB envelope), and
+PRAGMA setters for `foreign_keys`, `case_sensitive_like`, `busy_timeout`,
+transactional persisted `user_version` and fixed `journal_mode` reporting
+(legacy saves add an optional `USER_VERSION` record only when nonzero).
 Replication, network server protocols, multiple concurrent writers and full
 SQLite SQL/API/file compatibility remain outside the contract; remaining
 SQLite gaps are listed in [ROADMAP.md](ROADMAP.md). Each new capability keeps
