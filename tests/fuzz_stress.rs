@@ -87,7 +87,6 @@ fn resource_exhaustion_fuzz_target() {
                 max_intermediate_rows: rng.below(5),
                 max_join_pairs: rng.below(5),
                 max_intermediate_bytes: rng.below(64),
-                ..QueryLimits::default()
             },
             execution_limits: ExecutionLimits {
                 max_output_rows: rng.below(5),
