@@ -192,6 +192,25 @@ impl Value {
         }
     }
 
+    /// Size of the stable storage field without allocating escaped text or hex.
+    pub(crate) fn encoded_len(&self) -> usize {
+        match self {
+            Value::Null => 1,
+            Value::Boolean(_) => 2,
+            Value::Integer(i) => {
+                2 + usize::from(*i < 0) + i.unsigned_abs().checked_ilog10().unwrap_or(0) as usize
+            }
+            Value::Real(_) => 17,
+            Value::Text(s) => {
+                1 + s.len()
+                    + s.bytes()
+                        .filter(|b| matches!(b, b'\\' | b'\t' | b'\n' | b'\r'))
+                        .count()
+            }
+            Value::Blob(b) => 1 + 2 * b.len(),
+        }
+    }
+
     /// Stable single-field encoding (no tabs/newlines inside) for the storage file.
     pub fn encode(&self) -> String {
         match self {
@@ -423,4 +442,23 @@ pub(crate) fn decode_hex(text: &str) -> Result<Vec<u8>> {
             Ok((digit(pair[0]) << 4) | digit(pair[1]))
         })
         .collect()
+}
+
+#[cfg(test)]
+#[test]
+fn encoded_field_sizes_match_legacy_storage_for_index_boundaries() {
+    for value in [
+        Value::Null,
+        Value::Boolean(true),
+        Value::Integer(0),
+        Value::Integer(-10),
+        Value::Integer(i64::MIN),
+        Value::Integer(i64::MAX),
+        Value::Real(-0.0),
+        Value::Real(f64::NAN),
+        Value::Blob(vec![0xff; 33]),
+        Value::Text("سلام\t\r\n\\x".into()),
+    ] {
+        assert_eq!(value.encoded_len(), value.encode().len());
+    }
 }

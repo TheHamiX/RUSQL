@@ -627,7 +627,7 @@ impl PagedMap {
         }
         // Any two separators must fit a branch, so future root promotion can
         // always reduce the number of children. A leaf-only fit is insufficient.
-        if encode_key(&key)?.len() > (PAYLOAD - 4) / 2 - 8 {
+        if !key_fits(&key) {
             return Err(err(
                 StorageErrorKind::Limit,
                 "index key does not fit a page",
@@ -1061,7 +1061,7 @@ impl PagerWrite {
         {
             return Err(err(StorageErrorKind::Limit, "value exceeds pager limit"));
         }
-        if encode_key(&key)?.len() > (PAYLOAD - 4) / 2 - 8 {
+        if !key_fits(&key) {
             return Err(err(
                 StorageErrorKind::Limit,
                 "index key does not fit a page",
@@ -1442,6 +1442,18 @@ fn first_key(node: &Node) -> Key {
         Node::Branch(e) => e[0].0.clone(),
     }
 }
+// Keep the separator limit identical across individual, batched and legacy
+// writes. The packed form never uses more bytes than the original format.
+fn key_fits(key: &[Value]) -> bool {
+    let mut left = (PAYLOAD - 4) / 2 - 8 - 4;
+    for value in key {
+        let Some(remaining) = left.checked_sub(value.encoded_len().saturating_add(4)) else {
+            return false;
+        };
+        left = remaining;
+    }
+    true
+}
 fn encode_key(key: &[Value]) -> StorageResult<Vec<u8>> {
     let mut b = Vec::new();
     b.extend_from_slice(&(key.len() as u32).to_le_bytes());
@@ -1527,7 +1539,7 @@ fn decode_node(kind: u8, data: &[u8]) -> StorageResult<Node> {
     let mut children = Vec::new();
     for _ in 0..n {
         let key = d.key()?;
-        if encode_key(&key)?.len() > (PAYLOAD - 4) / 2 - 8 {
+        if !key_fits(&key) {
             return Err(corrupt("stored key exceeds separator limit"));
         }
         if previous.as_ref().is_some_and(|p| p >= &key) {

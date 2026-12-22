@@ -28,7 +28,6 @@ impl PagerWrite {
             .map_err(|_| corrupt("pager lock poisoned"))?;
         // Reject limit errors before any physical I/O so SQL can roll back
         // the statement without fencing the whole transaction.
-        let mut check = Vec::new();
         for (key, value) in &changes {
             if value
                 .as_ref()
@@ -36,8 +35,12 @@ impl PagerWrite {
             {
                 return Err(err(StorageErrorKind::Limit, "value exceeds pager limit"));
             }
-            check.clear();
-            crate::storage::packed::values(&mut check, key, (PAYLOAD - 4) / 2 - 8)?;
+            if !super::key_fits(key) {
+                return Err(err(
+                    StorageErrorKind::Limit,
+                    "index key does not fit a page",
+                ));
+            }
         }
         self.failed = true;
         let mut batch = Batch {

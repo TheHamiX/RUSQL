@@ -489,9 +489,9 @@ impl Snapshot {
         let tid = table_id(&self.state, &lookup)?;
         let short = wanted
             .iter()
-            .all(|value| value.encode().len() <= super::plan::INLINE_KEY_BYTES)
-            && lower.is_none_or(|(value, _)| value.encode().len() <= super::plan::INLINE_KEY_BYTES)
-            && upper.is_none_or(|(value, _)| value.encode().len() <= super::plan::INLINE_KEY_BYTES);
+            .all(|value| value.encoded_len() <= super::plan::INLINE_KEY_BYTES)
+            && lower.is_none_or(|(value, _)| value.encoded_len() <= super::plan::INLINE_KEY_BYTES)
+            && upper.is_none_or(|(value, _)| value.encoded_len() <= super::plan::INLINE_KEY_BYTES);
         if !short
             || self
                 .pages
@@ -717,11 +717,11 @@ impl DiskRead for Snapshot {
         };
         let tid = table_id(&self.state, &lookup)?;
         let short_bounds = lower
-            .is_none_or(|(v, _)| v.encode().len() <= super::plan::INLINE_KEY_BYTES)
-            && upper.is_none_or(|(v, _)| v.encode().len() <= super::plan::INLINE_KEY_BYTES)
+            .is_none_or(|(v, _)| v.encoded_len() <= super::plan::INLINE_KEY_BYTES)
+            && upper.is_none_or(|(v, _)| v.encoded_len() <= super::plan::INLINE_KEY_BYTES)
             && wanted
                 .iter()
-                .all(|v| v.encode().len() <= super::plan::INLINE_KEY_BYTES);
+                .all(|v| v.encoded_len() <= super::plan::INLINE_KEY_BYTES);
         // Digested long components have no SQL ordering, so any index that
         // holds one (or any long bound) falls back to a scan for range reads.
         if !short_bounds
@@ -4634,13 +4634,12 @@ fn index_components(key: &[Value]) -> (Vec<Value>, bool) {
     let mut out = Vec::with_capacity(key.len());
     let mut digested = false;
     for value in key {
-        let encoded = value.encode();
-        if encoded.len() <= super::plan::INLINE_KEY_BYTES {
+        if value.encoded_len() <= super::plan::INLINE_KEY_BYTES {
             out.push(value.clone());
         } else {
             digested = true;
             let mut bytes = vec![0xff, 0xff, 0x01];
-            bytes.extend_from_slice(&hash_bytes(encoded.as_bytes()).to_be_bytes());
+            bytes.extend_from_slice(&hash_bytes(value.encode().as_bytes()).to_be_bytes());
             out.push(Value::Blob(bytes));
         }
     }

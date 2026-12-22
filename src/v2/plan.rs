@@ -25,7 +25,7 @@ const RANGE_SELECTIVITY: f64 = 0.25;
 pub(crate) const INLINE_KEY_BYTES: usize = 32;
 
 fn inline_range_value(value: &Value) -> bool {
-    value.encode().len() <= INLINE_KEY_BYTES
+    value.encoded_len() <= INLINE_KEY_BYTES
 }
 
 #[derive(Clone, Debug, PartialEq)]
