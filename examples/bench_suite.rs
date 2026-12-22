@@ -56,7 +56,8 @@ CREATE INDEX users_group_idx ON users (group_id);
 CREATE INDEX orders_user_idx ON orders (user_id);
 ";
 const SQL_POINT: &str = "SELECT name, score FROM users WHERE id = ?1";
-const SQL_INDEX_SCAN: &str = "SELECT count(*), min(score), max(score) FROM users WHERE group_id = ?1";
+const SQL_INDEX_SCAN: &str =
+    "SELECT count(*), min(score), max(score) FROM users WHERE group_id = ?1";
 const SQL_JOIN: &str = "SELECT count(*), min(o.amount), max(o.amount) FROM orders o JOIN users u ON u.id = o.user_id WHERE u.group_id = ?1";
 const SQL_AGGREGATE: &str = "SELECT group_id, count(*), min(score), max(score) FROM users GROUP BY group_id ORDER BY group_id";
 const SQL_SORT: &str = "SELECT id, score FROM users ORDER BY score DESC, id";
@@ -231,7 +232,8 @@ fn parse_args() -> std::result::Result<Args, Fail> {
 
 fn profile(args: &Args) -> std::result::Result<Profile, Fail> {
     let name = args.profile.as_str();
-    let mut profile = Profile::named(name).ok_or_else(|| fail(format!("unknown profile {name}")))?;
+    let mut profile =
+        Profile::named(name).ok_or_else(|| fail(format!("unknown profile {name}")))?;
     if let Some(rows) = args.rows {
         profile.rows = rows;
     }
@@ -275,9 +277,9 @@ fn mix(value: &Value) -> u64 {
 /// are chained. Aggregates and window functions may then return rows in any
 /// engine order without breaking cross-engine equality.
 fn feed_row(acc: u64, row: &[Value]) -> u64 {
-    let hash = row
-        .iter()
-        .fold(0u64, |inner, value| inner.wrapping_mul(31).wrapping_add(mix(value)));
+    let hash = row.iter().fold(0u64, |inner, value| {
+        inner.wrapping_mul(31).wrapping_add(mix(value))
+    });
     acc.wrapping_add(hash)
 }
 
@@ -1155,9 +1157,7 @@ fn peak_rss_kb() -> Option<u64> {
 
 fn proc_write_bytes() -> Option<u64> {
     let text = read_proc("/proc/self/io")?;
-    let line = text
-        .lines()
-        .find(|line| line.starts_with("write_bytes:"))?;
+    let line = text.lines().find(|line| line.starts_with("write_bytes:"))?;
     line.split_whitespace().nth(1)?.parse().ok()
 }
 
@@ -1257,9 +1257,8 @@ fn rusql_row(outcome: &Outcome) -> String {
     let disk = mib(outcome.disk_bytes);
     let hit = cache_hit_ratio(outcome.cache_hits, outcome.cache_misses);
     let checksum = outcome.checksum;
-    let head = format!(
-        "| {name} | {unit} | {per_second} | {p50} | {p95} | {p99} | {micro} | {write}"
-    );
+    let head =
+        format!("| {name} | {unit} | {per_second} | {p50} | {p95} | {p99} | {micro} | {write}");
     let tail = format!(" | {wa} | {disk} | {hit} | {checksum} |");
     format!("{head}{tail}")
 }
@@ -1285,9 +1284,8 @@ fn sqlite_row(name: &str, unit_ops: u64, run: &SqliteRun) -> String {
     let wa = amplification(run.write_bytes, run.logical_bytes);
     let disk = mib(run.disk_bytes);
     let checksum = run.checksum;
-    let head = format!(
-        "| {name} | {unit} | {per_second} | {p50} | {p95} | {p99} | {micro} | {write}"
-    );
+    let head =
+        format!("| {name} | {unit} | {per_second} | {p50} | {p95} | {p99} | {micro} | {write}");
     let tail = format!(" | {wa} | {disk} | {checksum} |");
     format!("{head}{tail}")
 }
@@ -1466,7 +1464,8 @@ fn reproduce_section(lines: &mut Vec<String>, input: &ReportInput<'_>) {
     lines.push("```".to_string());
 }
 
-fn render(input: &ReportInput<'_>) -> String {    let mut lines: Vec<String> = Vec::new();
+fn render(input: &ReportInput<'_>) -> String {
+    let mut lines: Vec<String> = Vec::new();
     let date = input.date;
     let name = input.profile.name;
     lines.push(format!("# Benchmark suite report — {date} ({name})"));
@@ -1574,7 +1573,10 @@ fn run() -> std::result::Result<(), Fail> {
     let read_dir = bench_dir(&root, "reads")?;
     {
         let db = seed_database(&read_dir, &profile)?;
-        record(&mut outcomes, bench_read_seq(&db, &read_dir, &profile, seed));
+        record(
+            &mut outcomes,
+            bench_read_seq(&db, &read_dir, &profile, seed),
+        );
         let random = bench_read_random(&db, &read_dir, &profile, seed);
         record(&mut outcomes, random);
         let scan = bench_index_scan(&db, &read_dir, &profile, seed);
