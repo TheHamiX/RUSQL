@@ -300,18 +300,25 @@ pub(crate) fn expr_sql(expr: &Expr) -> Result<String> {
             name,
             args,
             distinct,
-        } => format!(
-            "{}({}{})",
-            name,
-            if *distinct { "DISTINCT " } else { "" },
-            args.iter()
-                .map(expr_sql)
-                .collect::<Result<Vec<_>>>()?
-                .join(", ")
-        ),
+            filter,
+        } => {
+            let mut out = format!(
+                "{}({}{})",
+                name,
+                if *distinct { "DISTINCT " } else { "" },
+                args.iter()
+                    .map(expr_sql)
+                    .collect::<Result<Vec<_>>>()?
+                    .join(", ")
+            );
+            if let Some(filter) = filter {
+                out.push_str(&format!(" FILTER (WHERE {})", expr_sql(filter)?));
+            }
+            out
+        }
         Expr::Window(window) => {
             let mut out = format!(
-                "{}({}{}) OVER (",
+                "{}({}{})",
                 window.name,
                 if window.distinct { "DISTINCT " } else { "" },
                 window
@@ -321,6 +328,10 @@ pub(crate) fn expr_sql(expr: &Expr) -> Result<String> {
                     .collect::<Result<Vec<_>>>()?
                     .join(", ")
             );
+            if let Some(filter) = &window.filter {
+                out.push_str(&format!(" FILTER (WHERE {})", expr_sql(filter)?));
+            }
+            out.push_str(" OVER (");
             if !window.partition_by.is_empty() {
                 out.push_str("PARTITION BY ");
                 out.push_str(
@@ -346,6 +357,7 @@ pub(crate) fn expr_sql(expr: &Expr) -> Result<String> {
                 out.push_str(match frame.units {
                     WindowFrameUnits::Rows => "ROWS ",
                     WindowFrameUnits::Range => "RANGE ",
+                    WindowFrameUnits::Groups => "GROUPS ",
                 });
                 let bound = |b: &WindowFrameBound| match b {
                     WindowFrameBound::UnboundedPreceding => "UNBOUNDED PRECEDING".to_string(),
@@ -359,6 +371,12 @@ pub(crate) fn expr_sql(expr: &Expr) -> Result<String> {
                     bound(&frame.start),
                     bound(&frame.end)
                 ));
+                out.push_str(match frame.exclude {
+                    WindowFrameExclude::NoOthers => "",
+                    WindowFrameExclude::CurrentRow => " EXCLUDE CURRENT ROW",
+                    WindowFrameExclude::Group => " EXCLUDE GROUP",
+                    WindowFrameExclude::Ties => " EXCLUDE TIES",
+                });
             }
             out.push(')');
             out

@@ -853,8 +853,8 @@ fn window_frames_rows_and_range_in_resident_engines() {
             "exactly one ORDER BY term",
         ),
         (
-            "SELECT SUM(score) OVER (ORDER BY id GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM s",
-            "GROUPS window frames are not supported",
+            "SELECT SUM(score) OVER (ORDER BY id GROUPS BETWEEN 1 FOLLOWING AND 1 PRECEDING) FROM s",
+            "frame start must not come after frame end",
         ),
         (
             "SELECT SUM(score) OVER (ORDER BY id ROWS BETWEEN -1 PRECEDING AND CURRENT ROW) FROM s",

@@ -1548,14 +1548,20 @@ impl Parser {
                 }
                 Expr::InSubquery { expr, .. } => push(expr.as_ref()),
                 Expr::ScalarSubquery(_) | Expr::Exists(_) => {}
-                Expr::Function { args, .. } => {
+                Expr::Function { args, filter, .. } => {
                     for arg in args {
                         push(arg);
+                    }
+                    if let Some(filter) = filter {
+                        push(filter);
                     }
                 }
                 Expr::Window(window) => {
                     for arg in &window.args {
                         push(arg);
+                    }
+                    if let Some(filter) = &window.filter {
+                        push(filter);
                     }
                     for expr in &window.partition_by {
                         push(expr);
@@ -1965,17 +1971,31 @@ impl Parser {
             }
         }
         self.expect_symbol(Sym::RParen)?;
+        let mut filter = None;
+        if self.match_word("filter") {
+            self.expect_symbol(Sym::LParen)?;
+            self.expect_word("where")?;
+            filter = Some(Box::new(self.parse_expr()?));
+            self.expect_symbol(Sym::RParen)?;
+        }
         if self.match_word("over") {
-            return self.parse_window(name, args, distinct);
+            return self.parse_window(name, args, distinct, filter);
         }
         Ok(Expr::Function {
             name,
             args,
             distinct,
+            filter,
         })
     }
 
-    fn parse_window(&mut self, name: String, args: Vec<Expr>, distinct: bool) -> Result<Expr> {
+    fn parse_window(
+        &mut self,
+        name: String,
+        args: Vec<Expr>,
+        distinct: bool,
+        filter: Option<Box<Expr>>,
+    ) -> Result<Expr> {
         self.expect_symbol(Sym::LParen)?;
         let mut partition_by = Vec::new();
         if self.match_word("partition") {
@@ -2003,15 +2023,14 @@ impl Parser {
             }
         }
         let mut frame = None;
-        if self.peek_word("groups") {
-            return Err(Error::new("GROUPS window frames are not supported"));
-        }
-        if self.peek_word("rows") || self.peek_word("range") {
+        if self.peek_word("rows") || self.peek_word("range") || self.peek_word("groups") {
             let units = if self.match_word("rows") {
                 WindowFrameUnits::Rows
-            } else {
-                self.match_word("range");
+            } else if self.match_word("range") {
                 WindowFrameUnits::Range
+            } else {
+                self.match_word("groups");
+                WindowFrameUnits::Groups
             };
             let (start, end) = if self.match_word("between") {
                 let start = self.parse_window_bound()?;
@@ -2022,13 +2041,38 @@ impl Parser {
                 let start = self.parse_window_bound()?;
                 (start, WindowFrameBound::CurrentRow)
             };
-            frame = Some(WindowFrame { units, start, end });
+            let exclude = if self.match_word("exclude") {
+                if self.match_word("no") {
+                    self.expect_word("others")?;
+                    WindowFrameExclude::NoOthers
+                } else if self.match_word("current") {
+                    self.expect_word("row")?;
+                    WindowFrameExclude::CurrentRow
+                } else if self.match_word("group") {
+                    WindowFrameExclude::Group
+                } else if self.match_word("ties") {
+                    WindowFrameExclude::Ties
+                } else {
+                    return Err(Error::new(
+                        "expected NO OTHERS, CURRENT ROW, GROUP or TIES after EXCLUDE",
+                    ));
+                }
+            } else {
+                WindowFrameExclude::NoOthers
+            };
+            frame = Some(WindowFrame {
+                units,
+                start,
+                end,
+                exclude,
+            });
         }
         self.expect_symbol(Sym::RParen)?;
         Ok(Expr::Window(Box::new(WindowExpr {
             name,
             args,
             distinct,
+            filter,
             partition_by,
             order_by,
             frame,

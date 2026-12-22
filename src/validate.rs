@@ -34,10 +34,13 @@ pub(crate) fn children(expr: &Expr) -> Vec<&Expr> {
             vec![expr]
         }
         Expr::Binary { left, right, .. } => vec![left, right],
-        Expr::Function { args, .. } => args.iter().collect(),
+        Expr::Function { args, filter, .. } => {
+            args.iter().chain(filter.as_deref()).collect()
+        }
         Expr::Window(window) => window
             .args
             .iter()
+            .chain(window.filter.as_deref())
             .chain(window.partition_by.iter())
             .chain(window.order_by.iter().map(|order| &order.expr))
             .collect(),
@@ -94,10 +97,23 @@ pub(crate) fn expression_with_window(
             window.distinct,
             star,
         )?;
+        if window.filter.is_some()
+            && !matches!(
+                window.name.to_ascii_lowercase().as_str(),
+                "count" | "sum" | "avg" | "min" | "max"
+            )
+        {
+            return Err(Error::new(
+                "FILTER clause may only be used with aggregate window functions",
+            ));
+        }
         if !star {
             for arg in &window.args {
                 expression_with_window(arg, scope, false, false, bindings)?;
             }
+        }
+        if let Some(filter) = &window.filter {
+            expression_with_window(filter, scope, false, false, bindings)?;
         }
         for partition in &window.partition_by {
             expression_with_window(partition, scope, false, false, bindings)?;
@@ -128,6 +144,7 @@ pub(crate) fn expression_with_window(
             name,
             args,
             distinct,
+            filter,
         } => {
             let aggregate = is_aggregate_call(name, args.len());
             if aggregate && !allow_aggregate {
@@ -136,7 +153,10 @@ pub(crate) fn expression_with_window(
                 )));
             }
             let star = args.iter().any(|e| matches!(e, Expr::Star));
-            validate_function(name, args.len(), *distinct, star)?;
+            validate_function(name, args.len(), *distinct, star, filter.is_some())?;
+            if let Some(filter) = filter {
+                expression_with_window(filter, scope, false, false, bindings)?;
+            }
             if star {
                 return Ok(());
             }
@@ -313,9 +333,26 @@ fn normalize_columns(expr: &mut Expr, scope: &Scope) {
             normalize_columns(left, scope);
             normalize_columns(right, scope);
         }
-        Expr::Function { args, .. } => {
+        Expr::Function { args, filter, .. } => {
             for arg in args {
                 normalize_columns(arg, scope);
+            }
+            if let Some(filter) = filter {
+                normalize_columns(filter, scope);
+            }
+        }
+        Expr::Window(window) => {
+            for arg in &mut window.args {
+                normalize_columns(arg, scope);
+            }
+            if let Some(filter) = &mut window.filter {
+                normalize_columns(filter, scope);
+            }
+            for arg in &mut window.partition_by {
+                normalize_columns(arg, scope);
+            }
+            for order in &mut window.order_by {
+                normalize_columns(&mut order.expr, scope);
             }
         }
         Expr::Between {

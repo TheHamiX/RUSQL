@@ -1096,17 +1096,36 @@ impl Group<'_> {
         name: &str,
         args: &[Expr],
         distinct: bool,
+        filter: Option<&Expr>,
         bindings: &Bindings<'_>,
     ) -> Result<Value> {
         if matches!(args, [Expr::Star]) {
-            return Ok(Value::Integer(
-                i64::try_from(self.rows.len()).map_err(|_| Error::new("COUNT overflow"))?,
-            ));
+            if filter.is_none() {
+                return Ok(Value::Integer(
+                    i64::try_from(self.rows.len()).map_err(|_| Error::new("COUNT overflow"))?,
+                ));
+            }
+            let mut count = 0i64;
+            for row in self.rows.iter()? {
+                bindings.step(1)?;
+                let scope = crate::exec::scope_from_row(self.names, &row?);
+                if sql_truthy(&eval_expr_bound(filter.unwrap(), &scope, None, bindings)?)? {
+                    count = count
+                        .checked_add(1)
+                        .ok_or_else(|| Error::new("COUNT overflow"))?;
+                }
+            }
+            return Ok(Value::Integer(count));
         }
         let mut values = builder(self.config, bindings)?;
         for (index, row) in self.rows.iter()?.enumerate() {
             bindings.step(1)?;
             let scope = crate::exec::scope_from_row(self.names, &row?);
+            if let Some(filter) = filter {
+                if !sql_truthy(&eval_expr_bound(filter, &scope, None, bindings)?)? {
+                    continue;
+                }
+            }
             let value = eval_expr_bound(&args[0], &scope, None, bindings)?;
             if !value.is_null() {
                 values.push(&[value, ordinal(index as u64)])?;
@@ -1227,10 +1246,17 @@ fn select_rows(
                         .map(|e| eval_expr_bound(e, &scope, None, bindings))
                         .collect::<Result<Vec<_>>>()?
                 };
+                let included = match window.filter.as_deref() {
+                    Some(filter) => sql_truthy(&eval_expr_bound(
+                        filter, &scope, None, bindings,
+                    )?)?,
+                    None => true,
+                };
                 inputs.push(crate::eval::WindowInput {
                     partition,
                     order,
                     args,
+                    included,
                 });
             }
             columns.push(crate::eval::window_column(window, &inputs)?);

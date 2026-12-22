@@ -798,15 +798,22 @@ fn expression_sql_at(expr: &Expr, minimum_precedence: u8) -> Result<String> {
             name,
             args,
             distinct,
-        } => format!(
-            "{}({}{})",
-            name,
-            if *distinct { "DISTINCT " } else { "" },
-            args.iter()
-                .map(expression_sql)
-                .collect::<Result<Vec<_>>>()?
-                .join(", ")
-        ),
+            filter,
+        } => {
+            let mut out = format!(
+                "{}({}{})",
+                name,
+                if *distinct { "DISTINCT " } else { "" },
+                args.iter()
+                    .map(expression_sql)
+                    .collect::<Result<Vec<_>>>()?
+                    .join(", ")
+            );
+            if let Some(filter) = filter {
+                out.push_str(&format!(" FILTER (WHERE {})", expression_sql(filter)?));
+            }
+            out
+        }
         Expr::IsNull { expr, negated } => format!(
             "{} IS {}NULL",
             expression_sql_at(expr, precedence)?,
@@ -935,9 +942,12 @@ fn visit_expr(expr: &mut Expr, table: &str, old: &str, new: &str, table_rename: 
             visit_expr(left, table, old, new, table_rename);
             visit_expr(right, table, old, new, table_rename);
         }
-        Expr::Function { args, .. } => {
+        Expr::Function { args, filter, .. } => {
             for arg in args {
                 visit_expr(arg, table, old, new, table_rename);
+            }
+            if let Some(filter) = filter {
+                visit_expr(filter, table, old, new, table_rename);
             }
         }
         Expr::Between {

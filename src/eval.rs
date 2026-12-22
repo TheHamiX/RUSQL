@@ -6,7 +6,8 @@ use std::collections::{BTreeMap, HashSet};
 use std::rc::Rc;
 
 use crate::ast::{
-    BinaryOp, Collation, Expr, UnaryOp, WindowExpr, WindowFrame, WindowFrameBound, WindowFrameUnits,
+    BinaryOp, Collation, Expr, UnaryOp, WindowExpr, WindowFrame, WindowFrameBound,
+    WindowFrameExclude, WindowFrameUnits,
 };
 use crate::error::{Error, Result};
 use crate::value::Value;
@@ -206,9 +207,15 @@ pub(crate) fn validate_function(
     arity: usize,
     distinct: bool,
     star: bool,
+    filtered: bool,
 ) -> Result<()> {
     let lower = name.to_ascii_lowercase();
     let aggregate = is_aggregate_call(&lower, arity);
+    if filtered && !aggregate {
+        return Err(Error::new(
+            "FILTER clause may only be used with aggregate functions",
+        ));
+    }
     if distinct && !aggregate {
         return Err(Error::new("DISTINCT is only valid in aggregate functions"));
     }
@@ -233,6 +240,23 @@ pub(crate) fn validate_function(
         "char" | "concat" => true,
         "concat_ws" => arity >= 2,
         "printf" | "format" => arity >= 1,
+        "date" | "time" | "datetime" | "julianday" | "unixepoch" => true,
+        "strftime" => arity >= 1,
+        "timediff" => arity == 2,
+        "json" | "jsonb" | "json_error_position" | "json_quote" => arity == 1,
+        "json_array" | "jsonb_array" => true,
+        "json_object" | "jsonb_object" => arity % 2 == 0,
+        "json_array_length" => arity == 1 || arity == 2,
+        "json_extract" | "jsonb_extract" => arity >= 2,
+        "json_insert" | "jsonb_insert" | "json_replace" | "jsonb_replace" | "json_set"
+        | "jsonb_set" | "json_array_insert" | "jsonb_array_insert" => {
+            arity >= 1 && arity % 2 == 1
+        }
+        "json_patch" | "jsonb_patch" => arity == 2,
+        "json_pretty" => arity == 1 || arity == 2,
+        "json_remove" | "jsonb_remove" => arity >= 1,
+        "json_type" => arity == 1 || arity == 2,
+        "json_valid" => arity == 1 || arity == 2,
         _ => return Err(Error::new(format!("unknown function: {name}"))),
     };
     if valid_arity {
@@ -246,8 +270,15 @@ pub(crate) fn validate_function(
 
 pub fn contains_aggregate(expr: &Expr) -> bool {
     match expr {
-        Expr::Function { name, args, .. } => {
-            is_aggregate_call(name, args.len()) || args.iter().any(contains_aggregate)
+        Expr::Function {
+            name,
+            args,
+            filter,
+            ..
+        } => {
+            is_aggregate_call(name, args.len())
+                || args.iter().any(contains_aggregate)
+                || filter.as_deref().is_some_and(contains_aggregate)
         }
         Expr::Unary { expr, .. } => contains_aggregate(expr),
         Expr::Binary { left, right, .. } => contains_aggregate(left) || contains_aggregate(right),
@@ -416,10 +447,14 @@ pub(crate) fn extract_windows(expr: &Expr, windows: &mut Vec<WindowExpr>) -> Exp
                 name,
                 args,
                 distinct,
+                filter,
             } => Expr::Function {
                 name: name.clone(),
                 args: args.iter().map(|a| walk(a, windows)).collect(),
                 distinct: *distinct,
+                filter: filter
+                    .as_ref()
+                    .map(|f| Box::new(walk(f, windows))),
             },
             other => other.clone(),
         }
@@ -432,6 +467,8 @@ pub(crate) struct WindowInput {
     pub partition: Vec<Value>,
     pub order: Vec<Value>,
     pub args: Vec<Value>,
+    /// False when a FILTER clause excluded this row from aggregate frames.
+    pub included: bool,
 }
 
 struct WindowAcc {
@@ -452,6 +489,9 @@ impl WindowAcc {
         }
     }
     fn add(&mut self, input: &WindowInput, star: bool) -> Result<()> {
+        if !input.included {
+            return Ok(());
+        }
         if star {
             self.count = self
                 .count
@@ -570,6 +610,47 @@ fn range_offset_ok(
     })
 }
 
+/// Peer group ranges (inclusive, positions in `indices`) for a sorted partition.
+fn peer_ranges(indices: &[usize], inputs: &[WindowInput]) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let mut start = 0;
+    while start < indices.len() {
+        let mut end = start;
+        while end + 1 < indices.len()
+            && inputs[indices[end + 1]].order == inputs[indices[start]].order
+        {
+            end += 1;
+        }
+        ranges.push((start, end));
+        start = end + 1;
+    }
+    ranges
+}
+
+/// Whether EXCLUDE removes the row at `indices[other]` from the frame of the
+/// row at `indices[position]`. Peers are defined by all ORDER BY values.
+fn frame_excluded(
+    frame: &WindowFrame,
+    indices: &[usize],
+    position: usize,
+    other: usize,
+    inputs: &[WindowInput],
+) -> bool {
+    match frame.exclude {
+        WindowFrameExclude::NoOthers => false,
+        WindowFrameExclude::CurrentRow => other == position,
+        WindowFrameExclude::Group | WindowFrameExclude::Ties => {
+            let current = &inputs[indices[position]].order;
+            let peer = inputs[indices[other]].order == *current;
+            if frame.exclude == WindowFrameExclude::Group {
+                peer
+            } else {
+                peer && other != position
+            }
+        }
+    }
+}
+
 /// Frame positions (inclusive) within one sorted partition for the row at
 /// `position`, or `None` when the frame is empty.
 fn frame_range(
@@ -683,6 +764,37 @@ fn frame_range(
                 _ => Ok(None),
             }
         }
+        WindowFrameUnits::Groups => {
+            let peers = peer_ranges(indices, inputs);
+            let group = peers
+                .iter()
+                .position(|&(start, end)| position >= start && position <= end)
+                .unwrap_or(0) as i128;
+            let total = peers.len() as i128;
+            let start = match frame.start {
+                WindowFrameBound::UnboundedPreceding => 0,
+                WindowFrameBound::Preceding(k) => group - k as i128,
+                WindowFrameBound::CurrentRow => group,
+                WindowFrameBound::Following(k) => group + k as i128,
+                WindowFrameBound::UnboundedFollowing => total,
+            };
+            let end = match frame.end {
+                WindowFrameBound::UnboundedFollowing => total - 1,
+                WindowFrameBound::Following(k) => group + k as i128,
+                WindowFrameBound::CurrentRow => group,
+                WindowFrameBound::Preceding(k) => group - k as i128,
+                WindowFrameBound::UnboundedPreceding => -1,
+            };
+            let start = start.max(0);
+            let end = end.min(total - 1);
+            if start > end || end < 0 || start >= total {
+                Ok(None)
+            } else {
+                let first = peers[start as usize].0;
+                let last = peers[end as usize].1;
+                Ok(Some((first, last)))
+            }
+        }
     }
 }
 
@@ -742,8 +854,10 @@ pub(crate) fn window_column(window: &WindowExpr, inputs: &[WindowInput]) -> Resu
                         if let Some((start, end)) =
                             frame_range(window, frame, &indices, position, inputs)?
                         {
-                            for &index in &indices[start..=end] {
-                                acc.add(&inputs[index], star)?;
+                            for j in start..=end {
+                                if !frame_excluded(frame, &indices, position, j, inputs) {
+                                    acc.add(&inputs[indices[j]], star)?;
+                                }
                             }
                         }
                         out[indices[position]] = acc.finish();
@@ -857,7 +971,16 @@ pub(crate) fn eval_expr_bound(
             name,
             args,
             distinct,
-        } => eval_function(name, args, *distinct, scope, group, bindings),
+            filter,
+        } => eval_function(
+            name,
+            args,
+            *distinct,
+            filter.as_deref(),
+            scope,
+            group,
+            bindings,
+        ),
         Expr::Window(_) => Err(Error::new("window function is not allowed here")),
         Expr::IsNull { expr, negated } => {
             let v = eval_expr_bound(expr, scope, group, bindings)?;
@@ -1219,6 +1342,7 @@ fn eval_function(
     name: &str,
     args: &[Expr],
     distinct: bool,
+    filter: Option<&Expr>,
     scope: &Scope,
     group: Option<&[Scope]>,
     bindings: &Bindings<'_>,
@@ -1229,15 +1353,16 @@ fn eval_function(
         args.len(),
         distinct,
         args.iter().any(|arg| matches!(arg, Expr::Star)),
+        filter.is_some(),
     )?;
     if is_aggregate_call(&lower, args.len()) {
         if let Some(group) = bindings.disk_group() {
-            return group.aggregate(&lower, args, distinct, bindings);
+            return group.aggregate(&lower, args, distinct, filter, bindings);
         }
         let g = group.ok_or_else(|| {
             Error::new(format!("aggregate function {lower}() is not allowed here"))
         })?;
-        return eval_aggregate(&lower, args, distinct, g, bindings);
+        return eval_aggregate(&lower, args, distinct, filter, g, bindings);
     }
     if distinct {
         return Err(Error::new("DISTINCT is only valid in aggregate functions"));
@@ -1272,6 +1397,16 @@ fn eval_function(
         }
         return Ok(Value::Null);
     }
+    if crate::datetime::is_datetime_function(&lower) {
+        let mut argv = Vec::with_capacity(args.len());
+        for a in args {
+            argv.push(eval_expr_bound(a, scope, group, bindings)?);
+        }
+        return crate::datetime::eval(&lower, &argv);
+    }
+    if crate::json::is_json_function(&lower) {
+        return crate::json::eval_function(&lower, args, scope, group, bindings);
+    }
     let mut argv = Vec::with_capacity(args.len());
     for a in args {
         argv.push(eval_expr_bound(a, scope, group, bindings)?);
@@ -1299,10 +1434,22 @@ fn keep_distinct(
     }
 }
 
+fn filter_passes(
+    filter: Option<&Expr>,
+    scope: &Scope,
+    bindings: &Bindings<'_>,
+) -> Result<bool> {
+    match filter {
+        Some(expr) => sql_truthy(&eval_expr_bound(expr, scope, None, bindings)?),
+        None => Ok(true),
+    }
+}
+
 fn eval_aggregate(
     name: &str,
     args: &[Expr],
     distinct: bool,
+    filter: Option<&Expr>,
     group: &[Scope],
     bindings: &Bindings<'_>,
 ) -> Result<Value> {
@@ -1311,7 +1458,18 @@ fn eval_aggregate(
             return Err(Error::new("DISTINCT cannot be used with '*'"));
         }
         if name == "count" {
-            return Ok(Value::Integer(group.len() as i64));
+            if filter.is_none() {
+                return Ok(Value::Integer(group.len() as i64));
+            }
+            let mut n = 0i64;
+            for s in group {
+                if filter_passes(filter, s, bindings)? {
+                    n = n
+                        .checked_add(1)
+                        .ok_or_else(|| Error::new("COUNT overflow"))?;
+                }
+            }
+            return Ok(Value::Integer(n));
         }
         return Err(Error::new(format!("{name}(*) is not valid")));
     }
@@ -1330,6 +1488,9 @@ fn eval_aggregate(
             let mut seen: Option<HashSet<Value>> =
                 if distinct { Some(HashSet::new()) } else { None };
             for s in group {
+                if !filter_passes(filter, s, bindings)? {
+                    continue;
+                }
                 let v = eval_expr_bound(&args[0], s, None, bindings)?;
                 if v.is_null() {
                     continue;
@@ -1347,6 +1508,9 @@ fn eval_aggregate(
             let mut seen: Option<HashSet<Value>> =
                 if distinct { Some(HashSet::new()) } else { None };
             for s in group {
+                if !filter_passes(filter, s, bindings)? {
+                    continue;
+                }
                 let v = eval_expr_bound(&args[0], s, None, bindings)?;
                 if v.is_null() || !keep_distinct(&v, &mut seen, &mut distinct_bytes, bindings)? {
                     continue;
@@ -1366,6 +1530,9 @@ fn eval_aggregate(
             let mut seen: Option<HashSet<Value>> =
                 if distinct { Some(HashSet::new()) } else { None };
             for s in group {
+                if !filter_passes(filter, s, bindings)? {
+                    continue;
+                }
                 let v = eval_expr_bound(&args[0], s, None, bindings)?;
                 if v.is_null() || !keep_distinct(&v, &mut seen, &mut distinct_bytes, bindings)? {
                     continue;
@@ -1386,6 +1553,9 @@ fn eval_aggregate(
             let mut seen: Option<HashSet<Value>> =
                 if distinct { Some(HashSet::new()) } else { None };
             for s in group {
+                if !filter_passes(filter, s, bindings)? {
+                    continue;
+                }
                 let v = eval_expr_bound(&args[0], s, None, bindings)?;
                 if v.is_null() || !keep_distinct(&v, &mut seen, &mut distinct_bytes, bindings)? {
                     continue;

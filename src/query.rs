@@ -1527,6 +1527,7 @@ fn expand_expr(
             name,
             args,
             distinct,
+            filter,
         } => Expr::Function {
             name: name.clone(),
             args: args
@@ -1534,6 +1535,10 @@ fn expand_expr(
                 .map(|arg| recurse(arg, state, stack))
                 .collect::<Result<Vec<_>>>()?,
             distinct: *distinct,
+            filter: filter
+                .as_ref()
+                .map(|filter| recurse(filter, state, stack).map(Box::new))
+                .transpose()?,
         },
         Expr::Window(window) => {
             let mut window = (**window).clone();
@@ -1542,6 +1547,11 @@ fn expand_expr(
                 .iter()
                 .map(|arg| recurse(arg, state, stack))
                 .collect::<Result<Vec<_>>>()?;
+            window.filter = window
+                .filter
+                .as_ref()
+                .map(|filter| recurse(filter, state, stack).map(Box::new))
+                .transpose()?;
             window.partition_by = window
                 .partition_by
                 .iter()
@@ -1589,6 +1599,7 @@ pub(crate) fn existence_query(query: &Statement) -> Statement {
                     name: "count".into(),
                     args: vec![Expr::Star],
                     distinct: false,
+                    filter: None,
                 }
             } else {
                 Expr::Literal(Value::Integer(1))

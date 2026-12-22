@@ -1,0 +1,14 @@
+name: test-report
+on:
+  push:
+permissions:
+  contents: read
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --all-targets 2>&1 | tail -n 120
+      - run: cargo test --test window_frames_filter -- --nocapture 2>&1 | tail -n 160
+      - run: cargo test --test date_time_json -- --nocapture 2>&1 | tail -n 200

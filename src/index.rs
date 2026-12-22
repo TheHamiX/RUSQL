@@ -291,10 +291,12 @@ fn normalize_expr(expr: &Expr) -> Expr {
             name,
             args,
             distinct,
+            filter,
         } => Expr::Function {
             name: name.to_ascii_lowercase(),
             args: args.iter().map(normalize_expr).collect(),
             distinct: *distinct,
+            filter: filter.as_deref().map(normalize_expr).map(Box::new),
         },
         Expr::IsNull { expr, negated } => Expr::IsNull {
             expr: Box::new(normalize_expr(expr)),
@@ -445,9 +447,12 @@ pub(crate) fn rename_column(index: &mut IndexDef, old: &str, new: &str) {
                 rename(left, old, new);
                 rename(right, old, new);
             }
-            Expr::Function { args, .. } => {
+            Expr::Function { args, filter, .. } => {
                 for arg in args {
                     rename(arg, old, new);
+                }
+                if let Some(filter) = filter {
+                    rename(filter, old, new);
                 }
             }
             Expr::Between {

@@ -407,6 +407,8 @@ pub enum Expr {
         name: String,
         args: Vec<Expr>,
         distinct: bool,
+        /// Optional `FILTER (WHERE expr)` clause on aggregates.
+        filter: Option<Box<Expr>>,
     },
     Window(Box<WindowExpr>),
     IsNull {
@@ -478,6 +480,7 @@ pub struct WindowExpr {
     pub name: String,
     pub args: Vec<Expr>,
     pub distinct: bool,
+    pub filter: Option<Box<Expr>>,
     pub partition_by: Vec<Expr>,
     pub order_by: Vec<OrderBy>,
     pub frame: Option<WindowFrame>,
@@ -487,6 +490,15 @@ pub struct WindowExpr {
 pub enum WindowFrameUnits {
     Rows,
     Range,
+    Groups,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowFrameExclude {
+    NoOthers,
+    CurrentRow,
+    Group,
+    Ties,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -503,6 +515,7 @@ pub struct WindowFrame {
     pub units: WindowFrameUnits,
     pub start: WindowFrameBound,
     pub end: WindowFrameBound,
+    pub exclude: WindowFrameExclude,
 }
 
 /// A canonical one-based slot, with occurrence spelling retained for labels.
