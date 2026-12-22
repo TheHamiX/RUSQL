@@ -234,17 +234,12 @@ fn table_stats(catalog: &Catalog, table: &Table, bindings: &Bindings<'_>) -> Res
         let key = index_key(index.name.as_deref(), &index.columns);
         let mut entries = 0u64;
         let mut present = vec![0u64; index.keys.len()];
-        let mut distinct: Vec<BTreeSet<Vec<Value>>> = (0..index.keys.len())
-            .map(|_| BTreeSet::new())
-            .collect();
+        let mut distinct: Vec<BTreeSet<Vec<Value>>> =
+            (0..index.keys.len()).map(|_| BTreeSet::new()).collect();
         for row in &table.rows {
             bindings.step(1)?;
-            let Some(values) = crate::index::key_for_parts(
-                table,
-                &index.keys,
-                index.where_clause.as_ref(),
-                row,
-            )?
+            let Some(values) =
+                crate::index::key_for_parts(table, &index.keys, index.where_clause.as_ref(), row)?
             else {
                 continue;
             };

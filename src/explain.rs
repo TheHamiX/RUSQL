@@ -119,10 +119,8 @@ fn search_detail(label: &str, choice: &AccessChoice) -> Detail {
             upper,
             ..
         } => {
-            let mut terms: Vec<String> = columns
-                .iter()
-                .map(|column| format!("{column}=?"))
-                .collect();
+            let mut terms: Vec<String> =
+                columns.iter().map(|column| format!("{column}=?")).collect();
             if let Some((_, inclusive)) = lower {
                 terms.push(format!(
                     "{range_column}{}?",
@@ -205,12 +203,8 @@ fn join_detail(
     let Some(on) = on else {
         return scan_detail(right_label);
     };
-    let pairs = crate::v2::disk_query::join_equality_pairs(
-        on,
-        right_label,
-        &right.columns,
-        left_names,
-    );
+    let pairs =
+        crate::v2::disk_query::join_equality_pairs(on, right_label, &right.columns, left_names);
     let available: BTreeSet<String> = pairs
         .iter()
         .map(|(column, _)| column.to_ascii_lowercase())
@@ -313,8 +307,7 @@ fn describe_dml(
                 crate::validate::expression(expr, &binding, false, bindings)?;
             }
             if let Some(from) = from {
-                let source =
-                    crate::validate::source_scope(catalog, &Some(from.clone()), bindings)?;
+                let source = crate::validate::source_scope(catalog, &Some(from.clone()), bindings)?;
                 binding.entries.extend(source.entries);
             }
             if let Some(expr) = where_clause {

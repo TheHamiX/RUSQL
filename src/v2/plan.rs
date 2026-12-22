@@ -501,9 +501,7 @@ pub(crate) fn plan_access_details(
     };
     collector.visit(predicate);
     let indexes = index_definitions(catalog, table);
-    let stats = catalog
-        .stats
-        .get(&table.name.to_ascii_lowercase());
+    let stats = catalog.stats.get(&table.name.to_ascii_lowercase());
     plan_terms(indexes, &collector, predicate, stats)
 }
 
@@ -516,7 +514,15 @@ pub(crate) fn plan_access(
     predicate: Option<&Expr>,
     bindings: &Bindings<'_>,
 ) -> AccessPlan {
-    plan_access_details(catalog, table, labels, allow_unqualified, predicate, bindings).plan
+    plan_access_details(
+        catalog,
+        table,
+        labels,
+        allow_unqualified,
+        predicate,
+        bindings,
+    )
+    .plan
 }
 
 /// Choose an access path and descriptor using table-owned indexes only, for

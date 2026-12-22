@@ -2773,11 +2773,7 @@ fn analyze_disk(
             let expected_len = 3 + info.keys.len() + 1;
             let table_key = number(tid.0);
             let index_key = number(index as u64);
-            let start = vec![
-                Value::Integer(INDEX),
-                table_key.clone(),
-                index_key.clone(),
-            ];
+            let start = vec![Value::Integer(INDEX), table_key.clone(), index_key.clone()];
             let mut entries = 0u64;
             let mut present = vec![0u64; info.keys.len()];
             let mut distinct = vec![0u64; info.keys.len()];
@@ -2820,19 +2816,15 @@ fn analyze_disk(
                 .zip(distinct)
                 .map(|(present, distinct)| crate::stats::PrefixStats { present, distinct })
                 .collect();
-            stats.indexes.insert(
-                stat_key,
-                crate::stats::IndexStats { entries, prefixes },
-            );
+            stats
+                .indexes
+                .insert(stat_key, crate::stats::IndexStats { entries, prefixes });
         }
         computed.push((key, stats));
     }
     let known: std::collections::BTreeSet<String> =
         tx.state.catalog.tables.keys().cloned().collect();
-    tx.state
-        .catalog
-        .stats
-        .retain(|key, _| known.contains(key));
+    tx.state.catalog.stats.retain(|key, _| known.contains(key));
     for (key, stats) in computed {
         tx.state.catalog.stats.insert(key, stats);
     }

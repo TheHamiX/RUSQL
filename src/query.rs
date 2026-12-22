@@ -1140,7 +1140,9 @@ fn expand_statement(
             query_plan: *query_plan,
             statement: Box::new(expand_statement(cat, statement, state, stack)?),
         },
-        Statement::Analyze { table } => Statement::Analyze { table: table.clone() },
+        Statement::Analyze { table } => Statement::Analyze {
+            table: table.clone(),
+        },
         Statement::InsertSelect {
             table,
             columns,

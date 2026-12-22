@@ -78,12 +78,8 @@ pub(crate) fn load_stats(
         if !catalog.tables.contains_key(&name) {
             continue;
         }
-        let text = std::str::from_utf8(value).map_err(|_| {
-            Error::new(
-                ErrorKind::Corruption,
-                "statistics metadata is not UTF-8",
-            )
-        })?;
+        let text = std::str::from_utf8(value)
+            .map_err(|_| Error::new(ErrorKind::Corruption, "statistics metadata is not UTF-8"))?;
         let stats = crate::stats::TableStats::decode(text)
             .map_err(|e| Error::new(ErrorKind::Corruption, e.message))?;
         if catalog.stats.insert(name, stats).is_some() {
