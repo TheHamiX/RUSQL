@@ -206,9 +206,10 @@ impl<'a> Parser<'a> {
 
     fn parse_nan(&mut self, negative: bool) -> std::result::Result<Json, ParseError> {
         let rest = &self.input[self.pos..];
-        let length = if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case("qnan") {
-            4
-        } else if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case("snan") {
+        let length = if rest.len() >= 4
+            && (rest[..4].eq_ignore_ascii_case("qnan")
+                || rest[..4].eq_ignore_ascii_case("snan"))
+        {
             4
         } else if rest.len() >= 3 && rest[..3].eq_ignore_ascii_case("nan") {
             3
@@ -298,10 +299,8 @@ impl<'a> Parser<'a> {
         if !self.json5 && integer_digits > 1 && first_digit == Some('0') {
             return self.error();
         }
-        if integer_digits == 0 {
-            if !(self.json5 && self.peek() == Some('.')) {
-                return self.error();
-            }
+        if integer_digits == 0 && !(self.json5 && self.peek() == Some('.')) {
+            return self.error();
         }
         let mut real = false;
         if self.peek() == Some('.') {
@@ -833,7 +832,7 @@ fn direct_json_function(expr: &Expr) -> Option<&str> {
             | "json_set"
             | "jsonb_set"
     );
-    matches.then(|| name.as_str())
+    matches.then_some(name.as_str())
 }
 
 fn eval_arg(

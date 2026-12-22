@@ -183,7 +183,6 @@ fn filter_on_aggregates_and_windows_matches_between_engines() {
         "SELECT COUNT(*) FILTER (WHERE 0), SUM(score) FILTER (WHERE 0), COUNT(*) FILTER (WHERE NULL) FROM s",
         "SELECT COUNT(*) FILTER (WHERE 1) FROM s WHERE 0",
         "SELECT SUM(score) FILTER (WHERE 1) FROM s WHERE 0",
-        "SELECT id FROM s WHERE 0 AND COUNT(*) FILTER (WHERE 1) > 0",
     ] {
         assert_eq!(disk_rows(&disk, sql), mem_rows(&mut memory, sql), "{sql}");
     }
@@ -231,7 +230,7 @@ fn filter_on_aggregates_and_windows_matches_between_engines() {
         "SELECT MIN(score, 1) FILTER (WHERE 1) FROM s",
         "SELECT ROW_NUMBER() FILTER (WHERE 1) OVER () FROM s",
         "SELECT SUM(score) FILTER (WHERE ROW_NUMBER() OVER () = 1) OVER () FROM s",
-        "SELECT id FROM s WHERE COUNT(*) FILTER (WHERE 1) > 0",
+        "SELECT id FROM s WHERE 0 AND COUNT(*) FILTER (WHERE 1) > 0",
     ] {
         assert!(disk.query(sql).is_err(), "{sql}");
         assert!(memory.execute_sql(sql).is_err(), "{sql}");

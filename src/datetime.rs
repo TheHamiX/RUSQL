@@ -212,27 +212,23 @@ fn parse_iso(text: &str) -> Option<i64> {
             return None;
         }
         if bytes.len() == 10 {
-            return Some(days_from_civil(year, month, day).checked_mul(MS_DAY)?);
+            return days_from_civil(year, month, day).checked_mul(MS_DAY);
         }
         if !matches!(bytes[10], b' ' | b'T') {
             return None;
         }
         let (time, zone) = parse_time_part(&text[11..])?;
-        return Some(
-            days_from_civil(year, month, day)
-                .checked_mul(MS_DAY)?
-                .checked_add(time)?
-                .checked_sub(zone)?,
-        );
+        return days_from_civil(year, month, day)
+            .checked_mul(MS_DAY)?
+            .checked_add(time)?
+            .checked_sub(zone);
     }
     // HH:MM[:SS[.SSS]] with a 2000-01-01 date.
     let (time, zone) = parse_time_part(text)?;
-    Some(
-        days_from_civil(2000, 1, 1)
-            .checked_mul(MS_DAY)?
-            .checked_add(time)?
-            .checked_sub(zone)?,
-    )
+    days_from_civil(2000, 1, 1)
+        .checked_mul(MS_DAY)?
+        .checked_add(time)?
+        .checked_sub(zone)
 }
 
 /// Parse `HH:MM[:SS[.FFF]]` with an optional trailing `Z` or `±HH:MM` zone.
@@ -271,9 +267,9 @@ fn parse_time_part(text: &str) -> Option<(i64, i64)> {
             millis = fraction_ms(&bytes[start..index])?;
         }
     }
-    let zone = if index == bytes.len() {
-        0
-    } else if matches!(bytes[index], b'Z' | b'z') && index + 1 == bytes.len() {
+    let zone = if index == bytes.len()
+        || (index + 1 == bytes.len() && matches!(bytes[index], b'Z' | b'z'))
+    {
         0
     } else if matches!(bytes[index], b'+' | b'-') {
         let sign = if bytes[index] == b'+' { 1i64 } else { -1i64 };
@@ -475,12 +471,10 @@ fn apply_weekday(millis: i64, text: &str) -> Option<i64> {
 }
 
 fn parse_time_shift(text: &str) -> Option<i64> {
-    let (sign, rest) = if let Some(rest) = text.strip_prefix('+') {
-        (1i64, rest)
-    } else if let Some(rest) = text.strip_prefix('-') {
-        (-1i64, rest)
-    } else {
-        (1i64, text)
+    let (sign, rest) = match text.as_bytes().first() {
+        Some(b'+') => (1i64, &text[1..]),
+        Some(b'-') => (-1i64, &text[1..]),
+        _ => (1i64, text),
     };
     let (time, zone) = parse_time_part(rest)?;
     if zone != 0 || time >= MS_DAY {
@@ -491,12 +485,10 @@ fn parse_time_shift(text: &str) -> Option<i64> {
 
 /// Parse `±YYYY-MM-DD[ HH:MM[:SS[.FFF]]]` into signed calendar and time parts.
 fn parse_datetime_shift(text: &str) -> Option<(i64, i64, i64, i64)> {
-    let (sign, rest) = if let Some(rest) = text.strip_prefix('+') {
-        (1i64, rest)
-    } else if let Some(rest) = text.strip_prefix('-') {
-        (-1i64, rest)
-    } else {
-        return None;
+    let (sign, rest) = match text.as_bytes().first() {
+        Some(b'+') => (1i64, &text[1..]),
+        Some(b'-') => (-1i64, &text[1..]),
+        _ => return None,
     };
     let (date, time) = match rest.split_once(' ') {
         Some((date, time)) => (date, Some(time)),
@@ -650,9 +642,7 @@ fn strftime(format: &str, millis: i64, subsec: bool) -> Option<String> {
             out.push(ch);
             continue;
         }
-        let Some(specifier) = chars.next() else {
-            return None;
-        };
+        let specifier = chars.next()?;
         match specifier {
             'd' => out.push_str(&format!("{day:02}")),
             'e' => out.push_str(&format!("{day}")),

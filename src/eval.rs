@@ -245,12 +245,12 @@ pub(crate) fn validate_function(
         "timediff" => arity == 2,
         "json" | "jsonb" | "json_error_position" | "json_quote" => arity == 1,
         "json_array" | "jsonb_array" => true,
-        "json_object" | "jsonb_object" => arity % 2 == 0,
+        "json_object" | "jsonb_object" => arity.is_multiple_of(2),
         "json_array_length" => arity == 1 || arity == 2,
         "json_extract" | "jsonb_extract" => arity >= 2,
         "json_insert" | "jsonb_insert" | "json_replace" | "jsonb_replace" | "json_set"
         | "jsonb_set" | "json_array_insert" | "jsonb_array_insert" => {
-            arity >= 1 && arity % 2 == 1
+            arity >= 1 && !arity.is_multiple_of(2)
         }
         "json_patch" | "jsonb_patch" => arity == 2,
         "json_pretty" => arity == 1 || arity == 2,

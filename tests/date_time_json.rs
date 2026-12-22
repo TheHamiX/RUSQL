@@ -50,14 +50,14 @@ fn r(value: f64) -> Value {
 #[test]
 fn date_and_time_functions_match_between_engines() {
     let dir = temp_dir("date");
-    let mut disk = Database::open(dir.join("app.db")).unwrap();
+    let disk = Database::open(dir.join("app.db")).unwrap();
     let mut memory = MemoryDatabase::new();
 
     let queries = [
         "SELECT date('2024-02-29'), date('2024-02-29','+1 day'), date('2024-02-29','+1 year'), date('2024-02-29','+1 year','floor')",
         "SELECT date('2024-01-31','+1 month'), date('2024-01-31','+1 month','floor'), date('2023-01-01','+1 month','-1 day')",
         "SELECT date('2023-05-17','start of month'), date('2023-05-17','end of month'), date('2023-05-17','start of year'), date('2023-05-17','end of year'), date('2023-05-17','end of day')",
-        "SELECT datetime('2013-10-07 04:23:19.120-04:00'), datetime('2013-10-07T08:23:19.120Z'), datetime('2013-10-07 08:23:19.120')",
+        "SELECT datetime('2013-10-07 04:23:19.120-04:00'), datetime('2013-10-07T08:23:19.120Z'), datetime('2013-10-07 08:23:19.120'), datetime('2013-10-07 08:23:19.120','subsec')",
         "SELECT time('2000-01-01 12:34:56'), time('2000-01-01 12:34:56.789','subsec'), datetime('2000-01-01 12:34:56.789','subsec')",
         "SELECT julianday('2000-01-01 12:00:00'), julianday('2000-01-01'), unixepoch('1970-01-01'), unixepoch('1970-01-01 00:00:01')",
         "SELECT unixepoch('1970-01-01 00:00:01.500','subsec'), datetime(1092941466,'unixepoch')",
@@ -87,11 +87,12 @@ fn date_and_time_functions_match_between_engines() {
     assert_eq!(
         disk_rows(
             &disk,
-            "SELECT datetime('2013-10-07 04:23:19.120-04:00'), datetime('2013-10-07T08:23:19.120Z'), datetime('2013-10-07 08:23:19.120')"
+            "SELECT datetime('2013-10-07 04:23:19.120-04:00'), datetime('2013-10-07T08:23:19.120Z'), datetime('2013-10-07 08:23:19.120'), datetime('2013-10-07 04:23:19.120-04:00','subsec')"
         ),
         vec![vec![
-            t("2013-10-07 08:23:19.120"),
-            t("2013-10-07 08:23:19.120"),
+            t("2013-10-07 08:23:19"),
+            t("2013-10-07 08:23:19"),
+            t("2013-10-07 08:23:19"),
             t("2013-10-07 08:23:19.120"),
         ]]
     );
@@ -155,7 +156,7 @@ fn date_and_time_functions_match_between_engines() {
 #[test]
 fn json_scalar_functions_match_between_engines() {
     let dir = temp_dir("json");
-    let mut disk = Database::open(dir.join("app.db")).unwrap();
+    let disk = Database::open(dir.join("app.db")).unwrap();
     let mut memory = MemoryDatabase::new();
 
     let queries = [
@@ -170,7 +171,7 @@ fn json_scalar_functions_match_between_engines() {
         "SELECT json_type('{\"a\":[2,3.5,true,false,null,\"x\"]}'), json_type('{\"a\":[2,3.5,true,false,null,\"x\"]}','$.a[0]'), json_type('{\"a\":[2,3.5,true,false,null,\"x\"]}','$.a[1]'), json_type('{\"a\":[2,3.5,true,false,null,\"x\"]}','$.a[2]'), json_type('{\"a\":[2,3.5,true,false,null,\"x\"]}','$.a[4]')",
         "SELECT json_array_length('[1,2,3,4]'), json_array_length('[1,2,3,4]','$'), json_array_length('[1,2,3,4]','$[2]'), json_array_length('{\"one\":[1,2,3]}'), json_array_length('{\"one\":[1,2,3]}','$.one'), json_array_length('{\"one\":[1,2,3]}','$.two')",
         "SELECT json_extract('{\"a\":2,\"c\":[4,5,{\"f\":7}]}','$'), json_extract('{\"a\":2,\"c\":[4,5,{\"f\":7}]}','$.c'), json_extract('{\"a\":2,\"c\":[4,5,{\"f\":7}]}','$.c[2].f'), json_extract('{\"a\":2,\"c\":[4,5],\"f\":7}','$.c','$.a'), json_extract('{\"a\":2,\"c\":[4,5],\"f\":7}','$.x','$.a')",
-        "SELECT json_extract('{\"a\":\"xyz\"}','$.a'), json_extract('{\"a\":null}','$.a'), json_extract('true'), json_extract('false'), json_extract('null'), json_extract('[1,2,3]','$[#-1]')",
+        "SELECT json_extract('{\"a\":\"xyz\"}','$.a'), json_extract('{\"a\":null}','$.a'), json_extract('true','$'), json_extract('false','$'), json_extract('null','$'), json_extract('[1,2,3]','$[#-1]')",
         "SELECT json_insert('{\"a\":2,\"c\":4}','$.a',99), json_insert('{\"a\":2,\"c\":4}','$.e',99), json_insert('[1,2,3,4]','$[#]',99), json_insert('[1,[2,3],4]','$[1][#]',99)",
         "SELECT json_replace('{\"a\":2,\"c\":4}','$.a',99), json_replace('{\"a\":2,\"c\":4}','$.e',99), json_set('{\"a\":2,\"c\":4}','$.e',99), json_set('{\"a\":2,\"c\":4}','$.c','[97,96]'), json_set('{\"a\":2,\"c\":4}','$.c',json('[97,96]'))",
         "SELECT json_array_insert('[1,2,3]','$[1]','new'), json_array_insert('{\"a\":[1,2,3]}','$.a[0]','new')",
@@ -231,7 +232,7 @@ fn json_scalar_functions_match_between_engines() {
     assert_eq!(
         disk_rows(
             &disk,
-            "SELECT json_extract('{\"a\":\"xyz\"}','$.a'), json_extract('{\"a\":null}','$.a'), json_extract('true'), json_extract('false'), json_extract('null'), json_extract('[1,2,3]','$[#-1]')"
+            "SELECT json_extract('{\"a\":\"xyz\"}','$.a'), json_extract('{\"a\":null}','$.a'), json_extract('true','$'), json_extract('false','$'), json_extract('null','$'), json_extract('[1,2,3]','$[#-1]')"
         ),
         vec![vec![t("xyz"), Value::Null, i(1), i(0), Value::Null, i(3)]]
     );
@@ -268,7 +269,7 @@ fn json_scalar_functions_match_between_engines() {
 #[test]
 fn json_errors_nulls_and_empty_inputs_match_between_engines() {
     let dir = temp_dir("json-edges");
-    let mut disk = Database::open(dir.join("app.db")).unwrap();
+    let disk = Database::open(dir.join("app.db")).unwrap();
     let mut memory = MemoryDatabase::new();
 
     for sql in [
