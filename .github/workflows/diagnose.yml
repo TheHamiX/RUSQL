@@ -16,8 +16,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Short diagnostics
-        run: |
-          cargo check --all-targets --message-format=short 2>&1 | grep -E ": (error|warning)" | head -200 || true
-          echo "---- fmt diff ----"
-          cargo fmt --all -- --check 2>&1 | head -400 || true
+      - name: Compiler diagnostics
+        run: cargo check --all-targets --message-format=short 2>&1 | tail -120
+      - name: Formatting
+        if: always()
+        run: cargo fmt --all -- --check 2>&1 | tail -200

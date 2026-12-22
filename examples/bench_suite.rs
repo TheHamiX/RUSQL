@@ -29,7 +29,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use rusql::storage::io::{io_counters, reset_io_counters};
 use rusql::storage::pager::{cache_counters, reset_cache_counters};
 use rusql::storage::wal::sidecar;
-use rusql::{Database, PreparedStatement, QueryResult, Result as SqlResult, Row, Value};
+use rusql::{Database, DatabaseResult, PreparedStatement, QueryResult, Row, Value};
 
 type Fail = Box<dyn StdError>;
 
@@ -475,7 +475,7 @@ fn event_row(index: usize) -> Row {
     ]
 }
 
-fn seed_database(dir: &Path, profile: &Profile) -> SqlResult<Database> {
+fn seed_database(dir: &Path, profile: &Profile) -> DatabaseResult<Database> {
     let mut db = Database::open(dir.join(DB))?;
     db.execute_atomic(SCHEMA)?;
     let rows = profile.rows;
