@@ -276,6 +276,12 @@ fn describe_select(
         details.push(constant_detail());
         return Ok(());
     };
+    let reversed = if memory {
+        None
+    } else {
+        plan::reverse_inner_join(catalog, from, select.where_clause.as_ref(), bindings)
+    };
+    let from = reversed.as_ref().unwrap_or(from);
     let table = crate::query::table(catalog, bindings, &from.name)?;
     let label = crate::query::table_label(&from.name, &from.alias);
     let labels = vec![label.clone(), from.name.clone()];

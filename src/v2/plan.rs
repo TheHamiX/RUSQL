@@ -763,6 +763,86 @@ pub(crate) fn plan_table_indexes(
     plan_table_indexes_details(table, labels, allow_unqualified, predicate, bindings, stats).plan
 }
 
+/// Compare both driving inputs of a two-table, qualified inner equijoin.
+/// Keep outer joins, USING/NATURAL layouts and nontrivial ON expressions
+/// in their existing order. The executor restores written column positions.
+pub(crate) fn reverse_inner_join(
+    catalog: &Catalog,
+    from: &crate::ast::TableRef,
+    predicate: Option<&Expr>,
+    bindings: &Bindings<'_>,
+) -> Option<crate::ast::TableRef> {
+    let [join] = from.joins.as_slice() else {
+        return None;
+    };
+    let predicate = predicate?;
+    let on = join.on.as_ref()?;
+    if join.kind != crate::ast::JoinKind::Inner
+        || join.natural
+        || !join.using.is_empty()
+        || from.name.eq_ignore_ascii_case(&join.table)
+    {
+        return None;
+    }
+    let Expr::Binary {
+        left: a,
+        op: BinaryOp::Eq,
+        right: b,
+    } = on
+    else {
+        return None;
+    };
+    if ![a.as_ref(), b.as_ref()]
+        .iter()
+        .all(|e| matches!(e, Expr::Column { table: Some(_), .. }))
+    {
+        return None;
+    }
+    let left = catalog.tables.get(&from.name.to_ascii_lowercase())?;
+    let right = catalog.tables.get(&join.table.to_ascii_lowercase())?;
+    if [&from.name, &join.table]
+        .iter()
+        .any(|n| catalog.temp.tables.contains_key(&n.to_ascii_lowercase()))
+    {
+        return None;
+    }
+    let ll = crate::query::table_label(&from.name, &from.alias);
+    let rl = crate::query::table_label(&join.table, &join.alias);
+    let driving_cost = |table, label: &String| {
+        plan_access_details(
+            catalog,
+            table,
+            std::slice::from_ref(label),
+            false,
+            Some(predicate),
+            bindings,
+        )
+    };
+    let right_plan = driving_cost(right, &rl);
+    if matches!(right_plan.plan, AccessPlan::Scan) {
+        return None;
+    }
+    let probe = |outer: &Table, outer_label: &str, inner: &Table, inner_label: &str| {
+        let names = crate::exec::column_names(outer_label, &outer.columns);
+        let pairs = super::disk_query::join_equality_pairs(on, inner_label, &inner.columns, &names);
+        let keys = pairs
+            .iter()
+            .map(|(name, _)| name.to_ascii_lowercase())
+            .collect();
+        choose_equality_prefix_plan(catalog, inner, &keys).map(|(_, cost)| cost)
+    };
+    let reversed = right_plan.cost * (1.0 + probe(right, &rl, left, &ll)?);
+    let original = driving_cost(left, &ll).cost
+        * (1.0 + probe(left, &ll, right, &rl).unwrap_or_else(|| scan_cost_of(catalog, right)));
+    if reversed >= original {
+        return None;
+    }
+    let mut result = from.clone();
+    std::mem::swap(&mut result.name, &mut result.joins[0].table);
+    std::mem::swap(&mut result.alias, &mut result.joins[0].alias);
+    Some(result)
+}
+
 /// Choose the longest useful equality prefix and its estimated probe cost.
 pub(crate) fn choose_equality_prefix_plan(
     catalog: &Catalog,

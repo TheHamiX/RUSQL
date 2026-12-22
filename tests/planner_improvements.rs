@@ -330,3 +330,46 @@ CREATE TABLE c(k INT, n INT);
         "{reference_error}"
     );
 }
+
+#[test]
+fn selective_right_input_can_drive_an_inner_join_without_swapping_sql_columns() {
+    let temp = Temp::new();
+    let path = temp.path("driving.db");
+    let mut options = rusql::Database::default_options();
+    options.query_limits.max_join_pairs = 3;
+    let mut db = rusql::Database::open_with_options(path, options).unwrap();
+    db.execute_atomic("CREATE TABLE items(id INT PRIMARY KEY, owner INT); CREATE INDEX item_owner ON items(owner); CREATE TABLE owners(id INT PRIMARY KEY, team INT); CREATE INDEX owner_team ON owners(team)").unwrap();
+    db.bulk_insert(
+        "owners",
+        &[],
+        (0..100).map(|i| Ok(vec![Value::Integer(i), Value::Integer(i % 50)])),
+    )
+    .unwrap();
+    db.bulk_insert(
+        "items",
+        &[],
+        (0..100).map(|i| Ok(vec![Value::Integer(i + 100), Value::Integer(i)])),
+    )
+    .unwrap();
+    db.execute_sql("ANALYZE").unwrap();
+    let sql = "SELECT * FROM items i JOIN owners o ON o.id=i.owner WHERE o.team=2 ORDER BY i.id";
+    let explain = disk::plan(&mut db, sql);
+    assert!(explain[0].starts_with("SEARCH o "), "{explain:?}");
+    assert!(explain[1].starts_with("SEARCH i "), "{explain:?}");
+    let (names, rows) = last_select(db.execute_sql(sql).unwrap());
+    assert_eq!(names, ["id", "owner", "id", "team"]);
+    assert_eq!(
+        rows,
+        [[102, 2, 2, 2], [152, 52, 52, 2]].map(|r| r.map(Value::Integer).to_vec())
+    );
+    assert!(db
+        .execute_sql("SELECT * FROM items i LEFT JOIN owners o ON o.id=i.owner WHERE o.team=2")
+        .is_err());
+    assert_eq!(
+        disk::rows(
+            &mut db,
+            "SELECT COUNT(*) FROM items i JOIN owners o ON i.owner=o.id WHERE o.team=222"
+        ),
+        vec![vec![Value::Integer(0)]]
+    );
+}

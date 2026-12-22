@@ -993,6 +993,20 @@ fn source(
         out.push(&[])?;
         return Ok((out.finish()?, Vec::new()));
     };
+    let reversed = if from.joins.len() == 1
+        && context.local(&from.name)?.is_none()
+        && context.local(&from.joins[0].table)?.is_none()
+    {
+        plan::reverse_inner_join(
+            context.source.catalog(),
+            from,
+            select.where_clause.as_ref(),
+            bindings,
+        )
+    } else {
+        None
+    };
+    let from = reversed.as_ref().unwrap_or(from);
     let table = context.table(&from.name)?;
     let label = crate::query::table_label(&from.name, &from.alias);
     let mut names = crate::exec::column_names(&label, &table.columns);
@@ -1088,13 +1102,14 @@ fn source(
                 label: right_label.clone(),
                 key: right_label.to_ascii_lowercase(),
                 on,
-                slot: position + 1,
+                slot: if reversed.is_some() { 0 } else { position + 1 },
             });
             let right_scope = crate::validate::table_scope(right, &right_label);
             left_scope.entries.extend(right_scope.entries);
         }
     }
-    let mut blocks: Vec<(usize, usize, usize)> = vec![(0, 0, table.columns.len())];
+    let mut blocks: Vec<(usize, usize, usize)> =
+        vec![(usize::from(reversed.is_some()), 0, table.columns.len())];
     let mut joined: BTreeSet<String> = BTreeSet::new();
     joined.insert(label.to_ascii_lowercase());
     let mut remaining: Vec<usize> = (0..steps.len()).collect();
