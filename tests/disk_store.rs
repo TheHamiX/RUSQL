@@ -755,3 +755,41 @@ fn savepoint_branches_keep_their_own_reclamation_history() {
     assert_eq!(store.snapshot().get(&key(1)).unwrap(), Some(vec![3; 7000]));
     assert_eq!(store.snapshot().get(&key(2)).unwrap(), Some(vec![2; 7000]));
 }
+
+#[test]
+fn small_values_stay_in_their_leaves_and_respect_load_limits() {
+    let temp = Temp::new();
+    let path = temp.file();
+    let mut store = DiskStore::create_new(&path, options()).unwrap();
+    let mut tx = store.begin().unwrap();
+    for i in 0..8 {
+        tx.put(key(i), vec![i as u8; 200]).unwrap();
+    }
+    store.commit(tx).unwrap();
+    drop(store);
+    let bytes = std::fs::metadata(sidecar(&path, ".pages")).unwrap().len();
+    let store = DiskStore::open(
+        &path,
+        PagerOptions {
+            max_value_bytes: 199,
+            ..options()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        store.snapshot().get(&key(2)).unwrap_err().kind,
+        StorageErrorKind::Limit
+    );
+    drop(store);
+    let store = DiskStore::open(&path, options()).unwrap();
+    for i in 0..8 {
+        assert_eq!(
+            store.snapshot().get(&key(i)).unwrap(),
+            Some(vec![i as u8; 200])
+        );
+    }
+    assert!(
+        bytes <= 9 * 4096,
+        "one header and eight immutable leaves, got {bytes} bytes"
+    );
+}

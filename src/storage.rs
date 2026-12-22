@@ -10,6 +10,7 @@
 
 pub mod fault;
 pub mod io;
+pub(crate) mod packed;
 pub mod pager;
 pub mod wal;
 pub use wal::{StorageError, StorageErrorKind, StorageResult};

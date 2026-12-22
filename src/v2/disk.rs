@@ -68,16 +68,21 @@ fn sql_error(e: impl std::fmt::Display) -> crate::Error {
     crate::Error::new(e.to_string())
 }
 fn encode_row(row: &Row, max: usize) -> crate::Result<Vec<u8>> {
-    codec::encode(
-        &WriteBatch {
-            puts: vec![(TableId(1), RowId(1), row.clone())],
-            ..Default::default()
-        },
-        max,
-    )
-    .map_err(sql_error)
+    let mut bytes = Vec::with_capacity(32);
+    bytes.extend_from_slice(b"R2R1");
+    crate::storage::packed::values(&mut bytes, row, max).map_err(sql_error)?;
+    Ok(bytes)
 }
 fn decode_row(b: &[u8]) -> crate::Result<Row> {
+    if let Some(payload) = b.strip_prefix(b"R2R1") {
+        let mut reader = crate::storage::packed::Reader(payload);
+        let values = reader.values().map_err(sql_error)?;
+        if !reader.0.is_empty() {
+            return Err(sql_error("trailing disk row bytes"));
+        }
+        return Ok(values);
+    }
+    // Old disk rows were encoded as one-entry logical redo batches.
     let mut x = codec::decode(b).map_err(sql_error)?;
     if x.puts.len() != 1 {
         return Err(sql_error("invalid disk row"));
@@ -4777,4 +4782,49 @@ fn rebuild_indexes(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod row_format_tests {
+    use super::*;
+
+    #[test]
+    fn small_rows_keep_exact_types_read_old_batches_and_reject_malformed_bytes() {
+        let row = vec![
+            Value::Integer(7),
+            Value::Integer(i64::MIN),
+            Value::Integer(i64::MAX),
+            Value::Real(-0.0),
+            Value::Real(f64::from_bits(0x7ff8000000000007)),
+            Value::Null,
+            Value::Text("سلام".into()),
+            Value::Blob(vec![255; 8]),
+            Value::Boolean(true),
+            Value::Boolean(false),
+        ];
+        let old = codec::encode(
+            &super::super::WriteBatch {
+                puts: vec![(TableId(1), RowId(1), row.clone())],
+                ..Default::default()
+            },
+            4096,
+        )
+        .unwrap();
+        let new = encode_row(&row, 4096).unwrap();
+        for bytes in [&old, &new] {
+            assert!(super::super::write_batch::same_stored_row(
+                &row,
+                &decode_row(bytes).unwrap()
+            ));
+        }
+        assert!(new.len() < old.len() / 2, "{} vs {}", new.len(), old.len());
+        assert_eq!(encode_row(&row, new.len()).unwrap(), new);
+        assert!(encode_row(&row, new.len() - 1).is_err());
+        for i in 0..new.len() {
+            assert!(decode_row(&new[..i]).is_err());
+        }
+        let mut trailing = new;
+        trailing.push(0);
+        assert!(decode_row(&trailing).is_err());
+    }
 }

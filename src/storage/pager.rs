@@ -16,6 +16,7 @@ use std::ops::Bound as RangeBound;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
+mod packed_nodes;
 const PAGE: usize = 4096;
 const PAYLOAD: usize = PAGE - 48;
 static CACHE_HITS: AtomicU64 = AtomicU64::new(0);
@@ -70,6 +71,7 @@ struct ValueRef {
     page: PageId,
     len: u64,
     deleted: bool,
+    inline: Option<Arc<[u8]>>,
 }
 #[derive(Clone)]
 enum Node {
@@ -646,12 +648,14 @@ impl PagedMap {
                 page: next_page,
                 len: value.len() as u64,
                 deleted: false,
+                inline: None,
             }
         } else {
             ValueRef {
                 page: 0,
                 len: 0,
                 deleted: true,
+                inline: None,
             }
         };
         let mut children = if self.root == 0 {
@@ -757,7 +761,7 @@ impl Inner {
         let mut bytes = [0u8; PAGE];
         read_exact_at(self.backend.as_mut(), offset, &mut bytes)?;
         if &bytes[..4] != b"PGV2"
-            || !matches!(bytes[4], 1..=3)
+            || !matches!(bytes[4], 1..=5)
             || bytes[5..8].iter().any(|&byte| byte != 0)
             || u64at(&bytes, 8) != id
             || bytes[32..36].iter().any(|&byte| byte != 0)
@@ -850,10 +854,9 @@ impl Inner {
             }
         }
         if let Node::Leaf(entries) = &node {
-            if entries
-                .iter()
-                .any(|(_, value)| value.page >= id || (value.page == 0) != (value.len == 0))
-            {
+            if entries.iter().any(|(_, value)| {
+                value.page >= id || (value.page == 0 && value.inline.is_none()) != (value.len == 0)
+            }) {
                 return Err(corrupt("value reference is not older than its leaf"));
             }
         }
@@ -880,6 +883,9 @@ impl Inner {
                 StorageErrorKind::Limit,
                 "stored value exceeds load budget",
             ));
+        }
+        if let Some(bytes) = &r.inline {
+            return Ok(bytes.to_vec());
         }
         let mut output = Vec::with_capacity(len);
         let mut id = r.page;
@@ -1064,33 +1070,7 @@ impl PagerWrite {
         // descriptor is journaled. Their sequence is already fixed; the WAL
         // LSN is not needed to order private page writes.
         self.failed = true;
-        let reference = if let Some(value) = value {
-            let mut page: u64 = 0;
-            for chunk in value.chunks(PAYLOAD - 8).rev() {
-                let mut bytes = page.to_le_bytes().to_vec();
-                bytes.extend_from_slice(chunk);
-                page = alloc_page(
-                    &mut inner,
-                    3,
-                    &bytes,
-                    page,
-                    self.current.generation,
-                    self.current.lsn,
-                    true,
-                )?;
-            }
-            ValueRef {
-                page,
-                len: value.len() as u64,
-                deleted: false,
-            }
-        } else {
-            ValueRef {
-                page: 0,
-                len: 0,
-                deleted: true,
-            }
-        };
+        let reference = write_value(&mut inner, value, self.current)?;
         let mut children = if self.current.root == 0 {
             write_nodes(
                 &mut inner,
@@ -1300,6 +1280,45 @@ fn insert(
     };
     write_nodes(inner, node, generation, lsn, reuse)
 }
+fn write_value(
+    inner: &mut Inner,
+    value: Option<Vec<u8>>,
+    root: PagerRoot,
+) -> StorageResult<ValueRef> {
+    let reference = if value
+        .as_ref()
+        .is_some_and(|v| !v.is_empty() && v.len() <= packed_nodes::INLINE)
+    {
+        let value = value.unwrap();
+        ValueRef {
+            page: 0,
+            len: value.len() as u64,
+            deleted: false,
+            inline: Some(Arc::from(value)),
+        }
+    } else if let Some(value) = value {
+        let mut page: u64 = 0;
+        for chunk in value.chunks(PAYLOAD - 8).rev() {
+            let mut bytes = page.to_le_bytes().to_vec();
+            bytes.extend_from_slice(chunk);
+            page = alloc_page(inner, 3, &bytes, page, root.generation, root.lsn, true)?;
+        }
+        ValueRef {
+            page,
+            len: value.len() as u64,
+            deleted: false,
+            inline: None,
+        }
+    } else {
+        ValueRef {
+            page: 0,
+            len: 0,
+            deleted: true,
+            inline: None,
+        }
+    };
+    Ok(reference)
+}
 fn write_nodes(
     inner: &mut Inner,
     node: Node,
@@ -1307,7 +1326,14 @@ fn write_nodes(
     lsn: u64,
     reuse: bool,
 ) -> StorageResult<Vec<(Key, PageId)>> {
-    let (kind, data) = encode_node(&node)?;
+    // A map opened on a mixed tree must retain inline values when copying
+    // a leaf through the standalone write API as well.
+    let inline = matches!(&node, Node::Leaf(entries) if entries.iter().any(|(_, value)| value.inline.is_some()));
+    let (kind, data) = if reuse || inline {
+        packed_nodes::encode(&node)?
+    } else {
+        encode_node(&node)?
+    };
     if data.len() <= PAYLOAD {
         let key = first_key(&node);
         let min = node_min(&node);
@@ -1487,6 +1513,9 @@ impl<'a> Decoder<'a> {
     }
 }
 fn decode_node(kind: u8, data: &[u8]) -> StorageResult<Node> {
+    if matches!(kind, packed_nodes::LEAF | packed_nodes::BRANCH) {
+        return packed_nodes::decode(kind, data);
+    }
     let mut d = Decoder { bytes: data, at: 0 };
     let n = d.u32()? as usize;
     if n == 0 || n > PAYLOAD / 8 {
@@ -1518,6 +1547,7 @@ fn decode_node(kind: u8, data: &[u8]) -> StorageResult<Node> {
                         page,
                         len,
                         deleted: flag == 1,
+                        inline: None,
                     },
                 ));
             }
