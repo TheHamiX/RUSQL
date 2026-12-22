@@ -62,7 +62,11 @@ setters for connection-local `foreign_keys`, `case_sensitive_like`,
 and persisted `ANALYZE` table/index statistics with DDL/DML invalidation,
 stats-aware cost estimates plus `EXPLAIN` and `EXPLAIN QUERY PLAN` plan output;
 then planner OR/IN index unions, covering/index-only reads and cost-ordered
-disk joins with collation-safe equality probes.
+disk joins with collation-safe equality probes; and deterministic fuzz,
+property and differential suites for lexer/parser, SQL evaluation, WAL/page
+decoders, SQLite import, transactions, resource limits, concurrency,
+corruption/crash cases and path/symlink security with documented seeds wired
+into CI.
 
 RUSQL still writes only its own file format and dialect; remaining catch-up is
 behavioral parity, not byte compatibility. Known SQLite gaps that still need

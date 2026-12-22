@@ -30,7 +30,7 @@ readers, WAL and page projection have their own documented semantics and limits.
 | Recoverable files | Versioned completion/checksum metadata, bounded byte pages, synced whole-file redo journal, repeatable recovery, poisoned indeterminate commits, legacy migration | storage unit failure/crash tests, recovery, storage, db health tests |
 | Coordination | Multiple shared read-only readers or one exclusive writer; bounded busy wait; lock release on drop/process death; read-only CLI | concurrency, connection_cli, hardening |
 | Workload control | Source/output/group/order/DISTINCT/hash payload and row ceilings, modeled work/cancel, simple SELECT streaming cursor and bounded fallback | query_limits, execution_limits, cursor, topk |
-| Integration | Rust 1.89, formatting, denied Clippy warnings, debug/release/doc suites, executable examples and CLI recovery/interchange smoke | VALIDATION.md and configured CI |
+| Integration | Rust 1.89, formatting, denied Clippy warnings, debug/release/doc suites, executable examples and CLI recovery/interchange smoke; deterministic fuzz/differential/corruption/crash targets with documented seeds | VALIDATION.md, FUZZING.md and configured CI |
 
 ## SQL and integrity rulings
 
@@ -256,7 +256,11 @@ and no disk format version changed. Unreleased work after 0.5.0 adds GROUPS and
 EXCLUDE window frames, aggregate and window FILTER clauses, seven date/time and
 text JSON scalar functions (JSONB uses a private RUSQL BLOB envelope),
 planner OR/IN index unions, covering index-only reads and cost-ordered disk
-joins with collation-safe equality probes, and PRAGMA setters for
+joins with collation-safe equality probes, deterministic fuzz, property and
+differential targets for lexer/parser, SQL evaluation, WAL/page decoders,
+SQLite import, transactions, resource limits, concurrency, corruption/crash
+and path/symlink security (documented seeds in [FUZZING.md](FUZZING.md)), and
+PRAGMA setters for
 `foreign_keys`, `case_sensitive_like`, `busy_timeout`, transactional persisted
 `user_version` and fixed `journal_mode` reporting (legacy saves add an optional
 `USER_VERSION` record only when nonzero).
