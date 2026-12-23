@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Add an interactive disk shell, filtered `.schema` and `.dump` commands and a shared incremental statement reader for scripts and restore. Preserve multiline triggers and enforce the eight-level `.read` nesting limit.
+- Spill window partitions, peer boundaries and result columns in bounded batches while preserving original ordinals and SQL frame semantics.
+
 - **Upgrade notice.** Back up the database before writing with this branch. The reader accepts earlier row and page formats. Earlier binaries cannot read newly written packed pages. [Migration procedure](docs/DISK.md#file-compatibility-and-migration).
 - Pack short values inline, batch page changes and reuse decoded nodes. Cache parsed statements and committed schemas, stop index probes at range boundaries, reduce writes for unchanged indexes and choose selective driving tables for eligible inner joins.
 - Verify the live disk tree in `PRAGMA quick_check` and verify index contents and local constraints in `PRAGMA integrity_check`. Preserve checkpoint roots during page reuse.

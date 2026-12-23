@@ -451,7 +451,7 @@ SELECT * FROM notes WHERE id = 2;
         ".unknown_command\n",
         ".mode box\n",
         ".headers maybe\n",
-        ".schema pattern\n",
+        ".schema too many\n",
     ] {
         let output = run_cli(&[dest.to_str().unwrap(), "-f", "-"], Some(script));
         assert!(!output.status.success(), "accepted {script}");

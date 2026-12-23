@@ -76,11 +76,11 @@ Also delivered on the engine branch are packed pages and rows, batched
 page updates, per-generation catalog and page caching, real disk consistency
 checks, selective index joins, all eleven built-in window functions, `total`,
 `group_concat`, `string_agg`, JSON operators and JSON/JSONB aggregates.
+The disk CLI supports multiline interactive input and filtered schema and SQL dumps.
 See [DISK.md](DISK.md#file-compatibility-and-migration) before upgrading.
 
 Known SQLite gaps include `WITHOUT ROWID` tables, table-valued JSON functions,
-timezone-aware `localtime`, `WITHOUT ROWID` and virtual-table import,
-interactive CLI mode, CLI `.schema` and `.dump` pattern filters and writing
+timezone-aware `localtime`, `WITHOUT ROWID` and virtual-table import, and writing
 SQLite database files.
 Further releases may also select full index tombstone cleanup or stronger
 platform/hardware durability certification.

@@ -202,56 +202,86 @@ impl Snapshot {
         output.flush().map_err(io_error)
     }
 
-    pub fn dump_sql(&self, mut output: impl Write) -> Result<()> {
-        let control = ExecutionControl::new(
-            self.options.execution_limits,
-            self.options.cancellation.clone(),
-        );
-        control.step(0)?;
-        schema(&self.state.catalog, &mut output).map_err(io_error)?;
-        for table in self.state.catalog.tables.values() {
-            for item in self.scan_main(&table.name)? {
-                control.step(1)?;
-                let (_, row) = item?;
-                output.write_all(b"INSERT INTO ").map_err(io_error)?;
-                quoted(&mut output, &table.name, b'"').map_err(io_error)?;
-                output.write_all(b" (").map_err(io_error)?;
-                for (i, column) in table.columns.iter().enumerate() {
-                    if i > 0 {
-                        output.write_all(b", ").map_err(io_error)?;
-                    }
-                    quoted(&mut output, &column.name, b'"').map_err(io_error)?;
-                }
-                output.write_all(b") VALUES (").map_err(io_error)?;
-                for (i, value) in row.iter().enumerate() {
-                    if i > 0 {
-                        output.write_all(b", ").map_err(io_error)?;
-                    }
-                    literal(&mut output, value).map_err(io_error)?;
-                }
-                output.write_all(b");\n").map_err(io_error)?;
-            }
-        }
-        for trigger in self.state.catalog.triggers.values() {
-            let sql = crate::render::trigger_sql(trigger).map_err(io_error)?;
-            output.write_all(sql.as_bytes()).map_err(io_error)?;
-            output.write_all(b"\n").map_err(io_error)?;
-        }
-        output.flush().map_err(io_error)
+    pub fn dump_sql(&self, output: impl Write) -> Result<()> {
+        self.dump_sql_filtered(output, |_| true)
+    }
+
+    /// Emit tables and views whose names pass the predicate, together with
+    /// their rows, indexes, constraints and triggers. The caller chooses any
+    /// additional tables needed by foreign keys, views or trigger bodies.
+    pub fn dump_sql_filtered(
+        &self,
+        output: impl Write,
+        include: impl Fn(&str) -> bool,
+    ) -> Result<()> {
+        self.write_sql(output, include, true)
     }
 
     /// Emit only schema definitions (tables, indexes, views and triggers).
-    pub fn schema_sql(&self, mut output: impl Write) -> Result<()> {
+    pub fn schema_sql(&self, output: impl Write) -> Result<()> {
+        self.schema_sql_filtered(output, |_| true)
+    }
+
+    /// Emit definitions for selected owner names, excluding data rows.
+    pub fn schema_sql_filtered(
+        &self,
+        output: impl Write,
+        include: impl Fn(&str) -> bool,
+    ) -> Result<()> {
+        self.write_sql(output, include, false)
+    }
+    fn write_sql(
+        &self,
+        mut output: impl Write,
+        include: impl Fn(&str) -> bool,
+        with_rows: bool,
+    ) -> Result<()> {
         let control = ExecutionControl::new(
             self.options.execution_limits,
             self.options.cancellation.clone(),
         );
         control.step(0)?;
-        schema(&self.state.catalog, &mut output).map_err(io_error)?;
-        for trigger in self.state.catalog.triggers.values() {
+        schema(&self.state.catalog, &mut output, &include).map_err(io_error)?;
+        if with_rows {
+            for table in self
+                .state
+                .catalog
+                .tables
+                .values()
+                .filter(|table| include(&table.name))
+            {
+                for item in self.scan_main(&table.name)? {
+                    control.step(1)?;
+                    let (_, row) = item?;
+                    output.write_all(b"INSERT INTO ").map_err(io_error)?;
+                    quoted(&mut output, &table.name, b'"').map_err(io_error)?;
+                    output.write_all(b" (").map_err(io_error)?;
+                    for (i, column) in table.columns.iter().enumerate() {
+                        if i > 0 {
+                            output.write_all(b", ").map_err(io_error)?;
+                        }
+                        quoted(&mut output, &column.name, b'"').map_err(io_error)?;
+                    }
+                    output.write_all(b") VALUES (").map_err(io_error)?;
+                    for (i, value) in row.iter().enumerate() {
+                        if i > 0 {
+                            output.write_all(b", ").map_err(io_error)?;
+                        }
+                        literal(&mut output, value).map_err(io_error)?;
+                    }
+                    output.write_all(b");\n").map_err(io_error)?;
+                }
+            }
+        }
+        for trigger in self
+            .state
+            .catalog
+            .triggers
+            .values()
+            .filter(|t| include(&t.table))
+        {
             let sql = crate::render::trigger_sql(trigger).map_err(io_error)?;
-            output.write_all(sql.as_bytes()).map_err(io_error)?;
-            output.write_all(b"\n").map_err(io_error)?;
+            writeln!(output, "{};", sql.trim_end_matches(';')).map_err(io_error)?;
         }
         output.flush().map_err(io_error)
     }
@@ -459,8 +489,12 @@ fn literal(output: &mut impl Write, value: &Value) -> io::Result<()> {
 
 // Schema alone is resident metadata. Emit one definition at a time, retaining
 // the compatibility dump's canonical/custom backing-index reconstruction rules.
-fn schema(cat: &Catalog, output: &mut impl Write) -> io::Result<()> {
-    for table in cat.tables.values() {
+fn schema(
+    cat: &Catalog,
+    output: &mut impl Write,
+    include: &impl Fn(&str) -> bool,
+) -> io::Result<()> {
+    for table in cat.tables.values().filter(|table| include(&table.name)) {
         let constraints = crate::constraints::schema_create_lines(cat, table);
         output.write_all(b"CREATE TABLE ")?;
         quoted(output, &table.name, b'"')?;
@@ -586,13 +620,16 @@ fn schema(cat: &Catalog, output: &mut impl Write) -> io::Result<()> {
     // Invoke the existing clause renderer per table, rather than building the
     // entire schema's SQL string or a whole-database foreign-key statement list.
     for (name, constraints) in &cat.constraints {
+        if !include(name) {
+            continue;
+        }
         let mut one = Catalog::default();
         one.constraints.insert(name.clone(), constraints.clone());
         for line in crate::constraints::schema_foreign_lines(&one) {
             output.write_all(line.as_bytes())?;
         }
     }
-    for view in cat.views.values() {
+    for view in cat.views.values().filter(|view| include(&view.name)) {
         let sql = crate::render::view_sql(view).map_err(|e| std::io::Error::other(e.message))?;
         output.write_all(sql.as_bytes())?;
         output.write_all(b"\n")?;
@@ -608,165 +645,20 @@ fn drop_index(output: &mut impl Write, table: &str, name: &str) -> io::Result<()
     output.write_all(b";\n")
 }
 
+#[path = "disk_script.rs"]
+mod script;
+pub use script::{ScriptItem, ScriptReader};
+
 /// Split a UTF-8 script with one bounded statement buffer. Delimiters inside
-/// strings, quoted identifiers, and nested block/line comments are preserved.
-/// Callbacks can execute incrementally; callers supply their own atomic scope.
+/// strings, quoted identifiers, triggers and nested comments are preserved.
 pub fn statements(
     input: impl Read,
     max: usize,
     mut execute: impl FnMut(&str) -> Result<()>,
 ) -> Result<()> {
-    let mut input = BufReader::new(input).bytes().peekable();
-    let mut statement = Vec::new();
-    let mut quote = None;
-    let mut comments = 0usize;
-    let mut line = false;
-    let mut word = Vec::new();
-    let mut word_count = 0u8;
-    let mut create = false;
-    let mut trigger = false;
-    let mut trigger_body = false;
-    let mut case_depth = 0usize;
-    while let Some(byte) = input.next() {
-        let byte = byte.map_err(io_error)?;
-        push_statement(&mut statement, byte, max)?;
-        let in_code = !line && comments == 0 && quote.is_none();
-        if in_code && (byte.is_ascii_alphanumeric() || byte == b'_') {
-            word.push(byte);
-        } else if !word.is_empty() {
-            let closed =
-                trigger && trigger_body && case_depth == 0 && word.eq_ignore_ascii_case(b"END");
-            if word_count == 0 {
-                if word.eq_ignore_ascii_case(b"CREATE") {
-                    create = true;
-                    word_count = 1;
-                } else {
-                    word_count = 3;
-                }
-            } else if create && word_count == 1 {
-                if word.eq_ignore_ascii_case(b"TRIGGER") {
-                    trigger = true;
-                    create = false;
-                    word_count = 3;
-                } else if word.eq_ignore_ascii_case(b"TEMP")
-                    || word.eq_ignore_ascii_case(b"TEMPORARY")
-                {
-                    word_count = 2;
-                } else {
-                    create = false;
-                    word_count = 3;
-                }
-            } else if create && word_count == 2 {
-                if word.eq_ignore_ascii_case(b"TRIGGER") {
-                    trigger = true;
-                }
-                create = false;
-                word_count = 3;
-            } else if trigger {
-                if !trigger_body && word.eq_ignore_ascii_case(b"BEGIN") {
-                    trigger_body = true;
-                    case_depth = 0;
-                } else if trigger_body && word.eq_ignore_ascii_case(b"CASE") {
-                    case_depth += 1;
-                } else if trigger_body && word.eq_ignore_ascii_case(b"END") && case_depth > 0 {
-                    case_depth -= 1;
-                }
-            }
-            word.clear();
-            if closed {
-                execute(std::str::from_utf8(&statement).map_err(io_error)?)?;
-                statement.clear();
-                word_count = 0;
-                create = false;
-                trigger = false;
-                trigger_body = false;
-                case_depth = 0;
-            }
-        }
-        let next = input.peek().and_then(|b| b.as_ref().ok()).copied();
-        let doubled = if line {
-            if byte == b'\n' {
-                line = false;
-            }
-            false
-        } else if comments > 0 {
-            if byte == b'/' && next == Some(b'*') {
-                comments = comments
-                    .checked_add(1)
-                    .ok_or_else(|| io_error("SQL comment nesting overflow"))?;
-                true
-            } else if byte == b'*' && next == Some(b'/') {
-                comments -= 1;
-                true
-            } else {
-                false
-            }
-        } else if let Some(delimiter) = quote {
-            if byte == delimiter {
-                if next == Some(delimiter) {
-                    true
-                } else {
-                    quote = None;
-                    false
-                }
-            } else {
-                false
-            }
-        } else if byte == b'-' && next == Some(b'-') {
-            line = true;
-            true
-        } else if byte == b'/' && next == Some(b'*') {
-            comments = 1;
-            true
-        } else if matches!(byte, b'\'' | b'"' | b'`') {
-            quote = Some(byte);
-            false
-        } else {
-            if byte == b';' && !trigger_body {
-                if statement
-                    .iter()
-                    .any(|b| !b.is_ascii_whitespace() && *b != b';')
-                {
-                    execute(std::str::from_utf8(&statement).map_err(io_error)?)?;
-                }
-                statement.clear();
-                word_count = 0;
-                create = false;
-                trigger = false;
-                trigger_body = false;
-                case_depth = 0;
-            }
-            false
-        };
-        if doubled {
-            let next = input.next().expect("peeked byte").map_err(io_error)?;
-            push_statement(&mut statement, next, max)?;
-        }
+    let mut reader = ScriptReader::new(input, max);
+    while let Some(ScriptItem::Sql(sql)) = reader.read(false, |_| Ok(()))? {
+        execute(sql)?;
     }
-    if !word.is_empty()
-        && trigger
-        && trigger_body
-        && case_depth == 0
-        && word.eq_ignore_ascii_case(b"END")
-    {
-        execute(std::str::from_utf8(&statement).map_err(io_error)?)?;
-        statement.clear();
-    }
-    if statement
-        .iter()
-        .any(|b| !b.is_ascii_whitespace() && *b != b';')
-    {
-        execute(std::str::from_utf8(&statement).map_err(io_error)?)?;
-    }
-    Ok(())
-}
-fn push_statement(statement: &mut Vec<u8>, byte: u8, max: usize) -> Result<()> {
-    if statement.len() >= max {
-        return Err(Error::new(
-            ErrorKind::ResourceLimit,
-            "SQL statement byte limit exceeded",
-        ));
-    }
-    statement.push(byte);
     Ok(())
 }

@@ -310,7 +310,7 @@ Boolean setters accept `ON`/`OFF`, `TRUE`/`FALSE`, `YES`/`NO` and `0`/`1`; `NULL
 
 Bitwise operators work on 64-bit integers; REAL operands truncate, and TEXT/BLOB operands fail (unlike SQLite's implicit numeric conversion). A negative shift count reverses the direction, and counts of 64 or more yield zero or the sign fill. `IS` / `IS NOT` is null-safe value equality with RUSQL's typed values, so `1 IS '1'` is false. `LIKE` compares ASCII letters case-insensitively by default and honors `PRAGMA case_sensitive_like = ON`; `like(pattern, text)` follows the same setting. `GLOB` is case-sensitive and supports `*`, `?`, `[...]`, `^` negation and `a-z` ranges. `min(a, b, ...)` and `max(a, b, ...)` are scalar when given two or more arguments and aggregates with one; any NULL argument makes the scalar form NULL. `printf`/`format` supports flags `- + space 0 #`, width and precision (including `*`), and conversions `d i u o x X f e E g G s q Q w c %`; unknown conversions are emitted literally and missing arguments act as NULL or 0.
 
-### Date/time and JSON functions
+### Date and time functions
 
 `date`, `time`, `datetime`, `julianday`, `unixepoch`, `strftime` and `timediff` accept ISO-8601 date/time strings, Julian day numbers and (with `unixepoch` or `auto`) Unix timestamps; `now` and omitted time values use the current UTC time. Supported modifiers include signed day/hour/minute/second/month/year shifts, `±HH:MM[:SS[.SSS]]`, `±YYYY-MM-DD[ HH:MM[:SS[.SSS]]]`, `start of`/`end of` month/year/day, `weekday N`, `subsec`/`subsecond`, `unixepoch`, `julianday`, `auto`, `floor`, `ceiling` and timediff output strings. Invalid time values, out-of-range components or unrecognized modifiers yield `NULL`; dates outside 0000-9999 yield `NULL`. `localtime` and `utc` assume the environment is already UTC.
 
@@ -354,7 +354,19 @@ Exact portable export and legacy text export publish atomically to fresh destina
 
 SQLite-style API helpers are available on the disk `Database`: `execute_batch` runs a script and stops at the first error, `changes` reports rows changed by the last INSERT/UPDATE/DELETE, and `last_insert_rowid` reports the inserted INTEGER primary key (or the internal row id for other tables). `schema_sql` emits schema definitions only, including triggers.
 
-Scripts passed to the CLI may use sqlite3-style dot commands: `.tables [pattern]`, `.schema`, `.indexes [pattern]`, `.databases`, `.mode list|tabs|csv|column|insert [table]`, `.headers on|off`, `.footer on|off`, `.separator text`, `.nullvalue text`, `.read file`, `.import file table`, `.dump`, `.quit` and `.help`. Flags `-header`, `-noheader`, `-list`, `-tabs`, `-csv`, `-separator`, `-nullvalue` and `-cmd command` set the initial state. Default output keeps tab-separated headers and the `(N rows)` footer. `.mode column` draws fixed-width aligned columns with a dashed rule under the headers and right-aligns numeric columns; it buffers the whole result, so it fails above 1,000,000 rows or 64 MiB of cell text (use `list` or `csv` for larger output). Pattern filters for `.schema`/`.dump` are not supported.
+### Interactive shell and scripts
+
+Run `rusql app.db` from a terminal. End SQL with a semicolon. A continuation prompt appears for multiline input, including trigger bodies. Use `.help` for commands and `.quit` to exit. Prompts and diagnostics go to stderr, leaving stdout available for data. `--batch` disables prompts and `--interactive` forces them on stdin. Non-atomic interactive input continues after SQL errors. Scripts stop on the first error. `--atomic` stages output until commit and rolls back on failure. An unfinished explicit transaction rolls back on exit.
+
+```sh
+rusql app.db -e '.schema user%'
+rusql app.db -e '.dump users orders' > selected.sql
+rusql trial.db --restore selected.sql
+```
+
+`.tables [pattern]`, `.indexes [pattern]`, `.schema [pattern]` and `.dump [pattern ...]` match table or view names with ASCII case folding, `%` for any string and `_` for one character. Quote names containing spaces. Selected owners include their indexes, constraints and triggers. Include any other tables needed by views, foreign keys or trigger bodies when restoring a subset. `.read file` accepts up to eight nested files. `.import file table` reads typed CSV.
+
+Use `.databases`, `.mode list|tabs|csv|column|insert [table]`, `.headers on|off`, `.footer on|off`, `.separator text` and `.nullvalue text` to inspect and format results. Flags `-header`, `-noheader`, `-list`, `-tabs`, `-csv`, `-separator`, `-nullvalue` and `-cmd command` configure the initial state. Default output includes tab-separated headers and a row count. Column mode aligns values using up to 1,000,000 rows and 64 MiB of cell text. Use list or CSV mode to stream larger results.
 
 ## Persistence and resource bounds
 

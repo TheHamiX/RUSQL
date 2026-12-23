@@ -1,14 +1,20 @@
 //! Disk-authoritative SQL script runner with bounded input and row output.
-//! Supports sqlite3-style dot commands and output modes for scripts.
+//! Supports interactive input, sqlite3-style dot commands and output modes.
 #![allow(clippy::too_many_arguments)]
 
 use rusql::{
     ast::Statement,
-    v2::{disk::Database, spill::Config},
+    v2::{
+        disk::{
+            interchange::{ScriptItem, ScriptReader},
+            Database,
+        },
+        spill::Config,
+    },
     QueryResult, Value,
 };
 use std::fs::{File, OpenOptions};
-use std::io::{self, BufReader, BufWriter, IsTerminal, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufWriter, IsTerminal, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -17,6 +23,7 @@ struct Args {
     path: Option<String>,
     input: Option<Input>,
     atomic: bool,
+    interactive: Option<bool>,
     checkpoint: bool,
     cache_pages: Option<usize>,
     sort_bytes: Option<usize>,
@@ -40,7 +47,9 @@ enum Input {
 
 const HELP: &str = "rusql DATABASE [-e SQL | -f FILE] [--atomic] [--checkpoint]
 SQL executes from disk pages with bounded caches and work files.
--f - reads stdin; SELECT output streams. DATABASE is required.
+Use a terminal for interactive SQL or pipe a script to stdin.
+--interactive forces prompts on stderr. --batch disables prompts.
+-f - reads stdin. SELECT output streams. DATABASE is required.
 --cache-pages N bounds the page cache; --sort-bytes N bounds sort runs.
 --import-csv TABLE PATH / --export-csv TABLE PATH stream typed CSV.
 --dump PATH / --restore PATH stream SQL; PATH - uses stdin/stdout.
@@ -57,7 +66,7 @@ Scripts accept sqlite3-style dot commands: .tables .schema .indexes
 Durable storage syncs files; Unix also syncs directories.";
 
 const DOT_HELP: &str = ".databases              List databases and their files
-.dump                   Emit SQL schema and rows
+.dump [PATTERN ...]     Emit matching schema and rows
 .footer on|off          Show or hide the (N rows) footer
 .headers on|off         Show or hide column headers
 .help                   Show this message
@@ -67,7 +76,7 @@ const DOT_HELP: &str = ".databases              List databases and their files
 .nullvalue TEXT         Set the text printed for NULL
 .quit                   Exit the script
 .read FILE              Run a script file
-.schema                 Show table, index, view and trigger definitions
+.schema [PATTERN]       Show matching tables, views, indexes and triggers
 .separator TEXT         Set the column separator
 .tables [PATTERN]       List table and view names";
 
@@ -105,6 +114,8 @@ pub fn run() -> Result<(), String> {
                 }
             }
             "--atomic" if !positional => args.atomic = true,
+            "-interactive" | "--interactive" if !positional => args.interactive = Some(true),
+            "-batch" | "--batch" if !positional => args.interactive = Some(false),
             "--checkpoint" if !positional => args.checkpoint = true,
             "-header" if !positional => args.headers = Some(true),
             "-noheader" if !positional => args.headers = Some(false),
@@ -205,6 +216,10 @@ pub fn run() -> Result<(), String> {
             ..Config::default()
         });
     }
+    let interactive = args
+        .interactive
+        .unwrap_or_else(|| args.input.is_none() && io::stdin().is_terminal())
+        && (args.input.is_none() || matches!(&args.input,Some(Input::File(path)) if path=="-"));
     let input: Option<Box<dyn Read>> = match args.input {
         Some(Input::Sql(sql)) => Some(Box::new(io::Cursor::new(sql.into_bytes()))),
         Some(Input::File(path)) if path != "-" => {
@@ -248,13 +263,11 @@ pub fn run() -> Result<(), String> {
         None if args.checkpoint
             || args.import.is_some()
             || args.export.is_some()
-            || args.vacuum.is_some()
-            || !args.commands.is_empty() =>
+            || args.vacuum.is_some() =>
         {
             None
         }
-        None if !io::stdin().is_terminal() => Some(Box::new(io::stdin())),
-        None => return Err("provide -e SQL, -f FILE or piped SQL".into()),
+        None => Some(Box::new(io::stdin())),
     };
     if input.is_some() || !args.commands.is_empty() {
         let mut format = Format::default();
@@ -276,7 +289,6 @@ pub fn run() -> Result<(), String> {
             max_sql,
             output: Output::new(args.atomic).map_err(|e| e.to_string())?,
             quit: false,
-            depth: 0,
         };
         if args.atomic {
             db.begin().map_err(|e| e.to_string())?;
@@ -293,7 +305,7 @@ pub fn run() -> Result<(), String> {
         }
         if failure.is_none() && !shell.quit {
             if let Some(input) = input {
-                if let Err(error) = shell.script(&mut db, input, 0) {
+                if let Err(error) = shell.script(&mut db, input, 0, interactive) {
                     failure = Some(error);
                 }
             }
@@ -589,17 +601,11 @@ struct Shell {
     max_sql: usize,
     output: Output,
     quit: bool,
-    depth: usize,
 }
 
 impl Shell {
     fn command(&mut self, db: &mut Database, text: &str) -> Result<(), String> {
-        let trimmed = text.trim_start();
-        if trimmed.starts_with('.') {
-            self.dot(db, trimmed)
-        } else {
-            self.run_sql(db, text)
-        }
+        self.script(db, text.as_bytes(), 0, false)
     }
 
     fn run_sql(&mut self, db: &mut Database, sql: &str) -> Result<(), String> {
@@ -706,113 +712,47 @@ impl Shell {
         Ok(())
     }
 
-    /// Read at most one bounded statement at a time. A line that starts with
-    /// `.` at a neutral point is a dot command; everything else is SQL with
-    /// quote and comment state retained across lines.
-    fn script(&mut self, db: &mut Database, input: impl Read, depth: usize) -> Result<(), String> {
+    fn script(
+        &mut self,
+        db: &mut Database,
+        input: impl Read,
+        depth: usize,
+        interactive: bool,
+    ) -> Result<(), String> {
         if depth > 8 {
             return Err("nested .read depth exceeds 8".into());
         }
-        let max = self.max_sql;
-        let mut reader = BufReader::new(input).bytes().peekable();
-        let mut statement: Vec<u8> = Vec::new();
-        let mut quote: Option<u8> = None;
-        let mut comments = 0usize;
-        let mut line_comment = false;
-        let mut line_start = true;
+        let mut reader = ScriptReader::new(input, self.max_sql);
         while !self.quit {
-            if line_start
-                && quote.is_none()
-                && comments == 0
-                && !line_comment
-                && statement.iter().all(|byte| byte.is_ascii_whitespace())
-                && matches!(reader.peek(), Some(Ok(b'.')))
-            {
-                let mut line = Vec::new();
-                for byte in reader.by_ref() {
-                    let byte = byte.map_err(|e| e.to_string())?;
-                    if byte == b'\n' {
-                        break;
+            let Some(item) = reader
+                .read(true, |continuation| {
+                    if interactive {
+                        self.output.flush()?;
+                        let mut stderr = io::stderr().lock();
+                        stderr.write_all(if continuation { b"  ...> " } else { b"rusql> " })?;
+                        stderr.flush()?;
                     }
-                    if byte != b'\r' {
-                        line.push(byte);
-                        if line.len() > max {
-                            return Err("SQL statement byte limit exceeded".into());
-                        }
-                    }
-                }
-                statement.clear();
-                let line = String::from_utf8(line)
-                    .map_err(|_| "dot command is not valid UTF-8".to_string())?;
-                self.dot(db, &line)?;
-                continue;
-            }
-            let Some(byte) = reader.next() else { break };
-            let byte = byte.map_err(|e| e.to_string())?;
-            push_statement(&mut statement, byte, max)?;
-            let next = reader.peek().and_then(|b| b.as_ref().ok()).copied();
-            let doubled = if line_comment {
-                if byte == b'\n' {
-                    line_comment = false;
-                }
-                false
-            } else if comments > 0 {
-                if byte == b'/' && next == Some(b'*') {
-                    comments = comments
-                        .checked_add(1)
-                        .ok_or_else(|| "SQL comment nesting overflow".to_string())?;
-                    true
-                } else if byte == b'*' && next == Some(b'/') {
-                    comments -= 1;
-                    true
-                } else {
-                    false
-                }
-            } else if let Some(delimiter) = quote {
-                if byte == delimiter {
-                    if next == Some(delimiter) {
-                        true
-                    } else {
-                        quote = None;
-                        false
-                    }
-                } else {
-                    false
-                }
-            } else if byte == b'-' && next == Some(b'-') {
-                line_comment = true;
-                true
-            } else if byte == b'/' && next == Some(b'*') {
-                comments = 1;
-                true
-            } else if matches!(byte, b'\'' | b'"' | b'`') {
-                quote = Some(byte);
-                false
-            } else {
-                if byte == b';' {
-                    let sql = std::str::from_utf8(&statement).map_err(|e| e.to_string())?;
-                    self.run_sql(db, sql)?;
-                    statement.clear();
-                }
-                false
+                    Ok(())
+                })
+                .map_err(|e| e.to_string())?
+            else {
+                break;
             };
-            line_start = byte == b'\n';
-            if doubled {
-                let next = reader
-                    .next()
-                    .expect("peeked byte")
-                    .map_err(|e| e.to_string())?;
-                push_statement(&mut statement, next, max)?;
+            let result = match item {
+                ScriptItem::Sql(sql) => self.run_sql(db, sql),
+                ScriptItem::Dot(line) => self.dot(db, line, depth),
+            };
+            if let Err(error) = result {
+                if !interactive || self.atomic {
+                    return Err(error);
+                }
+                eprintln!("error: {error}");
             }
-        }
-        if !statement.is_empty() && statement.iter().any(|byte| !byte.is_ascii_whitespace()) {
-            let sql = std::str::from_utf8(&statement).map_err(|e| e.to_string())?;
-            self.run_sql(db, sql)?;
         }
         Ok(())
     }
 
-    fn dot(&mut self, db: &mut Database, line: &str) -> Result<(), String> {
+    fn dot(&mut self, db: &mut Database, line: &str, depth: usize) -> Result<(), String> {
         let body = line.strip_prefix('.').unwrap_or(line).trim();
         let (name, rest) = match body.split_once(char::is_whitespace) {
             Some((name, rest)) => (name, rest.trim()),
@@ -833,7 +773,7 @@ impl Shell {
                 Ok(())
             }
             "separator" => {
-                let args = split_dot_args(rest);
+                let args = split_dot_args(rest)?;
                 let [value] = args.as_slice() else {
                     return Err(".separator requires one string".into());
                 };
@@ -841,7 +781,7 @@ impl Shell {
                 Ok(())
             }
             "nullvalue" => {
-                let args = split_dot_args(rest);
+                let args = split_dot_args(rest)?;
                 let [value] = args.as_slice() else {
                     return Err(".nullvalue requires one string".into());
                 };
@@ -863,7 +803,8 @@ impl Shell {
             }
             "tables" => {
                 let names = schema_names(db)?;
-                let pattern = if rest.is_empty() { None } else { Some(rest) };
+                let args = split_dot_args(rest)?;
+                let pattern = single_pattern(name, &args)?;
                 let mut shown: Vec<String> = names
                     .into_iter()
                     .filter(|(_, kind, name)| {
@@ -880,7 +821,8 @@ impl Shell {
             }
             "indexes" => {
                 let names = schema_names(db)?;
-                let pattern = if rest.is_empty() { None } else { Some(rest) };
+                let args = split_dot_args(rest)?;
+                let pattern = single_pattern(name, &args)?;
                 let mut found = Vec::new();
                 for (_, kind, table) in names {
                     if kind != "table" || !pattern.is_none_or(|p| like_match(p, &table)) {
@@ -901,12 +843,20 @@ impl Shell {
                 }
                 Ok(())
             }
-            "schema" => {
-                if !rest.is_empty() {
-                    return Err(".schema pattern filtering is not supported".into());
+            "schema" | "dump" => {
+                let args = split_dot_args(rest)?;
+                let snapshot = db.snapshot().map_err(|e| e.to_string())?;
+                if name == "schema" {
+                    let pattern = single_pattern(name, &args)?;
+                    snapshot.schema_sql_filtered(&mut self.output, |owner| {
+                        pattern.is_none_or(|p| like_match(p, owner))
+                    })
+                } else {
+                    snapshot.dump_sql_filtered(&mut self.output, |owner| {
+                        args.is_empty() || args.iter().any(|p| like_match(p, owner))
+                    })
                 }
-                db.schema_sql(&mut self.output).map_err(|e| e.to_string())?;
-                self.output.flush().map_err(|e| e.to_string())
+                .map_err(|e| e.to_string())
             }
             "databases" => {
                 for row in query_rows(db, "PRAGMA database_list")? {
@@ -919,23 +869,16 @@ impl Shell {
                 }
                 Ok(())
             }
-            "dump" => {
-                if !rest.is_empty() {
-                    return Err(".dump pattern filtering is not supported".into());
-                }
-                db.dump_sql(&mut self.output).map_err(|e| e.to_string())?;
-                self.output.flush().map_err(|e| e.to_string())
-            }
             "read" => {
-                let args = split_dot_args(rest);
+                let args = split_dot_args(rest)?;
                 let [path] = args.as_slice() else {
                     return Err(".read requires one file path".into());
                 };
                 let file = File::open(path).map_err(|e| e.to_string())?;
-                self.script(db, file, self.depth + 1)
+                self.script(db, file, depth + 1, false)
             }
             "import" => {
-                let args = split_dot_args(rest);
+                let args = split_dot_args(rest)?;
                 let [path, table] = args.as_slice() else {
                     return Err(".import requires FILE and TABLE".into());
                 };
@@ -979,7 +922,15 @@ fn unescape(text: &str) -> String {
     out
 }
 
-fn split_dot_args(text: &str) -> Vec<String> {
+fn single_pattern<'a>(command: &str, args: &'a [String]) -> Result<Option<&'a str>, String> {
+    match args {
+        [] => Ok(None),
+        [value] => Ok(Some(value)),
+        _ => Err(format!(".{command} accepts at most one pattern")),
+    }
+}
+
+fn split_dot_args(text: &str) -> Result<Vec<String>, String> {
     let mut args = Vec::new();
     let mut current = String::new();
     let mut quote: Option<char> = None;
@@ -1009,10 +960,13 @@ fn split_dot_args(text: &str) -> Vec<String> {
             }
         }
     }
+    if quote.is_some() {
+        return Err("unterminated quoted dot-command argument".into());
+    }
     if has {
         args.push(current);
     }
-    args
+    Ok(args)
 }
 
 fn quote_ident(name: &str) -> String {
@@ -1047,7 +1001,9 @@ fn like_match(pattern: &str, text: &str) -> bool {
     let mut star = usize::MAX;
     let mut mark = 0usize;
     while ti < text.len() {
-        if pi < pattern.len() && (pattern[pi] == '_' || pattern[pi] == text[ti]) {
+        if pi < pattern.len()
+            && (pattern[pi] == '_' || (pattern[pi] != '%' && pattern[pi] == text[ti]))
+        {
             pi += 1;
             ti += 1;
         } else if pi < pattern.len() && pattern[pi] == '%' {
@@ -1066,14 +1022,6 @@ fn like_match(pattern: &str, text: &str) -> bool {
         pi += 1;
     }
     pi == pattern.len()
-}
-
-fn push_statement(statement: &mut Vec<u8>, byte: u8, max: usize) -> Result<(), String> {
-    if statement.len() >= max {
-        return Err("SQL statement byte limit exceeded".into());
-    }
-    statement.push(byte);
-    Ok(())
 }
 
 /// Legacy helper retained for unit tests of the original statement splitter.

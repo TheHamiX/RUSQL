@@ -1,5 +1,26 @@
 # Engine branch validation
 
+## Bounded windows and the interactive shell
+
+Linux release builds passed both hard-limit tests with 512 MiB of live BLOBs
+and 128 MiB of process address space. The eleven disk phases ran in 379.72 s
+on one host. Peak reported RSS was 46,460 KiB overall and 30,452 KiB during
+window evaluation. The migration round trip reported 40,500 KiB. These are
+observations for the tested configuration. Scratch files need additional disk
+space. To reproduce, point `RUSQL_TEMP_DIR` at an existing disk directory.
+
+```sh
+cargo test --release --test disk_memory disk_database_larger_than_process_memory -- --ignored --exact --nocapture
+cargo test --release --test disk_migration streaming_migration_exceeds_process_memory -- --ignored --exact --nocapture
+cargo build --bin rusql
+python3 -B tests/interactive_shell.py
+```
+
+The terminal check uses a POSIX pseudo-terminal. It sends each input line
+only after seeing a prompt and verifies that errors allow the next statement.
+`tests/disk_shell.rs` also covers piped and atomic input, nested reads,
+filtered dump/restore, triggers, embedded delimiters and legacy scripts.
+
 ## Packed storage and JSON interchange
 
 The earlier entries below record the behavior of the revisions they name.
