@@ -15,6 +15,7 @@ impl Session {
         let catalog = snapshot.catalog();
         let include = |key: &str| name.is_none_or(|n| n.eq_ignore_ascii_case(key));
         let mut tables = Vec::new();
+        let mut write_tables = Vec::new();
         let mut used = 0usize;
         for table in catalog.tables.values().filter(|t| include(&t.name)) {
             let value = if names_only {
@@ -27,6 +28,9 @@ impl Session {
                 return Err(limit(
                     "schema too large; set names_only or choose one table",
                 ));
+            }
+            if self.policy.permits_write(&table.name) {
+                write_tables.push(string(&table.name));
             }
             tables.push(value);
         }
@@ -42,6 +46,8 @@ impl Session {
         Ok(object([
             ("access", string(self.policy.access.label())),
             ("allow_schema", Json::Bool(self.policy.allow_schema)),
+            ("write_tables", Json::Array(write_tables)),
+            ("insert_only", Json::Bool(self.policy.insert_only)),
             ("commit_seq", string(snapshot.commit_seq().to_string())),
             (
                 "schema_version",

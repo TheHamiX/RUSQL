@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Separate readable and writable tables for agent sessions with `--write-table` and limit mutations to plain inserts with `--insert-only`. Expose the grants in JSON and MCP schema results.
+
 - Check agent row counts before applying a mutation. Stop on the first excess match and reject impossible INSERT and CREATE counts before execution.
 
 - Reuse unpinned private pages after transaction rollback and discarded agent previews. Keep older low-level transactions readable until they close.

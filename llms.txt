@@ -7,7 +7,7 @@ Source: https://github.com/TheHamiX/RUSQL
 Releases: https://github.com/TheHamiX/RUSQL/releases
 Documentation: https://thehamix.github.io/RUSQL/docs.html
 Agent guide (unreleased): https://github.com/TheHamiX/RUSQL/blob/TheHamiX/rusql-engine/docs/AGENTS.md
-Agent entry points: rusql --mcp DATABASE or rusql --agent DATABASE. Both open an existing database read-only by default. Start with schema, pass SQL values as params and check truncated before using a result.
+Agent entry points: rusql --mcp DATABASE or rusql --agent DATABASE. Both open an existing database read-only by default. Start with schema, pass SQL values as params and check truncated before using a result. Before staging changes, check access, write_tables, insert_only, allow_schema and limits.
 Compatibility: https://thehamix.github.io/RUSQL/compatibility.html
 Architecture: https://thehamix.github.io/RUSQL/architecture.html
 Persian overview: https://thehamix.github.io/RUSQL/fa.html

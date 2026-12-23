@@ -197,6 +197,31 @@ class AgentTest(unittest.TestCase):
         self.assertIn("rusql_discard", names)
         self.assertNotIn("rusql_commit", names)
         self.assertEqual(call("query", sql="SELECT count(*) FROM tasks")["rows"], [[2]])
+        a.close()
+        a = self.server(
+            "--preview-only",
+            "--insert-only",
+            "--table",
+            "teams",
+            "--write-table",
+            "tasks",
+            protocol="--mcp",
+        )
+        tools = rpc("tools/list")["result"]["tools"]
+        preview = next(t for t in tools if t["name"] == "rusql_preview")
+        self.assertIn("INSERT VALUES only", preview["description"])
+        self.assertNotIn("UPDATE/DELETE", preview["description"])
+        self.assertEqual(call("schema")["write_tables"], ["tasks"])
+        for sql in ["INSERT INTO teams VALUES(3,'ml')", "DELETE FROM tasks WHERE id=1"]:
+            result = rpc(
+                "tools/call",
+                name="rusql_preview",
+                arguments={"statements": [{"sql": sql, "expect_rows": 1}]},
+            )["result"]
+            self.assertTrue(result["isError"])
+            self.assertEqual(
+                result["structuredContent"]["error"]["code"], "not_allowed"
+            )
 
     def test_mcp_cancellation_does_not_poison_next_request(self):
         a = self.server("--max-steps", "1000000000", protocol="--mcp")
@@ -567,6 +592,101 @@ class AgentTest(unittest.TestCase):
             a.result("query", sql="SELECT count(*) FROM event_log")["rows"], [[0]]
         )
 
+    def test_explicit_write_tables_narrow_mutations_and_preserve_join_read_access(self):
+        self.sql("CREATE TABLE internal(id INT); INSERT INTO internal VALUES (7)")
+        a = self.server("--allow-write", "--table", "teams", "--write-table", "TaSkS")
+        s = a.result("schema", names_only=True)
+        self.assertEqual(s["tables"], ["tasks", "teams"])
+        self.assertEqual(s["views"], [])
+        self.assertEqual(s["write_tables"], ["tasks"])
+        self.assertFalse(s["insert_only"])
+        self.assertEqual(a.result("schema", table="teams")["write_tables"], [])
+        self.assertEqual(
+            a.result(
+                "query",
+                sql="SELECT teams.name FROM tasks JOIN teams ON tasks.team=teams.id WHERE tasks.id=1",
+            )["rows"],
+            [["backend"]],
+        )
+        a.error("sql_error", "query", sql="SELECT * FROM internal")
+        allowed = {"sql": "UPDATE TASKS SET body='new' WHERE id=1", "expect_rows": 1}
+        for sql in [
+            "INSERT INTO teams VALUES(3, 'unapproved')",
+            "UPDATE TEAMS SET name='new' WHERE id=1",
+            "DELETE FROM teams WHERE id=2",
+            "INSERT INTO internal VALUES(8)",
+        ]:
+            a.error(
+                "not_allowed",
+                "preview",
+                statements=[allowed, {"sql": sql, "expect_rows": 1}],
+            )
+            self.assertEqual(
+                a.result("query", sql="SELECT body FROM tasks WHERE id=1")["rows"],
+                [["one"]],
+            )
+        p = a.result("preview", statements=[allowed])
+        a.result("commit", preview_id=p["preview_id"])
+        a.close()
+        only = self.server(
+            "--preview-only", "--write-table", "tasks", "--write-table", "TASKS"
+        )
+        s = only.result("schema", names_only=True)
+        self.assertEqual(s["tables"], ["tasks"])
+        self.assertEqual(s["write_tables"], ["tasks"])
+        self.assertEqual(
+            only.result("query", sql="SELECT body FROM tasks WHERE id=1")["rows"],
+            [["new"]],
+        )
+        only.error("sql_error", "query", sql="SELECT name FROM teams")
+        only.close()
+        pair = self.server(
+            "--preview-only", "--write-table", "tasks", "--write-table", "teams"
+        )
+        p = pair.result(
+            "preview",
+            statements=[
+                {"sql": "INSERT INTO teams VALUES(3,'three')"},
+                {"sql": "INSERT INTO tasks VALUES(4,3,'paired')"},
+            ],
+        )
+        self.assertEqual(p["affected"], 2)
+        pair.result("discard", preview_id=p["preview_id"])
+
+    def test_insert_only_can_append_but_cannot_edit_or_delete(self):
+        a = self.server("--allow-write", "--insert-only", "--write-table", "tasks")
+        self.assertTrue(a.result("schema")["insert_only"])
+        for sql in [
+            "UPDATE tasks SET body='x' WHERE id=1",
+            "DELETE FROM tasks WHERE id=1",
+            "INSERT OR REPLACE INTO tasks VALUES (1, 1, 'new')",
+            "CREATE TABLE t(n INT)",
+        ]:
+            a.error(
+                "not_allowed", "preview", statements=[{"sql": sql, "expect_rows": 1}]
+            )
+        a.error(
+            "invalid_request",
+            "preview",
+            insert_only=False,
+            statements=[{"sql": "INSERT INTO tasks VALUES(4,1,'x')"}],
+        )
+        p = a.result(
+            "preview",
+            statements=[
+                {
+                    "sql": "INSERT INTO tasks VALUES(?,?,?)",
+                    "many": [[4, 2, "four"], [5, 2, "five"]],
+                }
+            ],
+        )
+        a.result("commit", preview_id=p["preview_id"])
+        a.close()
+        self.assertEqual(
+            self.server().result("query", sql="SELECT count(*) FROM tasks")["rows"],
+            [[5]],
+        )
+
     def test_existing_only_and_fixed_host_options(self):
         wrong = Path(self.tmp.name) / "typo.db"
         for args in [
@@ -574,6 +694,18 @@ class AgentTest(unittest.TestCase):
             [str(self.db), "-e", "SELECT 1"],
             [str(self.db), "--max-rows", "0"],
             [str(self.db), "--table", "typo"],
+            [str(self.db), "--write-table", "tasks"],
+            [str(self.db), "--insert-only"],
+            [str(self.db), "--allow-write", "--write-table", "typo"],
+            [str(self.db), "--preview-only", "--insert-only", "--insert-only"],
+            [
+                str(self.db),
+                "--preview-only",
+                "--allow-schema",
+                "--write-table",
+                "tasks",
+            ],
+            [str(self.db), "--allow-write", "--allow-schema", "--insert-only"],
         ]:
             failure = subprocess.run(
                 [str(BIN), "--agent", *args],

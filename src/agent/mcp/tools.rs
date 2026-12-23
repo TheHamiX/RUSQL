@@ -109,6 +109,12 @@ pub(super) fn list(p: &Policy) -> Json {
             .map(|&(op, description)| {
                 let read = matches!(op, "schema" | "query" | "explain");
                 let mut description = description.to_owned();
+                if op == "preview" && p.insert_only {
+                    description = "Stage up to 32 statements atomically. INSERT VALUES only. Inspect the returned preview_id before committing. Expires in 120 seconds or on disconnect.".into();
+                }
+                if op == "preview" {
+                    description.push_str(" Check write_tables in rusql_schema for permitted targets.");
+                }
                 if op == "preview" && p.allow_schema {
                     description.push_str(" CREATE TABLE and CREATE INDEX are enabled.");
                 }

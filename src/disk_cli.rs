@@ -48,11 +48,14 @@ enum Input {
 const HELP: &str = "rusql DATABASE [-e SQL | -f FILE] [--atomic] [--checkpoint]
 rusql (--agent | --mcp) DATABASE [--table NAME] [--max-rows N] [--max-bytes N]
       [--max-steps N] [--timeout-ms N] [--max-changes N]
-      [--preview-only | --allow-write] [--allow-schema] [--create]
+      [--preview-only | --allow-write] [--write-table NAME] [--insert-only]
+      [--allow-schema] [--create]
 --agent accepts newline-delimited JSON. --mcp provides MCP tools over stdio.
 Default access is read-only.
-Repeat --table to restrict access to named base tables. --allow-schema
-permits CREATE TABLE and CREATE INDEX in previews. --create requires
+Repeat --table to restrict access to named base tables. --write-table
+adds a readable table and limits writes to tables named by --write-table.
+--insert-only permits plain INSERT VALUES as the only change.
+--allow-schema permits CREATE TABLE and CREATE INDEX in previews. --create requires
 --allow-write --allow-schema and a fresh path.
 SQL executes from disk pages with bounded caches and work files.
 Use a terminal for interactive SQL or pipe a script to stdin.
@@ -98,7 +101,7 @@ fn agent(mut args: impl Iterator<Item = String>, mcp: bool) -> Result<(), String
     let mut policy = rusql::agent::Policy::default();
     let mut seen = std::collections::HashSet::new();
     while let Some(flag) = args.next() {
-        if flag != "--table" && !seen.insert(flag.clone()) {
+        if !matches!(flag.as_str(), "--table" | "--write-table") && !seen.insert(flag.clone()) {
             return Err(format!("duplicate flag: {flag}"));
         }
         match flag.as_str() {
@@ -111,6 +114,10 @@ fn agent(mut args: impl Iterator<Item = String>, mcp: bool) -> Result<(), String
                 } else {
                     Access::Write
                 };
+                continue;
+            }
+            "--insert-only" => {
+                policy.insert_only = true;
                 continue;
             }
             "--allow-schema" => {
@@ -127,6 +134,7 @@ fn agent(mut args: impl Iterator<Item = String>, mcp: bool) -> Result<(), String
         let invalid = || format!("invalid value for {flag}");
         match flag.as_str() {
             "--table" => policy.tables.push(value),
+            "--write-table" => policy.write_tables.push(value),
             "--max-rows" => policy.max_rows = value.parse().map_err(|_| invalid())?,
             "--max-changes" => policy.max_changes = value.parse().map_err(|_| invalid())?,
             "--max-bytes" => policy.max_result_bytes = value.parse().map_err(|_| invalid())?,

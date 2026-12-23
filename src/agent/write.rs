@@ -343,10 +343,10 @@ fn authorize(statement: &Statement, policy: &Policy, catalog: &Catalog) -> Reply
                 "expected plain INSERT VALUES, UPDATE or DELETE with WHERE, or a permitted CREATE",
             )),
         };
-    if target.contains('.')
-        || (!policy.tables.is_empty()
-            && !policy.tables.iter().any(|t| t.eq_ignore_ascii_case(target)))
-    {
+    if policy.insert_only && kind != "insert" {
+        return Err(denied("host permits only INSERT VALUES"));
+    }
+    if target.contains('.') || !policy.permits_write(target) {
         return Err(denied("expected an unqualified, permitted base table"));
     }
     if crate::query::contains_subquery(statement) {

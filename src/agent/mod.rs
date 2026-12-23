@@ -49,9 +49,15 @@ pub struct Policy {
     pub create: bool,
     /// Maximum combined number of changed rows across one preview.
     pub max_changes: usize,
-    /// Empty grants reads of the whole database. Listing base tables hides
-    /// views, unlisted tables, and references to other tables from SQL binding.
+    /// Readable base tables, plus any listed in `write_tables`. If both lists
+    /// are empty, reads include the whole database. Otherwise hide views,
+    /// unlisted tables and references to other tables from SQL binding.
     pub tables: Vec<String>,
+    /// When nonempty, only these base tables may be changed. Otherwise write
+    /// and preview sessions can change any visible base table.
+    pub write_tables: Vec<String>,
+    /// Limit changes to plain INSERT VALUES, including parameter batches.
+    pub insert_only: bool,
     pub max_rows: usize,
     /// Cap the compact JSON result, including column names and escaped text.
     pub max_result_bytes: usize,
@@ -67,6 +73,8 @@ impl Default for Policy {
             create: false,
             max_changes: 100,
             tables: Vec::new(),
+            write_tables: Vec::new(),
+            insert_only: false,
             max_rows: 100,
             max_result_bytes: 256 * 1024,
             max_steps: 1_000_000,
@@ -75,17 +83,37 @@ impl Default for Policy {
     }
 }
 impl Policy {
+    fn permits_write(&self, table: &str) -> bool {
+        let names = if self.write_tables.is_empty() {
+            &self.tables
+        } else {
+            &self.write_tables
+        };
+        self.access != Access::ReadOnly
+            && (names.is_empty() || names.iter().any(|name| name.eq_ignore_ascii_case(table)))
+    }
     fn options(&self) -> DatabaseResult<DatabaseOptions> {
+        if self.access == Access::ReadOnly && (self.insert_only || !self.write_tables.is_empty()) {
+            return Err(DatabaseError::new(
+                ErrorKind::Sql,
+                "--insert-only and --write-table require preview or write access",
+            ));
+        }
         if self.create && (self.access != Access::Write || !self.allow_schema) {
             return Err(DatabaseError::new(
                 ErrorKind::Sql,
                 "--create requires --allow-write and --allow-schema",
             ));
         }
-        if self.allow_schema && (self.access == Access::ReadOnly || !self.tables.is_empty()) {
+        if self.allow_schema
+            && (self.access == Access::ReadOnly
+                || !self.tables.is_empty()
+                || !self.write_tables.is_empty()
+                || self.insert_only)
+        {
             return Err(DatabaseError::new(
                 ErrorKind::Sql,
-                "--allow-schema requires preview or write access without --table",
+                "--allow-schema requires preview or write access without table or insert restrictions",
             ));
         }
         if !(1..=10000).contains(&self.max_changes) {
@@ -204,8 +232,11 @@ enum Source {
     Writer(Box<write::Writer>),
 }
 impl Session {
-    pub fn open(path: impl AsRef<Path>, policy: Policy) -> DatabaseResult<Self> {
+    pub fn open(path: impl AsRef<Path>, mut policy: Policy) -> DatabaseResult<Self> {
         let options = policy.options()?;
+        // A write grant includes read access to that target. Apply the same
+        // union to discovery, ordinary queries and uncommitted previews.
+        policy.tables.extend_from_slice(&policy.write_tables);
         let interrupt = options.cancellation.clone();
         let source = if policy.access == Access::ReadOnly {
             let mut snapshot = Database::open_read_only_with_options(path, options)?;

@@ -125,9 +125,32 @@ authorization of its own.
 | --- | --- |
 | `--preview-only` | Stage, inspect and discard. No commit tool |
 | `--allow-write` | Also permit commit of the exact staged transaction |
+| `--write-table NAME` | Add this base table to the readable set and restrict writes to tables listed with this repeatable option |
+| `--insert-only` | Allow plain INSERT VALUES only, including parameter batches |
 | `--max-changes N` | Cap the whole preview at N changed rows, default 100, range 1 to 10,000 |
 | `--allow-schema` | Also permit CREATE TABLE and CREATE INDEX. Requires a writable or preview session without table restrictions |
 | `--create` | Initialize a fresh database at the host path. Requires `--allow-write --allow-schema` and fails on an existing database |
+
+### Give an agent permission to append tasks
+
+For a database with `teams` and `tasks`, this session can read both tables
+and add up to ten tasks per preview. It cannot change teams, modify existing
+tasks, delete rows, read other tables or create objects.
+
+```sh
+rusql --mcp work.db --allow-write --table teams --write-table tasks --insert-only --max-changes 10
+```
+
+Replace `--allow-write` with `--preview-only` to test the same access without
+publishing changes. If `--write-table` is omitted, preview and write sessions
+can change any visible base table. A lone `--write-table tasks` also restricts
+reads to `tasks`. Use `schema` to inspect `write_tables` and `insert_only`.
+When requesting one table, only that table can appear in `write_tables`.
+These grants describe the host policy. Constraints, triggers and cascading
+actions may still prevent a change. Neither restriction can be combined with
+`--allow-schema`.
+
+### Review a transaction
 
 Use `rusql --agent demo.db --allow-write --table tasks --max-changes 10` to
 try the existing table. The following messages belong to the same process.
@@ -192,8 +215,9 @@ its lock files. It never creates, truncates or repairs database files. Multiple
 readers may coexist. Close them before opening a writer. For details see
 [shared read-only access](DISK.md#shared-read-only-access).
 
-- Without `--table`, all tables and views in that database are readable.
-  Repeat `--table NAME` to select specific base tables. The restricted snapshot
+- With neither `--table` nor `--write-table`, all tables and views in that
+  database are readable. Repeat either flag to select specific base tables.
+  The restricted snapshot
   excludes other tables, views, and foreign key descriptions pointing outside
   the selection. All columns and rows of a selected table are readable.
 - The engine parses each statement before execution. Read operations accept
