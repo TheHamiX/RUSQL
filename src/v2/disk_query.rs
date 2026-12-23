@@ -1709,6 +1709,8 @@ impl Group<'_> {
     }
 }
 
+#[path = "disk_window.rs"]
+mod disk_window;
 #[path = "disk_stream.rs"]
 mod streaming;
 
@@ -1815,29 +1817,7 @@ fn select_rows(context: &Context<'_>, select: &Select, bindings: &Bindings<'_>) 
         let mut windows = Vec::new();
         let order_input = plan.order_by.clone();
         order_exprs = plan.rewrite_windows(&order_input, &mut windows);
-        let mut columns: Vec<Vec<Value>> = Vec::with_capacity(windows.len());
-        for window in &windows {
-            let mut inputs = Vec::new();
-            for row in filtered.iter()? {
-                bindings.step(1)?;
-                let row = row?;
-                let scope = crate::exec::scope_from_row(&names, &row);
-                inputs.push(crate::eval::WindowInput::evaluate(
-                    window, &scope, bindings,
-                )?);
-            }
-            columns.push(crate::eval::window_column(window, &inputs, bindings)?);
-        }
-        let mut extended = builder(context.config, bindings)?;
-        for (index, row) in filtered.iter()?.enumerate() {
-            bindings.step(1)?;
-            let mut row = row?;
-            for column in &columns {
-                row.push(column[index].clone());
-            }
-            extended.push(&row)?;
-        }
-        filtered = extended.finish()?;
+        filtered = disk_window::extend(filtered, &names, &windows, context.config, bindings)?;
         for slot in 0..windows.len() {
             names.push((
                 Rc::from("__rusql_window"),

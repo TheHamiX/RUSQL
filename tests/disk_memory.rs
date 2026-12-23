@@ -274,6 +274,33 @@ fn disk_memory_child() {
                 verify_wide_query(&db, sql, rows, size, grouped);
             }
         }
+        "windows" => {
+            // Both the individual partition and each result column exceed
+            // the address-space ceiling. Only a single BLOB is returned per row.
+            verify_wide_query(
+                &db,
+                "SELECT id,first_value(payload) OVER(ORDER BY id ROWS CURRENT ROW) FROM big",
+                rows,
+                size,
+                false,
+            );
+            let sql =
+                "SELECT id,lag(payload,1) OVER(ORDER BY id),rank() OVER(ORDER BY id DESC) FROM big";
+            let mut count = 0;
+            for row in db.query(sql).unwrap() {
+                let row = row.unwrap();
+                assert_eq!(row[0], Value::Integer(count as i64));
+                let expected = if count == 0 {
+                    Value::Null
+                } else {
+                    Value::Blob(payload(count - 1, size))
+                };
+                assert_eq!(row[1], expected);
+                assert_eq!(row[2], Value::Integer((rows - count) as i64));
+                count += 1;
+            }
+            assert_eq!(count, rows);
+        }
         "full_writes" => {
             db.begin().unwrap();
             // This writes every wide row to a private root before rollback.
@@ -498,6 +525,7 @@ fn run_phases(rows: usize, size: usize, large: bool) {
         "build",
         "read",
         "operators",
+        "windows",
         "full_writes",
         "constraints",
         "crash",

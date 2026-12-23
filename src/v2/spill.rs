@@ -16,6 +16,8 @@ const LEVELS: usize = 64;
 
 #[path = "buffered.rs"]
 pub(crate) mod buffered;
+#[path = "spill_index.rs"]
+pub(crate) mod indexed;
 
 /// `run_bytes` limits the sort run buffer, not the relation's disk size.
 /// A row larger than this buffer forms a singleton run. `max_row_bytes` bounds
@@ -381,6 +383,23 @@ impl Relation {
     }
 }
 
+fn read_record(reader: &mut BufReader<File>, max: usize, bytes_left: &mut u64) -> Result<Row> {
+    let mut header = [0; 12];
+    reader.read_exact(&mut header)?;
+    let len = u64::from_le_bytes(header[..8].try_into().expect("header width"));
+    if len > max as u64 || len.checked_add(12).is_none_or(|n| n > *bytes_left) {
+        return Err(Error::new("invalid spill record length"));
+    }
+    let mut bytes = vec![0; len as usize];
+    reader.read_exact(&mut bytes)?;
+    if checksum(&bytes) != u32::from_le_bytes(header[8..].try_into().expect("checksum width")) {
+        return Err(Error::new("spill record checksum mismatch"));
+    }
+    let row = decode(&bytes, max)?;
+    *bytes_left -= len + 12;
+    Ok(row)
+}
+
 /// An independent sequential reader. Every read/decode/cancellation error is
 /// terminal; remaining owners continue to retain the underlying scratch file.
 pub struct RowIter {
@@ -406,23 +425,12 @@ impl Iterator for RowIter {
                 }
                 return Ok(None);
             }
-            let mut header = [0; 12];
-            let reader = self.reader.as_mut().expect("reader");
-            reader.read_exact(&mut header)?;
-            let len = u64::from_le_bytes(header[..8].try_into().expect("header width"));
-            if len > self.max as u64 || len.checked_add(12).is_none_or(|n| n > self.bytes_left) {
-                return Err(Error::new("invalid spill record length"));
-            }
-            let mut bytes = vec![0; len as usize];
-            reader.read_exact(&mut bytes)?;
-            if checksum(&bytes)
-                != u32::from_le_bytes(header[8..].try_into().expect("checksum width"))
-            {
-                return Err(Error::new("spill record checksum mismatch"));
-            }
-            let row = decode(&bytes, self.max)?;
+            let row = read_record(
+                self.reader.as_mut().expect("reader"),
+                self.max,
+                &mut self.bytes_left,
+            )?;
             self.remaining -= 1;
-            self.bytes_left -= len + 12;
             Ok(Some(row))
         })();
         match result {

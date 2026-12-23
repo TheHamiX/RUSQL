@@ -466,7 +466,7 @@ pub(crate) fn extract_windows(expr: &Expr, windows: &mut Vec<WindowExpr>) -> Exp
 }
 
 #[path = "window.rs"]
-mod window;
+pub(crate) mod window;
 pub(crate) use window::{validate_window_frame, window_column, WindowInput};
 
 pub(crate) fn eval_const_int_bound(expr: &Expr, bindings: &Bindings<'_>) -> Result<usize> {

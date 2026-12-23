@@ -383,3 +383,70 @@ fn invalid_windows_fail_at_binding_or_execution_and_parameters_are_reusable() {
     drop(db);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn disk_window_spills_preserve_original_ordinals_peer_groups_and_frame_values() {
+    let dir = temp_dir("spill");
+    let mut disk = Database::open(dir.join("db")).unwrap();
+    let mut memory = MemoryDatabase::new();
+    let rows = (0..1093)
+        .map(|i| {
+            let group = ["a", "A", "b", "b "][i % 4];
+            let k = if i % 17 == 0 {
+                "NULL".to_owned()
+            } else {
+                ((i * 73) % 19).to_string()
+            };
+            format!("({i},'{group}',{k},{})", i % 7)
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let setup = format!(
+        "CREATE TABLE w(i INT,g TEXT COLLATE NOCASE,k INT,v INT);INSERT INTO w VALUES {rows}"
+    );
+    memory.execute_sql(&setup).unwrap();
+    disk.execute_atomic(&setup).unwrap();
+    disk.set_spill_config(rusql::v2::spill::Config {
+        run_bytes: 16 * 1024,
+        max_row_bytes: 4096,
+        merge_fan_in: 3,
+    });
+    let common =
+        "(PARTITION BY g ORDER BY k DESC GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE TIES)";
+    let many = [
+        "row_number()",
+        "rank()",
+        "dense_rank()",
+        "percent_rank()",
+        "cume_dist()",
+        "ntile(9)",
+        "lag(k,i%3,-5)",
+        "lead(i,-2,i+1)",
+        "nth_value(i,1+v)",
+        "first_value(i)",
+        "last_value(i)",
+        "count(*) FILTER (WHERE v>3)",
+    ]
+    .into_iter()
+    .map(|call| format!("{call} OVER {common}"))
+    .collect::<Vec<_>>()
+    .join(",");
+    for sql in [
+        format!("SELECT i,{many} FROM w"),
+        "SELECT i,lead(i,(i*311)%1200,-1) OVER(ORDER BY i DESC),first_value(k) OVER(ORDER BY i GROUPS BETWEEN 2 PRECEDING AND CURRENT ROW EXCLUDE CURRENT ROW),lag(i,2) OVER(ORDER BY i) FROM w ORDER BY i DESC".into(),
+        "SELECT i,nth_value(i,3) OVER(ORDER BY k DESC RANGE BETWEEN 1 PRECEDING AND 2 FOLLOWING EXCLUDE GROUP), sum(v) FILTER (WHERE k>0) OVER(ORDER BY k) FROM w".into(),
+        "SELECT i,group_concat(k) OVER(PARTITION BY g COLLATE RTRIM ORDER BY i ROWS 3 PRECEDING),json_group_object(i,v) OVER(ORDER BY i ROWS 1 PRECEDING) FROM w ORDER BY row_number() OVER(ORDER BY k,i)".into(),
+        "SELECT row_number() OVER(),lag(k) OVER() FROM w WHERE 0".into(),
+    ] {
+        let expected=mem_rows(&mut memory,&sql);
+        assert_eq!(disk_rows(&disk,&sql),expected,"{sql}");
+    }
+    for sql in [
+        "SELECT nth_value(i,1092-i) OVER(ORDER BY i) FROM w",
+        "SELECT ntile(0) OVER(ORDER BY k) FROM w",
+    ] {
+        assert!(disk.query(sql).is_err(), "{sql}");
+    }
+    drop(disk);
+    std::fs::remove_dir_all(dir).unwrap();
+}

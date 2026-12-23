@@ -102,6 +102,14 @@ writer. Peer connections keep reading the committed root. A failed physical
 flush requires rollback. Small internal relations stay in RAM up to the lesser
 of 128 KiB and the sort run budget, then switch to checksummed scratch files.
 
+Disk windows sort normalized partition and ordering keys in bounded runs.
+An original ordinal restores input order after evaluation. Frame rows and
+peer offsets use checksummed scratch files once the small buffers fill.
+At most eight result column readers stay open for an evaluation batch.
+Window result bytes still count toward the execution limit, and an individual
+row including its projected window values must fit the configured row bound.
+The memory engines keep their resident row representation.
+
 `PRAGMA quick_check` scans live page entries, verifies their ordering and
 checks row decoding, schema and identities. `PRAGMA integrity_check` also
 recomputes index keys and partial predicates, verifies digest flags and
