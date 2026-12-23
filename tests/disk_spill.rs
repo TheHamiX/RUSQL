@@ -282,3 +282,37 @@ fn temporary_record_crc_covers_exact_encoded_bytes() {
     );
     assert_eq!(&bytes[..8], b"RSPILL2\0");
 }
+
+#[test]
+fn ordered_unique_input_reuses_its_lease_but_late_inversions_still_sort() {
+    let mut builder = RelationBuilder::new(tiny()).unwrap();
+    for n in 0..80 {
+        builder
+            .push(&[Value::Integer(n), Value::Blob(vec![0; 300])])
+            .unwrap();
+    }
+    let rows = builder.finish().unwrap();
+    let ordered = rows.sort_by(Ord::cmp).unwrap();
+    let distinct = ordered.dedup_sorted_by(Ord::cmp).unwrap();
+    assert_eq!(rows.file_path(), ordered.file_path());
+    assert_eq!(rows.file_path(), distinct.file_path());
+    drop((rows, ordered));
+    assert_eq!(distinct.iter().unwrap().count(), 80);
+    let mut builder = RelationBuilder::new(tiny()).unwrap();
+    for n in (0..80).chain([79, 1]) {
+        builder.push(&[Value::Integer(n)]).unwrap();
+    }
+    let rows = builder.finish().unwrap();
+    let ordered = rows.sort_by(Ord::cmp).unwrap();
+    let distinct = ordered.dedup_sorted_by(Ord::cmp).unwrap();
+    assert_ne!(rows.file_path(), ordered.file_path());
+    assert_ne!(ordered.file_path(), distinct.file_path());
+    assert_eq!(
+        distinct
+            .iter()
+            .unwrap()
+            .collect::<rusql::Result<Vec<_>>>()
+            .unwrap(),
+        (0..80).map(|n| vec![Value::Integer(n)]).collect::<Vec<_>>()
+    );
+}

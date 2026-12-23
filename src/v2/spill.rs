@@ -233,13 +233,34 @@ impl Relation {
     fn builder(&self) -> Result<RelationBuilder> {
         RelationBuilder::with_cancellation(self.config, self.token.clone())
     }
+    // Read at most two rows at once. Ordered inputs (e.g. an index scan or
+    // a preceding GROUP BY) need no new scratch files. On most unordered
+    // inputs the first inversion ends this check after only a few records.
+    fn adjacent(&self, requires_work: impl Fn(&Row, &Row) -> bool) -> Result<bool> {
+        let mut rows = self.iter()?;
+        let Some(mut previous) = rows.next().transpose()? else {
+            return Ok(false);
+        };
+        for row in rows {
+            let row = row?;
+            if requires_work(&previous, &row) {
+                check_cancel(&self.token)?;
+                return Ok(true);
+            }
+            previous = row;
+        }
+        check_cancel(&self.token)?;
+        Ok(false)
+    }
     /// Stable external merge sort. Run descriptors are bounded to 64 levels of
     /// at most fan-in minus one handles, rather than a relation-sized run list.
     pub fn sort_by<F>(&self, compare: F) -> Result<Self>
     where
         F: Fn(&Row, &Row) -> Ordering,
     {
-        check_cancel(&self.token)?;
+        if !self.adjacent(|left, right| compare(left, right).is_gt())? {
+            return Ok(self.clone());
+        }
         let mut levels: Vec<Vec<Relation>> = (0..LEVELS).map(|_| Vec::new()).collect();
         let mut buffer = Vec::new();
         let mut used = 0usize;
@@ -341,6 +362,9 @@ impl Relation {
     where
         F: Fn(&Row, &Row) -> Ordering,
     {
+        if !self.adjacent(|left, right| compare(left, right).is_eq())? {
+            return Ok(self.clone());
+        }
         let mut writer = self.builder()?;
         let mut previous: Option<Row> = None;
         for row in self.iter()? {
