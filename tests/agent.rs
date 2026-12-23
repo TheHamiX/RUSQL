@@ -142,3 +142,153 @@ fn response_limit_aborts_preview_and_scope_cannot_change_over_the_wire() {
     let response = s.handle(r#"{"op":"query","sql":"SELECT count(*) FROM items"}"#);
     assert!(response.contains(r#""rows":[[2]]"#), "{response}");
 }
+
+fn preview_id(reply: &str) -> &str {
+    reply
+        .split(r#""preview_id":""#)
+        .nth(1)
+        .unwrap_or_else(|| panic!("{reply}"))
+        .split('"')
+        .next()
+        .unwrap()
+}
+
+#[test]
+fn trusted_host_approves_the_exact_preview_once_after_inspecting_scoped_rows() {
+    use rusql::Value;
+    use std::sync::{Arc, Mutex};
+    let db = TestDb::new("review");
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let calls = Arc::clone(&seen);
+    let mut s = Session::open_reviewed(
+        db.path(),
+        Policy {
+            access: rusql::agent::Access::Write,
+            write_tables: vec!["items".into()],
+            ..Default::default()
+        },
+        move |review| {
+            assert_eq!(review.affected, 1);
+            assert_eq!(review.changes.len(), 1);
+            let effect = &review.changes[0];
+            assert_eq!(
+                (effect.kind, effect.table.as_str(), effect.affected),
+                ("update", "items", 1)
+            );
+            assert_eq!(review.commit_seq, review.before.commit_seq());
+            assert!(review.expires_at > std::time::Instant::now());
+            assert!(review.before.query("SELECT * FROM extra").is_err());
+            assert!(review.after.query("SELECT * FROM extra").is_err());
+            let q = "SELECT name FROM items WHERE id=1";
+            assert_eq!(
+                review.before.query(q).unwrap().next().unwrap().unwrap(),
+                vec![Value::Text("one".into())]
+            );
+            let approved = review.after.query(q).unwrap().next().unwrap().unwrap()
+                == vec![Value::Text("allow".into())];
+            calls.lock().unwrap().push((
+                review.preview_id.to_string(),
+                review.statements_json.to_string(),
+            ));
+            approved
+        },
+    )
+    .unwrap();
+    let schema = s.handle(r#"{"op":"schema"}"#);
+    assert!(schema.contains(r#""approval_required":true"#), "{schema}");
+    let propose = r#"{"op":"preview","statements":[{"sql":"UPDATE items SET name=? WHERE id=?","params":["deny",1],"expect_rows":1}]}"#;
+    let commit = |id: &str| format!(r#"{{"op":"commit","preview_id":"{id}"}}"#);
+    let first = s.handle(propose);
+    let id1 = preview_id(&first);
+    assert!(s.handle(&commit("wrong")).contains("invalid_preview"));
+    let forged = format!(r#"{{"op":"commit","preview_id":"{id1}","approved":true}}"#);
+    assert!(s.handle(&forged).contains("invalid_request"));
+    assert!(seen.lock().unwrap().is_empty());
+    assert!(s.handle(&commit(id1)).contains("approval_denied"));
+    assert!(s.handle(&commit(id1)).contains("invalid_preview"));
+    let second = s.handle(&propose.replace("deny", "allow"));
+    let id2 = preview_id(&second);
+    assert!(s.handle(&commit(id1)).contains("invalid_preview"));
+    assert!(s.handle(&commit(id2)).contains(r#""affected":1"#));
+    assert!(s.handle(&commit(id2)).contains("invalid_preview"));
+    let records = seen.lock().unwrap();
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0].0, id1);
+    assert_eq!(records[1].0, id2);
+    assert!(records[0].1.contains(r#""params":["deny",1]"#));
+    assert!(records[1].1.contains(r#""params":["allow",1]"#));
+    drop(s);
+    let snap = Database::open_read_only(db.path()).unwrap();
+    assert_eq!(
+        snap.query("SELECT name FROM items WHERE id=1")
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap(),
+        vec![Value::Text("allow".into())]
+    );
+}
+
+#[test]
+fn mcp_commit_obeys_the_same_host_approval_and_discard_does_not_prompt() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    let db = TestDb::new("review-mcp");
+    for access in [
+        rusql::agent::Access::ReadOnly,
+        rusql::agent::Access::PreviewOnly,
+    ] {
+        assert!(Session::open_reviewed(
+            db.path(),
+            Policy {
+                access,
+                ..Default::default()
+            },
+            |_| true
+        )
+        .is_err());
+    }
+    let decisions = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&decisions);
+    let mut s = Session::open_reviewed(
+        db.path(),
+        Policy {
+            access: rusql::agent::Access::Write,
+            ..Default::default()
+        },
+        move |_| {
+            count.fetch_add(1, Ordering::SeqCst);
+            false
+        },
+    )
+    .unwrap();
+    let proposal =
+        r#"{"op":"preview","statements":[{"sql":"DELETE FROM items WHERE id=2","expect_rows":1}]}"#;
+    let first = s.handle(proposal);
+    let id = preview_id(&first);
+    assert!(s
+        .handle(&format!(r#"{{"op":"discard","preview_id":"{id}"}}"#))
+        .contains("discarded"));
+    assert_eq!(decisions.load(Ordering::SeqCst), 0);
+    let second = s.handle(proposal);
+    let input = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}},"name":"rusql_commit","arguments":{"preview_id":"PREVIEW"}}}
+"#.replace("PREVIEW", preview_id(&second));
+    let mut out = Vec::new();
+    s.serve_mcp(input.as_bytes(), &mut out).unwrap();
+    let output = String::from_utf8(out).unwrap();
+    assert!(
+        output.lines().next().unwrap().contains("host approval"),
+        "{output}"
+    );
+    assert!(
+        output.lines().nth(1).unwrap().contains("approval_denied"),
+        "{output}"
+    );
+    assert_eq!(decisions.load(Ordering::SeqCst), 1);
+    assert!(s
+        .handle(r#"{"op":"query","sql":"SELECT count(*) FROM items"}"#)
+        .contains(r#""rows":[[2]]"#));
+}

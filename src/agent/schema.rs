@@ -43,7 +43,7 @@ impl Session {
         if name.is_some() && tables.is_empty() && views.is_empty() {
             return Err(Failure::new("not_found", "unknown table or view"));
         }
-        Ok(object([
+        let mut schema = object([
             ("access", string(self.policy.access.label())),
             ("allow_schema", Json::Bool(self.policy.allow_schema)),
             ("write_tables", Json::Array(write_tables)),
@@ -68,7 +68,13 @@ impl Session {
             ),
             ("tables", Json::Array(tables)),
             ("views", Json::Array(views)),
-        ]))
+        ]);
+        if let Json::Object(fields) = &mut schema {
+            if self.approval_required() {
+                fields.push(("approval_required".into(), Json::Bool(true)));
+            }
+        }
+        Ok(schema)
     }
 }
 fn describe(catalog: &Catalog, table: &Table) -> Reply<Json> {

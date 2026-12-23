@@ -5,6 +5,8 @@ mod schema;
 mod wire;
 mod write;
 
+pub use write::{Change, Review};
+
 use crate::{
     ast::Statement,
     json::{render_compact, Json},
@@ -255,6 +257,32 @@ impl Session {
             cache: StatementCache::default(),
             interrupt,
         })
+    }
+    /// Open a write session with a mandatory trusted host decision on each commit.
+    /// The same check applies to `handle`, JSON lines and MCP. A denied decision
+    /// consumes the preview and rolls it back. The callback runs synchronously
+    /// and must finish within the request timeout and the preview window.
+    /// Use a separate trusted channel when a human makes the decision.
+    pub fn open_reviewed(
+        path: impl AsRef<Path>,
+        policy: Policy,
+        approve: impl FnMut(Review<'_>) -> bool + Send + 'static,
+    ) -> DatabaseResult<Self> {
+        if policy.access != Access::Write {
+            return Err(DatabaseError::new(
+                ErrorKind::Sql,
+                "host approval requires write access",
+            ));
+        }
+        let mut session = Self::open(path, policy)?;
+        let Source::Writer(writer) = &mut session.source else {
+            unreachable!("write policy requires a writer");
+        };
+        writer.approve = Some(Box::new(approve));
+        Ok(session)
+    }
+    fn approval_required(&self) -> bool {
+        matches!(&self.source, Source::Writer(w) if w.approve.is_some())
     }
     /// Process one strict JSON request. Errors are machine-readable and do not
     /// end the session. SQL values in results must be treated as untrusted data.

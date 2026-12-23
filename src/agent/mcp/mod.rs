@@ -157,7 +157,7 @@ impl Protocol {
                 if get(params, "cursor").is_some() {
                     return Err(bad_params());
                 }
-                object([("tools", tools::list(&session.policy))])
+                object([("tools", tools::list(session))])
             }
             "tools/call" => tools::call(
                 session,

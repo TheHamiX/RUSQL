@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add `Session::open_reviewed` for host approval of the exact staged changes. Inspect scoped before and after snapshots and reject a commit across JSON lines and MCP. Include a runnable MCP host example.
+
 - Separate readable and writable tables for agent sessions with `--write-table` and limit mutations to plain inserts with `--insert-only`. Expose the grants in JSON and MCP schema results.
 
 - Check agent row counts before applying a mutation. Stop on the first excess match and reject impossible INSERT and CREATE counts before execution.

@@ -103,12 +103,16 @@ fn input_schema(op: &str, p: &Policy) -> Json {
     }
     object_schema(properties, required)
 }
-pub(super) fn list(p: &Policy) -> Json {
+pub(super) fn list(session: &Session) -> Json {
+    let p = &session.policy;
     Json::Array(
         available(p)
             .map(|&(op, description)| {
                 let read = matches!(op, "schema" | "query" | "explain");
                 let mut description = description.to_owned();
+                if op == "commit" && session.approval_required() {
+                    description.push_str(" Requires host approval. A refusal rolls the transaction back.");
+                }
                 if op == "preview" && p.insert_only {
                     description = "Stage up to 32 statements atomically. INSERT VALUES only. Inspect the returned preview_id before committing. Expires in 120 seconds or on disconnect.".into();
                 }

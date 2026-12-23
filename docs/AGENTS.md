@@ -117,7 +117,7 @@ on every request and discard cached results when that preview ends.
 
 The host can grant one of two additional access levels. Both hold the exclusive
 writer lock. Use a dedicated process per trusted client. A session with write
-permission can issue its own commit. Keep approval in a trusted host if a human
+permission can issue its own commit. Use [a trusted host](#require-host-approval-for-every-commit) if a human
 must approve each change. The preview ID correlates requests and carries no
 authorization of its own.
 
@@ -207,6 +207,40 @@ Commit publishes the staged transaction without rerunning SQL, consumes the ID
 and returns `tx_id` and `commit_seq`. After `outcome_unknown` or loss of the
 commit response, reopen the database and reconcile its actual state before
 considering another change.
+
+## Require host approval for every commit
+
+An embedded Rust host can use `Session::open_reviewed(path, policy, approve)`
+with `Access::Write`. The callback runs on every valid commit from JSON lines,
+MCP or `handle`. RUSQL supplies the preview ID, the original statements and
+parameters in `statements_json`, the commit sequence, the affected row counts
+and two read-only snapshots under the same table restrictions. Query `before`
+and `after` to check the actual effects. The snapshots show every column of
+the permitted tables. Treat database contents and submitted SQL as untrusted.
+
+```sh
+cargo build --release --example reviewed_agent --bin rusql
+# For a fresh demo database with this exact schema
+target/release/rusql review.db -e 'CREATE TABLE tasks(id INTEGER PRIMARY KEY, title TEXT NOT NULL)'
+# Use this command as the local MCP server for a single approved task
+target/release/examples/reviewed_agent review.db 7 Ship
+```
+
+The [example host](../examples/reviewed_agent.rs) only accepts a new row
+with the ID and title supplied at startup. It rejects a different title,
+a different ID or a failed check. Inspect the example with
+`cargo build --example reviewed_agent --bin rusql && python3 -B tests/agent_review.py`.
+
+The host owns the callback and any approval UI. Pass sensitive data through
+a private host channel, as command line arguments may be visible to other
+processes. The protocol has no client approval flag. `schema` reports
+`approval_required: true` for reviewed sessions. A refusal returns
+`approval_denied` and rolls back the preview. Reusing that ID fails.
+Time spent in the callback counts toward the request deadline and the
+remaining preview lifetime. An expired or cancelled approval cannot commit.
+A callback blocked on I/O will hold the worker, so bound its wait separately
+using `review.expires_at`. The standalone `--allow-write` option does not
+install this callback. Use `--preview-only` to disable commit entirely.
 
 ## Access and budgets
 

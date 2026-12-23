@@ -9,8 +9,31 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub(super) const MAX_STATEMENTS: usize = 32;
 const REVIEW_WINDOW: Duration = Duration::from_secs(120);
 
+/// One host decision for the transaction currently staged by the agent.
+/// The two read-only snapshots follow the same table grants as the session.
+/// SQL text, bound values and data in both snapshots are untrusted input.
+/// Keep these values out of logs unless the host explicitly allows it.
+pub struct Review<'a> {
+    pub preview_id: &'a str,
+    pub commit_seq: u64,
+    pub affected: usize,
+    /// Original statement array, including any bound values, in compact JSON.
+    pub statements_json: &'a str,
+    pub changes: &'a [Change],
+    pub before: &'a Snapshot,
+    pub after: &'a Snapshot,
+    /// The earlier of the commit request deadline and the preview expiration.
+    pub expires_at: Instant,
+}
+
+type Approver = Box<dyn FnMut(Review<'_>) -> bool + Send>;
+struct ReviewData {
+    statements_json: String,
+    changes: Vec<Change>,
+}
 struct Pending {
     id: String,
+    review: Option<ReviewData>,
     affected: usize,
     expires: Instant,
 }
@@ -20,6 +43,7 @@ pub(super) struct Writer {
     // across commit would prevent reuse of obsolete pages.
     reader: Database,
     pending: Option<Pending>,
+    pub(super) approve: Option<Approver>,
 }
 impl Writer {
     pub(super) fn open(
@@ -37,6 +61,7 @@ impl Writer {
             reader: db.connect()?,
             db,
             pending: None,
+            approve: None,
         })
     }
     pub(super) fn snapshot(&self, args: Fields<'_>, policy: &Policy) -> Reply<Snapshot> {
@@ -102,6 +127,10 @@ impl Writer {
         // Consume the review handle once, even if storage reports an unknown
         // outcome. Never retry an ambiguous durable commit automatically.
         let pending = self.pending.take().expect("checked preview");
+        if let Err(error) = self.check_approval(&pending, policy, deadline) {
+            self.discard()?;
+            return Err(error);
+        }
         let receipt = match self.db.commit() {
             Ok(r) => r,
             Err(e) => {
@@ -115,6 +144,53 @@ impl Writer {
             ("tx_id", string(receipt.tx_id.to_string())),
             ("affected", number(pending.affected)),
         ]))
+    }
+    fn check_approval(
+        &mut self,
+        pending: &Pending,
+        policy: &Policy,
+        deadline: Instant,
+    ) -> Reply<()> {
+        let Some(approve) = &mut self.approve else {
+            return Ok(());
+        };
+        let Some(details) = &pending.review else {
+            return Err(denied("missing preview details for host approval"));
+        };
+        let expires_at = deadline.min(pending.expires);
+        self.db.set_deadline(expires_at);
+        let mut before = self.reader.snapshot()?;
+        let mut after = self.db.snapshot()?;
+        for snapshot in [&mut before, &mut after] {
+            snapshot.restrict_tables(&policy.tables)?;
+            snapshot.set_deadline(expires_at);
+        }
+        let cancelled = || self.db.cancellation_token().is_cancelled();
+        if cancelled() {
+            return Err(Failure::new("cancelled", "commit cancelled before review"));
+        }
+        if !approve(Review {
+            preview_id: &pending.id,
+            commit_seq: before.commit_seq(),
+            affected: pending.affected,
+            statements_json: &details.statements_json,
+            changes: &details.changes,
+            before: &before,
+            after: &after,
+            expires_at,
+        }) {
+            return Err(Failure::new(
+                "approval_denied",
+                "host declined the transaction",
+            ));
+        }
+        if cancelled() {
+            return Err(Failure::new(
+                "cancelled",
+                "commit cancelled or approval expired",
+            ));
+        }
+        Ok(())
     }
     fn preview(&mut self, args: Fields<'_>, policy: &Policy) -> Reply<Json> {
         only(args, &["statements", "commit_seq"])?;
@@ -133,7 +209,7 @@ impl Writer {
         self.db.begin()?;
         let result = (|| {
             let mut total = 0usize;
-            let mut details = Vec::new();
+            let mut changes = Vec::with_capacity(statements.len());
             for (index, item) in statements.iter().enumerate() {
                 let result = self
                     .stage(fields(item)?, policy, policy.max_changes - total)
@@ -141,8 +217,8 @@ impl Writer {
                         e.message = format!("statement {}: {}", index + 1, e.message);
                         e
                     })?;
-                total += result.count;
-                details.push(result.json());
+                total += result.affected;
+                changes.push(result);
             }
             // Flush pending insert batches before any preview is reported.
             self.db.snapshot()?;
@@ -152,13 +228,23 @@ impl Writer {
                 ("commit_seq", string(base.to_string())),
                 ("affected", number(total)),
                 ("expires_in_ms", number(REVIEW_WINDOW.as_millis() as usize)),
-                ("statements", Json::Array(details)),
+                (
+                    "statements",
+                    Json::Array(changes.iter().map(Change::json).collect()),
+                ),
             ]);
             if render_compact(&result).len() > policy.max_result_bytes {
                 return Err(limit("preview response exceeds the byte budget"));
             }
+            let review = self.approve.as_ref().map(|_| ReviewData {
+                statements_json: render_compact(
+                    get(args, "statements").expect("validated statements"),
+                ),
+                changes,
+            });
             self.pending = Some(Pending {
                 id,
+                review,
                 affected: total,
                 expires: Instant::now() + REVIEW_WINDOW,
             });
@@ -197,7 +283,7 @@ impl Writer {
                 Parameters::Named(v) => crate::params::Bindings::named(&p.inner.parameters, v)?,
             };
             match self.db.execute_guarded(&p, &bindings, expected)? {
-                GuardedChange::Applied(n) => change.count = n,
+                GuardedChange::Applied(n) => change.affected = n,
                 GuardedChange::Mismatch(n) if n > remaining => {
                     return Err(limit("change budget exceeded, narrow the predicate"))
                 }
@@ -231,8 +317,8 @@ impl Writer {
             let crate::QueryResult::Command { affected, .. } = result else {
                 return Err(denied("expected a change count"));
             };
-            change.count = change.count.saturating_add(affected);
-            if change.count > remaining {
+            change.affected = change.affected.saturating_add(affected);
+            if change.affected > remaining {
                 return Err(limit("change budget exceeded; narrow the predicate"));
             }
             Ok(())
@@ -267,7 +353,7 @@ impl Writer {
             verify_count(rows)?;
             execute(Parameters::parse(args)?)?;
         }
-        verify_count(change.count)?;
+        verify_count(change.affected)?;
         Ok(change)
     }
 }
@@ -285,17 +371,19 @@ fn next_id() -> String {
         COUNTER.fetch_add(1, Ordering::Relaxed)
     )
 }
-struct Change {
-    kind: &'static str,
-    table: String,
-    count: usize,
+/// Effect of an authorized statement, in the order it was staged.
+pub struct Change {
+    /// One of `insert`, `update`, `delete`, `create_table` or `create_index`.
+    pub kind: &'static str,
+    pub table: String,
+    pub affected: usize,
 }
 impl Change {
     fn json(&self) -> Json {
         object([
             ("kind", string(self.kind)),
             ("table", string(&self.table)),
-            ("affected", number(self.count)),
+            ("affected", number(self.affected)),
         ])
     }
 }
@@ -400,13 +488,49 @@ fn authorize(statement: &Statement, policy: &Policy, catalog: &Catalog) -> Reply
     Ok(Change {
         kind,
         table,
-        count: 0,
+        affected: 0,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cancellation_during_host_review_discards_the_pending_transaction() {
+        use std::sync::{Arc, Mutex};
+        let dir = std::env::temp_dir().join(format!("rusql-review-cancel-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("db");
+        let policy = Policy {
+            access: Access::Write,
+            create: true,
+            allow_schema: true,
+            ..Default::default()
+        };
+        let token = Arc::new(Mutex::new(crate::CancellationToken::new()));
+        let cancel = Arc::clone(&token);
+        let mut session = Session::open_reviewed(&path, policy, move |_| {
+            cancel.lock().unwrap().cancel();
+            true
+        })
+        .unwrap();
+        *token.lock().unwrap() = session.interrupt.clone();
+        let preview = session
+            .handle(r#"{"op":"preview","statements":[{"sql":"CREATE TABLE transient(n INT)"}]}"#);
+        let Source::Writer(w) = &session.source else {
+            panic!("expected a writer")
+        };
+        let id = &w.pending.as_ref().unwrap_or_else(|| panic!("{preview}")).id;
+        let commit = format!(r#"{{"op":"commit","preview_id":"{id}"}}"#);
+        assert!(session.handle(&commit).contains("cancelled"));
+        session.interrupt.reset();
+        assert!(session.handle(&commit).contains("invalid_preview"));
+        assert!(!session.handle(r#"{"op":"schema"}"#).contains("transient"));
+        drop(session);
+        assert_eq!(Database::open_read_only(path).unwrap().commit_seq(), 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn expired_preview_is_discarded_before_commit_or_the_next_query() {
         let dir = std::env::temp_dir().join(format!("rusql-preview-expiry-{}", std::process::id()));
