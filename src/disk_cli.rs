@@ -25,6 +25,7 @@ struct Args {
     atomic: bool,
     interactive: Option<bool>,
     checkpoint: bool,
+    verify_storage: bool,
     cache_pages: Option<usize>,
     sort_bytes: Option<usize>,
     import: Option<String>,
@@ -46,6 +47,7 @@ enum Input {
 }
 
 const HELP: &str = "rusql DATABASE [-e SQL | -f FILE] [--atomic] [--checkpoint]
+rusql DATABASE --verify-storage
 rusql (--agent | --mcp) DATABASE [--table NAME] [--max-rows N] [--max-bytes N]
       [--max-steps N] [--timeout-ms N] [--max-changes N]
       [--preview-only | --allow-write] [--write-table NAME] [--insert-only]
@@ -67,6 +69,9 @@ Use a terminal for interactive SQL or pipe a script to stdin.
 --import SOURCE migrates to a fresh DATABASE (RUSQL formats or SQLite 3
 files); --export DEST writes an exact portable snapshot; --vacuum DEST
 writes a compacted fresh database with dead pages removed.
+--verify-storage walks the journal, checkpoint, page file, root manifest
+and free list without repairing anything and names every violated
+invariant; it exits nonzero when any invariant is violated.
 Output flags: -header | -noheader, -list | -tabs | -csv, -separator S,
 -nullvalue TEXT, -cmd COMMAND (run before input).
 PRAGMA setters: foreign_keys=ON|OFF, case_sensitive_like=ON|OFF,
@@ -199,6 +204,7 @@ pub fn run() -> Result<(), String> {
             "-interactive" | "--interactive" if !positional => args.interactive = Some(true),
             "-batch" | "--batch" if !positional => args.interactive = Some(false),
             "--checkpoint" if !positional => args.checkpoint = true,
+            "--verify-storage" if !positional => args.verify_storage = true,
             "-header" if !positional => args.headers = Some(true),
             "-noheader" if !positional => args.headers = Some(false),
             "-csv" if !positional => args.mode = Some("csv".into()),
@@ -281,6 +287,32 @@ pub fn run() -> Result<(), String> {
         }
     }
     let path = args.path.ok_or("a disk database path is required")?;
+    if args.verify_storage {
+        let exclusive = args.input.is_some()
+            || args.import.is_some()
+            || args.export.is_some()
+            || args.vacuum.is_some()
+            || args.checkpoint
+            || args.atomic
+            || !args.commands.is_empty();
+        if exclusive {
+            return Err(
+                "--verify-storage cannot be combined with SQL, import, export, vacuum or --atomic"
+                    .into(),
+            );
+        }
+        // Runs before any open: verification never creates, repairs or rewrites.
+        let report =
+            Database::verify_storage_file(&path).map_err(|error| error.to_string())?;
+        println!("{}", report.render());
+        if report.is_ok() {
+            return Ok(());
+        }
+        return Err(format!(
+            "storage verification failed: {} violated invariant(s)",
+            report.violations.len()
+        ));
+    }
     let mut options = Database::default_options();
     if let Some(pages) = args.cache_pages {
         options.pager_options.cache_pages = pages;

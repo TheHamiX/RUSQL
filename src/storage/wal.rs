@@ -4,6 +4,7 @@
 //! WAL rotation, so either old or new WAL is sufficient after an interruption.
 //! This layer stores opaque transaction bytes; SQL atomicity belongs to v2.
 use super::io::{write_all_at, FileIo, IoBackend};
+use super::verify::StorageReport;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -637,6 +638,287 @@ fn read_checkpoint(path: &Path, id: [u8; 16], max: usize) -> StorageResult<Recov
         commits: Vec::new(),
     })
 }
+
+/// Facts collected by the read-only journal verification walk.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WalVerifyFacts {
+    pub database_id: [u8; 16],
+    pub base_seq: u64,
+    pub frames: Vec<WalFrameFacts>,
+}
+
+/// One complete, checksummed journal frame.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WalFrameFacts {
+    pub offset: u64,
+    pub tx_id: u64,
+    pub commit_seq: u64,
+    pub lsn: u64,
+    pub payload: Vec<u8>,
+}
+
+/// The validated checkpoint record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CheckpointFacts {
+    pub database_id: [u8; 16],
+    pub sequence: u64,
+    pub payload: Vec<u8>,
+}
+
+/// Walk the journal without creating, truncating or rewriting it. Checks and
+/// messages mirror `open_mode_replay`; every violated invariant is named in
+/// `report`, and a torn tail is recorded as a repairable note.
+pub(crate) fn verify_wal_file(
+    path: &Path,
+    max_payload: usize,
+    report: &mut StorageReport,
+) -> Option<WalVerifyFacts> {
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            report.record(
+                "wal.missing",
+                format!("no journal file at {}", path.display()),
+            );
+            return None;
+        }
+        Err(error) => {
+            report.record("wal.unreadable", format!("{}: {error}", path.display()));
+            return None;
+        }
+    };
+    let length = match file.metadata() {
+        Ok(meta) => meta.len(),
+        Err(error) => {
+            report.record("wal.unreadable", format!("{}: {error}", path.display()));
+            return None;
+        }
+    };
+    report.stats.wal_bytes = length;
+    if length < HEADER as u64 {
+        report.record(
+            "wal.header",
+            format!("journal header is truncated at {length} bytes"),
+        );
+        return None;
+    }
+    let mut header = [0u8; HEADER];
+    if file.read_exact(&mut header).is_err() {
+        report.record("wal.unreadable", "journal header read failed");
+        return None;
+    }
+    if &header[..8] != MAGIC {
+        report.record("wal.header", "journal magic is not RUSQLW2");
+        return None;
+    }
+    if u32_at(&header, 8) != 1 || u32_at(&header, 12) != HEADER as u32 {
+        report.record("wal.header", "journal version or header size is unsupported");
+        return None;
+    }
+    if u32_at(&header, 48) != checksum(&header[..48]) || header[52..] != [0; 12] {
+        report.record("wal.header", "journal header checksum or padding is invalid");
+        return None;
+    }
+    let mut database_id = [0; 16];
+    database_id.copy_from_slice(&header[16..32]);
+    let base_seq = u64_at(&header, 32);
+    let base_lsn = u64_at(&header, 40);
+    let mut offset = HEADER as u64;
+    let mut seq = base_seq;
+    let mut frames = Vec::new();
+    let torn = |report: &mut StorageReport, offset: u64| {
+        report.note(format!(
+            "journal tail at offset {offset} is torn; recovery truncates it"
+        ));
+    };
+    while offset < length {
+        if length - offset < FRAME as u64 {
+            torn(report, offset);
+            break;
+        }
+        let mut h = [0u8; FRAME];
+        if file.read_exact(&mut h).is_err() {
+            report.record("wal.unreadable", "journal frame header read failed");
+            break;
+        }
+        if &h[..4] != b"TXN2"
+            || u32_at(&h, 4) != 1
+            || u32_at(&h, 32) != checksum(&h[..32])
+            || u32_at(&h, 36) != 0
+        {
+            report.record(
+                "wal.frame.header",
+                format!("frame header at offset {offset} is invalid"),
+            );
+            break;
+        }
+        let declared = u64_at(&h, 8);
+        let Ok(n) = usize::try_from(declared) else {
+            report.record(
+                "wal.frame.length",
+                format!("frame at offset {offset} declares an unrepresentable length {declared}"),
+            );
+            break;
+        };
+        if n > max_payload {
+            report.record(
+                "wal.frame.limit",
+                format!("frame at offset {offset} declares {n} payload bytes; the limit is {max_payload}"),
+            );
+            break;
+        }
+        let Some(full) = (FRAME as u64)
+            .checked_add(n as u64)
+            .and_then(|v| v.checked_add(TRAILER as u64))
+        else {
+            report.record(
+                "wal.frame.length",
+                format!("frame size at offset {offset} overflows"),
+            );
+            break;
+        };
+        if length - offset < full {
+            torn(report, offset);
+            break;
+        }
+        let tx_id = u64_at(&h, 16);
+        let commit_seq = u64_at(&h, 24);
+        if seq.checked_add(1) != Some(commit_seq) {
+            report.record(
+                "wal.frame.sequence",
+                format!("frame at offset {offset} has commit sequence {commit_seq} after {seq}"),
+            );
+            break;
+        }
+        let mut payload = vec![0; n];
+        let mut tail = [0u8; TRAILER];
+        if file.read_exact(&mut payload).is_err() || file.read_exact(&mut tail).is_err() {
+            report.record("wal.unreadable", "journal frame read failed");
+            break;
+        }
+        let mut valid = true;
+        if &tail[..4] != b"CMIT" || u64_at(&tail, 4) != tx_id || u64_at(&tail, 12) != commit_seq {
+            report.record(
+                "wal.frame.trailer",
+                format!("frame at offset {offset} commit marker disagrees with its header"),
+            );
+            valid = false;
+        }
+        if u32_at(&tail, 20) != checksum_parts(&[&h, &payload]) {
+            report.record(
+                "wal.frame.checksum",
+                format!("frame at offset {offset} payload checksum mismatch"),
+            );
+            valid = false;
+        }
+        if !valid {
+            break;
+        }
+        let Some(lsn) = base_lsn.checked_add(offset + full - HEADER as u64) else {
+            report.record(
+                "wal.header",
+                format!("frame at offset {offset} overflows the base LSN {base_lsn}"),
+            );
+            break;
+        };
+        let end = offset + full;
+        frames.push(WalFrameFacts {
+            offset,
+            tx_id,
+            commit_seq,
+            lsn,
+            payload,
+        });
+        seq = commit_seq;
+        offset = end;
+    }
+    report.stats.wal_frames = frames.len() as u64;
+    Some(WalVerifyFacts {
+        database_id,
+        base_seq,
+        frames,
+    })
+}
+
+/// Walk the checkpoint record without rewriting it, naming every violated
+/// invariant. A missing file is not a violation: checkpoints are optional.
+pub(crate) fn verify_checkpoint_file(
+    path: &Path,
+    max_payload: usize,
+    report: &mut StorageReport,
+) -> Option<CheckpointFacts> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            report.record("checkpoint.unreadable", format!("{}: {error}", path.display()));
+            return None;
+        }
+    };
+    let length = match file.metadata() {
+        Ok(meta) => meta.len(),
+        Err(error) => {
+            report.record("checkpoint.unreadable", format!("{}: {error}", path.display()));
+            return None;
+        }
+    };
+    let cap = max_payload as u64 + 48;
+    if length > cap {
+        report.record(
+            "checkpoint.length",
+            format!("checkpoint is {length} bytes; the limit is {cap}"),
+        );
+        return None;
+    }
+    let mut data = Vec::new();
+    let mut reader = file.take(cap + 1);
+    if reader.read_to_end(&mut data).is_err() {
+        report.record("checkpoint.unreadable", "checkpoint read failed");
+        return None;
+    }
+    if data.len() < 48 {
+        report.record(
+            "checkpoint.header",
+            format!("checkpoint is truncated at {} bytes", data.len()),
+        );
+        return None;
+    }
+    if &data[..8] != CHECKPOINT_MAGIC {
+        report.record("checkpoint.header", "checkpoint magic is not RUSQLC2");
+        return None;
+    }
+    let mut database_id = [0; 16];
+    database_id.copy_from_slice(&data[8..24]);
+    let sequence = u64_at(&data, 24);
+    let Some(n) = usize::try_from(u64_at(&data, 32)).ok() else {
+        report.record("checkpoint.length", "checkpoint payload length overflows");
+        return None;
+    };
+    if n > max_payload || n.checked_add(48) != Some(data.len()) {
+        report.record(
+            "checkpoint.length",
+            format!(
+                "checkpoint declares {n} payload bytes but is {} bytes",
+                data.len()
+            ),
+        );
+        return None;
+    }
+    if &data[40 + n..44 + n] != b"DONE" {
+        report.record("checkpoint.marker", "checkpoint completion marker is missing");
+        return None;
+    }
+    if u32_at(&data, 44 + n) != checksum(&data[..40 + n]) {
+        report.record("checkpoint.checksum", "checkpoint checksum mismatch");
+        return None;
+    }
+    Some(CheckpointFacts {
+        database_id,
+        sequence,
+        payload: data[40..40 + n].to_vec(),
+    })
+}
+
 fn header(id: [u8; 16], seq: u64, base_lsn: u64) -> [u8; HEADER] {
     let mut b = [0; HEADER];
     b[..8].copy_from_slice(MAGIC);

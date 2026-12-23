@@ -3,6 +3,7 @@
 ## Unreleased
 
 - **Upgrade notice.** Back up the database before writing with the unreleased code. The reader accepts earlier row and page formats; earlier binaries cannot read newly written packed pages. [Migration procedure](docs/DISK.md#file-compatibility-and-migration).
+- Add the storage engine contract in `docs/STORAGE-CONTRACT.md` and a read-only verifier: `Database::verify_storage()`, `Database::verify_storage_file(path)` and `rusql DATABASE --verify-storage` walk the journal, checkpoint, page file, root manifest and live free list without creating, truncating or repairing anything, and name every violated invariant (`wal.*`, `checkpoint.*`, `root.*`, `pages.*`, `page.*`, `manifest.*`, `owner.*`, `free.*`). A torn journal tail, trailing page bytes and a missing manifest are notes; everything else fails the check. `tests/storage_contract.rs` corrupts each invariant and asserts the verifier identifies it. No disk format changed.
 - Add `Session::open_reviewed` for host approval of the exact staged changes. Inspect scoped before and after snapshots and reject a commit across JSON lines and MCP. Include a runnable MCP host example.
 - Separate readable and writable tables for agent sessions with `--write-table` and limit mutations to plain inserts with `--insert-only`. Expose the grants in JSON and MCP schema results.
 - Check agent row counts before applying a mutation. Stop on the first excess match and reject impossible INSERT and CREATE counts before execution.

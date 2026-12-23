@@ -39,6 +39,8 @@ mod point;
 pub mod sqlite;
 #[path = "disk_validate.rs"]
 mod validation;
+#[path = "disk_verify.rs"]
+mod verify;
 
 const META: i64 = 0;
 const DATA: i64 = 1;

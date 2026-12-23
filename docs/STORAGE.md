@@ -1,7 +1,10 @@
 > Primary development API/CLI now use [disk-backed SQL](DISK.md).
 > This document's resident catalog/file sections describe the explicit
 > `MemoryDatabase` reference engines. Disk storage uses private page roots,
-> descriptor recovery and external operators instead.
+> descriptor recovery and external operators instead; its on-disk formats,
+> ownership rules, snapshot rules and every verifiable invariant are fixed in
+> [STORAGE-CONTRACT.md](STORAGE-CONTRACT.md) and checked by
+> `Database::verify_storage()` / `rusql --verify-storage`.
 
 # Storage, recovery and connection locks
 

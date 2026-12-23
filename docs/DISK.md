@@ -1,5 +1,10 @@
 # Disk-authoritative SQL
 
+The on-disk file family, journal and page formats, lock order and snapshot
+rules are fixed in [STORAGE-CONTRACT.md](STORAGE-CONTRACT.md); the storage
+verifier (`Database::verify_storage()`, `rusql DATABASE --verify-storage`) checks
+every invariant named there without repairing anything.
+
 Use `rusql::Database` (also `DiskDatabase` / `v2::Database`) and the default `rusql` CLI
 for persistent databases larger than process memory. Rows, row identities,
 secondary index entries, transaction changes and blocking query results stay in

@@ -20,9 +20,15 @@ use std::{
 };
 
 const RECORD_BYTES: usize = 44;
+/// Length of one disk-root journal record.
+pub(crate) const ROOT_RECORD_BYTES: usize = RECORD_BYTES;
 
 fn error(kind: StorageErrorKind, message: &str) -> StorageError {
     StorageError::new(kind, message)
+}
+/// Decode a journal payload as a disk-root record without opening a store.
+pub(crate) fn decode_root(bytes: &[u8]) -> StorageResult<PagerRoot> {
+    decode(bytes)
 }
 fn encode(root: PagerRoot) -> [u8; RECORD_BYTES] {
     let mut bytes = [0; RECORD_BYTES];
@@ -306,6 +312,18 @@ impl DiskStore {
     }
     pub fn cached_pages(&self) -> usize {
         self.pages.cached_pages()
+    }
+    /// Canonical path of the open database family.
+    pub(crate) fn path(&self) -> &Path {
+        self.path.as_path()
+    }
+    /// The committed root this connection currently serves.
+    pub(crate) fn live_root(&self) -> StorageResult<PagerRoot> {
+        self.pages.root_descriptor()
+    }
+    /// Pages the live page map may reuse in place.
+    pub(crate) fn live_free_pages(&self) -> Vec<u64> {
+        self.pages.free_pages()
     }
     pub fn set_backend_factory(
         &mut self,

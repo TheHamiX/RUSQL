@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex};
 mod batch;
 mod packed_nodes;
 mod search;
+pub(crate) mod verify;
 use search::ReadNode;
 const PAGE: usize = 4096;
 const PAYLOAD: usize = PAGE - 48;
@@ -590,6 +591,14 @@ impl PagedMap {
     }
     pub fn cached_pages(&self) -> usize {
         self.inner.lock().map(|i| i.cache.len()).unwrap_or(0)
+    }
+    /// Pages the live connection may reuse in place. Only the open handle has
+    /// this list; a fresh process rebuilds it as transactions release pages.
+    pub(crate) fn free_pages(&self) -> Vec<PageId> {
+        self.inner
+            .lock()
+            .map(|inner| inner.free.iter().copied().collect())
+            .unwrap_or_default()
     }
     pub fn put(
         &mut self,
