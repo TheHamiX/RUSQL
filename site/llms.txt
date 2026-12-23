@@ -20,4 +20,6 @@ rusql is an independently developed SQL engine, API and file format. The primary
 - Validation: https://github.com/TheHamiX/RUSQL/blob/main/docs/VALIDATION.md
 - Readiness contract: https://github.com/TheHamiX/RUSQL/blob/main/docs/READINESS.md
 - Disk engine: https://github.com/TheHamiX/RUSQL/blob/main/docs/DISK.md
+- Agent interface: https://github.com/TheHamiX/RUSQL/blob/main/docs/AGENTS.md
+- Benchmark suite: https://github.com/TheHamiX/RUSQL/blob/main/docs/BENCHMARKS.md
 - Roadmap: https://github.com/TheHamiX/RUSQL/blob/main/docs/ROADMAP.md

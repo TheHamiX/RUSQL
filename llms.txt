@@ -12,3 +12,4 @@ Compatibility: https://thehamix.github.io/RUSQL/compatibility.html
 Architecture: https://thehamix.github.io/RUSQL/architecture.html
 Persian overview: https://thehamix.github.io/RUSQL/fa.html
 Validation: https://github.com/TheHamiX/RUSQL/blob/main/docs/VALIDATION.md
+Benchmarks: https://github.com/TheHamiX/RUSQL/blob/main/docs/BENCHMARKS.md
