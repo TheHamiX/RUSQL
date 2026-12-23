@@ -762,14 +762,22 @@ impl Inner {
         let offset = id
             .checked_mul(PAGE as u64)
             .ok_or_else(|| corrupt("page offset overflow"))?;
+        // The positional read already reports short files. Avoid a separate
+        // stat syscall on every cache miss and classify EOF as corruption.
         if offset
             .checked_add(PAGE as u64)
-            .is_none_or(|end| end > self.file.metadata().map(|m| m.len()).unwrap_or(0))
+            .is_none_or(|end| end > i64::MAX as u64)
         {
             return Err(corrupt("page outside file"));
         }
         let mut bytes = [0u8; PAGE];
-        read_exact_at(self.backend.as_mut(), offset, &mut bytes)?;
+        read_exact_at(self.backend.as_mut(), offset, &mut bytes).map_err(|error| {
+            if error.kind() == io::ErrorKind::UnexpectedEof {
+                corrupt("page outside file")
+            } else {
+                error.into()
+            }
+        })?;
         if &bytes[..4] != b"PGV2"
             || !matches!(bytes[4], 1..=5)
             || bytes[5..8].iter().any(|&byte| byte != 0)
@@ -1151,6 +1159,29 @@ impl Drop for PagerWrite {
 impl Iterator for RangeCursor {
     type Item = StorageResult<(Key, Vec<u8>)>;
     fn next(&mut self) -> Option<Self::Item> {
+        self.next_entry(|snapshot, key, r| {
+            let bytes = snapshot
+                .inner
+                .lock()
+                .map_err(|_| corrupt("pager lock poisoned"))?
+                .value(r, snapshot.commit_seq, snapshot.lsn)?;
+            Ok((key.clone(), bytes))
+        })
+    }
+}
+impl RangeCursor {
+    /// Visit a live leaf entry without reading its overflow chain. The key
+    /// borrow ends before the next cursor advance.
+    pub(crate) fn next_size<T>(
+        &mut self,
+        map: impl FnOnce(&[Value], u64) -> T,
+    ) -> Option<StorageResult<T>> {
+        self.next_entry(|_, key, r| Ok(map(key, r.len)))
+    }
+    fn next_entry<T>(
+        &mut self,
+        map: impl FnOnce(&PagedSnapshot, &Key, &ValueRef) -> StorageResult<T>,
+    ) -> Option<StorageResult<T>> {
         if self.failed {
             return None;
         }
@@ -1172,15 +1203,7 @@ impl Iterator for RangeCursor {
                     self.pending = None;
                     return None;
                 }
-                let result = self
-                    .snapshot
-                    .inner
-                    .lock()
-                    .map_err(|_| corrupt("pager lock poisoned"))
-                    .and_then(|mut inner| {
-                        inner.value(r, self.snapshot.commit_seq, self.snapshot.lsn)
-                    })
-                    .map(|v| (key.clone(), v));
+                let result = map(&self.snapshot, key, r);
                 if result.is_err() {
                     self.failed = true;
                 }

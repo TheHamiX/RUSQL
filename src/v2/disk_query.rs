@@ -38,9 +38,16 @@ pub struct IndexHits<'a> {
     pub fetch: Box<dyn Fn(u64) -> Result<Row> + 'a>,
 }
 
+/// Internal identifiers and on-disk lengths of live rows in scan order.
+pub type RowSizes<'a> = Box<dyn Iterator<Item = Result<(u64, usize)>> + 'a>;
 pub trait DiskRead {
     fn catalog(&self) -> &Catalog;
     fn scan(&self, table: &str) -> Result<RowScan<'_>>;
+    /// Optional key-only scan. A row of width N must have at most the returned
+    /// length plus 8*N bytes of SQL value payload.
+    fn row_sizes(&self, _table: &str) -> Result<Option<RowSizes<'_>>> {
+        Ok(None)
+    }
     /// Validate accessible table records. Persistent sources also check their
     /// own physical index entries when a full inspection is requested.
     fn check_integrity(&self, inspection: &Inspection<'_>) -> Result<()> {
@@ -1692,8 +1699,71 @@ impl Group<'_> {
     }
 }
 
+/// Count live row references, skipping overflow payloads. If the conservative
+/// bound is inconclusive, rescan for the exact SQL byte budget. A tight bound
+/// therefore never rejects rows solely because of their storage encoding.
+fn leaf_count(
+    context: &Context<'_>,
+    select: &Select,
+    bindings: &Bindings<'_>,
+) -> Result<Option<i64>> {
+    let Some(from) = &select.from else {
+        return Ok(None);
+    };
+    if !from.joins.is_empty()
+        || select.where_clause.is_some()
+        || !select.group_by.is_empty()
+        || select.having.is_some()
+        || !select.order_by.is_empty()
+        || select.offset.is_some()
+        || select.limit.is_some()
+        || context.local(&from.name)?.is_some()
+    {
+        return Ok(None);
+    }
+    let Some(rows) = context.source.row_sizes(&from.name)? else {
+        return Ok(None);
+    };
+    let overhead = context.table(&from.name)?.columns.len().saturating_mul(8);
+    let budget = crate::query_limits::QueryBudget::new(context.limits);
+    let mut count = 0;
+    let mut bound = 0usize;
+    for row in rows {
+        bindings.step(1)?;
+        let (_, size) = row?;
+        budget.check_row_push(count)?;
+        count += 1;
+        bound = bound.saturating_add(size.saturating_add(overhead));
+    }
+    if bound > context.limits.max_intermediate_bytes {
+        let mut bytes = 0;
+        for row in context.scan(&from.name)? {
+            bindings.step(1)?;
+            budget.charge_bytes(&mut bytes, payload(&row?.1))?;
+        }
+    } else {
+        bindings.step(count as u64)?;
+    }
+    bindings.step(2)?;
+    Ok(Some(
+        i64::try_from(count).map_err(|_| Error::new("COUNT overflow"))?,
+    ))
+}
+
 fn select_rows(context: &Context<'_>, select: &Select, bindings: &Bindings<'_>) -> Result<Output> {
     let mut plan = crate::exec::plan_select(context.source.catalog(), select, bindings)?;
+    if plan.projections.len() == 1
+        && matches!(plan.projections[0].expr.as_ref(),Expr::Function{name,args,distinct:false,filter:None} if name.eq_ignore_ascii_case("count") && matches!(args.as_slice(),[Expr::Star]))
+    {
+        if let Some(n) = leaf_count(context, select, bindings)? {
+            let mut out = builder(context.config, bindings)?;
+            out.push(&[Value::Integer(n)])?;
+            return Ok(Output {
+                columns: plan.names,
+                rows: out.finish()?,
+            });
+        }
+    }
     let binding = crate::validate::source_scope(context.source.catalog(), &select.from, bindings)?;
     let (source, mut names) = source(context, select, bindings)?;
     let mut filtered = builder(context.config, bindings)?;

@@ -191,6 +191,11 @@ impl Snapshot {
         self.state.metadata.get(key).map(Vec::as_slice)
     }
     pub fn row_ids(&self, name: &str) -> Result<Vec<RowId>> {
+        if let Some(rows) = self.row_sizes(name)? {
+            return Ok(rows
+                .map(|entry| entry.map(|(id, _)| RowId(id)))
+                .collect::<crate::Result<_>>()?);
+        }
         Ok(self
             .scan(name)?
             .map(|r| r.map(|(id, _)| RowId(id)))
@@ -641,6 +646,31 @@ impl DiskRead for Snapshot {
             lower,
             upper,
         )
+    }
+    fn row_sizes(&self, name: &str) -> crate::Result<Option<disk_query::RowSizes<'_>>> {
+        if self.temp_table(name).is_some()
+            || (name.contains('.') && Catalog::main_qualified(name).is_none())
+        {
+            return Ok(None);
+        }
+        let tid = table_id(&self.state, &Self::main_name(name))?;
+        let (lo, hi) = row_bounds(tid);
+        let mut cursor = self.pages.scan(Some(lo), Some(hi));
+        let max = self.options.pager_options.max_value_bytes;
+        Ok(Some(Box::new(std::iter::from_fn(move || {
+            cursor
+                .next_size(|key, size| {
+                    if key.len() != 3 {
+                        return Err(sql_error("invalid disk row key"));
+                    }
+                    let len = usize::try_from(size)
+                        .ok()
+                        .filter(|&n| n <= max)
+                        .ok_or_else(|| sql_error("stored value exceeds load budget"))?;
+                    Ok((id(&key[2])?, len))
+                })
+                .map(|item| item.map_err(sql_error).and_then(|v| v))
+        }))))
     }
     fn index_hits(
         &self,
