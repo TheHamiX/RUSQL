@@ -195,9 +195,9 @@ impl<'a> Parser<'a> {
 
     fn parse_infinity(&mut self, negative: bool) -> std::result::Result<Json, ParseError> {
         let rest = &self.input[self.pos..];
-        let length = if rest.len() >= 8 && rest[..8].eq_ignore_ascii_case("infinity") {
+        let length = if rest.len() >= 8 && rest.as_bytes()[..8].eq_ignore_ascii_case(b"infinity") {
             8
-        } else if rest.len() >= 3 && rest[..3].eq_ignore_ascii_case("inf") {
+        } else if rest.len() >= 3 && rest.as_bytes()[..3].eq_ignore_ascii_case(b"inf") {
             3
         } else {
             return self.error();
@@ -213,10 +213,11 @@ impl<'a> Parser<'a> {
     fn parse_nan(&mut self, negative: bool) -> std::result::Result<Json, ParseError> {
         let rest = &self.input[self.pos..];
         let length = if rest.len() >= 4
-            && (rest[..4].eq_ignore_ascii_case("qnan") || rest[..4].eq_ignore_ascii_case("snan"))
+            && (rest.as_bytes()[..4].eq_ignore_ascii_case(b"qnan")
+                || rest.as_bytes()[..4].eq_ignore_ascii_case(b"snan"))
         {
             4
-        } else if rest.len() >= 3 && rest[..3].eq_ignore_ascii_case("nan") {
+        } else if rest.len() >= 3 && rest.as_bytes()[..3].eq_ignore_ascii_case(b"nan") {
             3
         } else {
             return self.error();
@@ -264,7 +265,7 @@ impl<'a> Parser<'a> {
                 return self.error();
             }
             let rest = &self.input[self.pos..];
-            if rest.len() >= 8 && rest[..8].eq_ignore_ascii_case("infinity") {
+            if rest.len() >= 8 && rest.as_bytes()[..8].eq_ignore_ascii_case(b"infinity") {
                 self.pos += 8;
                 return Ok(Json::Real(if negative {
                     f64::NEG_INFINITY
@@ -272,7 +273,7 @@ impl<'a> Parser<'a> {
                     f64::INFINITY
                 }));
             }
-            if rest.len() >= 3 && rest[..3].eq_ignore_ascii_case("inf") {
+            if rest.len() >= 3 && rest.as_bytes()[..3].eq_ignore_ascii_case(b"inf") {
                 self.pos += 3;
                 return Ok(Json::Real(if negative {
                     f64::NEG_INFINITY
@@ -280,7 +281,7 @@ impl<'a> Parser<'a> {
                     f64::INFINITY
                 }));
             }
-            if rest.len() >= 3 && rest[..3].eq_ignore_ascii_case("nan") {
+            if rest.len() >= 3 && rest.as_bytes()[..3].eq_ignore_ascii_case(b"nan") {
                 if negative {
                     return self.error();
                 }
@@ -343,19 +344,19 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_string(&mut self) -> std::result::Result<String, ParseError> {
-        let quote = self.bump().ok_or(ParseError {
+        let quote = self.bump().ok_or_else(|| ParseError {
             position: self.input[..self.pos].chars().count() + 1,
         })?;
         let mut out = String::new();
         loop {
-            let ch = self.bump().ok_or(ParseError {
+            let ch = self.bump().ok_or_else(|| ParseError {
                 position: self.input[..self.pos].chars().count() + 1,
             })?;
             if ch == quote {
                 return Ok(out);
             }
             if ch == '\\' {
-                let escape = self.bump().ok_or(ParseError {
+                let escape = self.bump().ok_or_else(|| ParseError {
                     position: self.input[..self.pos].chars().count() + 1,
                 })?;
                 match escape {
@@ -415,10 +416,10 @@ impl<'a> Parser<'a> {
     fn take_hex(&mut self, count: usize) -> std::result::Result<u32, ParseError> {
         let mut value = 0u32;
         for _ in 0..count {
-            let ch = self.bump().ok_or(ParseError {
+            let ch = self.bump().ok_or_else(|| ParseError {
                 position: self.input[..self.pos].chars().count() + 1,
             })?;
-            let digit = ch.to_digit(16).ok_or(ParseError {
+            let digit = ch.to_digit(16).ok_or_else(|| ParseError {
                 position: self.input[..self.pos].chars().count(),
             })?;
             value = value * 16 + digit;

@@ -527,3 +527,25 @@ fn aggregate_strings_obey_byte_limits_even_inside_scalars() {
     drop(disk);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn malformed_unicode_identifiers_remain_json_parse_errors() {
+    let mut db = MemoryDatabase::new();
+    for bad in [
+        "n💡",
+        "N💡",
+        "I🐘",
+        "-i⭐",
+        "+n🐕",
+        "infi😀x",
+        "S中華",
+        "q\u{10000}nan",
+    ] {
+        let sql = format!("SELECT json_valid('{bad}',2),json_error_position('{bad}')>0");
+        assert_eq!(
+            mem_rows(&mut db, &sql),
+            [vec![i(0), Value::Boolean(true)]],
+            "{bad}"
+        );
+    }
+}
