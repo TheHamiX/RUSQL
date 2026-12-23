@@ -74,7 +74,7 @@ pub(super) fn walk_files(path: &Path) -> FileWalk {
             ),
         }
     }
-    let mut root: Option<PagerRoot> = checkpoint_root.clone();
+    let mut root: Option<PagerRoot> = checkpoint_root;
     if let Some(wal) = &wal {
         if wal.base_seq > checkpoint_seq {
             report.record(
@@ -154,7 +154,7 @@ pub(super) fn walk_files(path: &Path) -> FileWalk {
         }
         let frontier = raw_seq.max(checkpoint_seq);
         if let Some(record) = latest.as_ref().or(checkpoint_root.as_ref()) {
-            root = Some(record.clone());
+            root = Some(*record);
             if record.generation != frontier {
                 report.record(
                     "root.frontier",
