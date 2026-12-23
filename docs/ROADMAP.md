@@ -72,11 +72,15 @@ checkpoint, recovery, vacuum, import and export, with documented seeds and
 profiles, a SQLite comparison, dated reports published under
 [docs/benchmarks](benchmarks/) and no speedup claim.
 
-Also delivered on the engine branch are packed pages and rows, batched
+Also delivered after 0.5.0 are packed pages and rows, batched
 page updates, per-generation catalog and page caching, real disk consistency
 checks, selective index joins, all eleven built-in window functions, `total`,
-`group_concat`, `string_agg`, JSON operators, JSON/JSONB aggregates and
-`json_each`, `json_tree`, `jsonb_each` and `jsonb_tree` in FROM and JOIN clauses.
+`group_concat`, `string_agg`, JSON operators, JSON and JSONB aggregates,
+`json_each`, `json_tree`, `jsonb_each` and `jsonb_tree` in FROM and JOIN clauses,
+SQLite JSONB interchange, and the local agent interface behind
+`rusql --agent DATABASE`, `rusql --mcp DATABASE` and `rusql::agent::Session`
+(JSON lines or stdio MCP tools, scoped table and insert-only grants, guarded
+write previews and optional host approval before a commit).
 SQLite import now converts rowid and `WITHOUT ROWID` tables to native rows and preserves `user_version`.
 The disk CLI supports multiline interactive input and filtered schema and SQL dumps.
 See [DISK.md](DISK.md#file-compatibility-and-migration) before upgrading.

@@ -30,6 +30,8 @@ readers, WAL and page projection have their own documented semantics and limits.
 | Recoverable files | Versioned completion/checksum metadata, bounded byte pages, synced whole-file redo journal, repeatable recovery, poisoned indeterminate commits, legacy migration | storage unit failure/crash tests, recovery, storage, db health tests |
 | Coordination | Multiple shared read-only readers or one exclusive writer; bounded busy wait; lock release on drop/process death; read-only CLI | concurrency, connection_cli, hardening |
 | Workload control | Source/output/group/order/DISTINCT/hash payload and row ceilings, modeled work/cancel, simple SELECT streaming cursor and bounded fallback | query_limits, execution_limits, cursor, topk |
+| Integrity checks | `PRAGMA quick_check` walks the live disk tree; `PRAGMA integrity_check` validates index contents and local constraints | disk_integrity, pager, disk_store |
+| Agent interface | `rusql --agent`/`--mcp` and `rusql::agent::Session`: JSON lines and stdio MCP tools, bounded reads and plans, scoped table and insert-only grants, guarded previews and host approval | agent, agent_protocol.py, agent_review.py |
 | Integration | Rust 1.89, formatting, denied Clippy warnings, debug/release/doc suites, executable examples and CLI recovery/interchange smoke; deterministic fuzz/differential/corruption/crash targets with documented seeds; reproducible benchmark profiles with documented seeds and dated reports | VALIDATION.md, FUZZING.md, BENCHMARKS.md and configured CI |
 
 ## SQL and integrity rulings
@@ -253,9 +255,16 @@ SQLite-style expressions and scalar functions, more read-only pragmas and
 temporary tables, `UPDATE ... FROM` and `INSTEAD OF` triggers on views,
 including trigger-aware schema and SQL dumps. Existing files remain readable
 and no disk format version changed. Unreleased work after 0.5.0 adds GROUPS and
-EXCLUDE window frames, aggregate and window FILTER clauses, seven date/time and
+EXCLUDE window frames, aggregate and window FILTER clauses, the remaining built-in
+window functions, seven date/time and
 JSON scalar functions, JSONB interchange, JSON aggregates, operators and
-table-valued functions,
+table-valued functions, packed disk pages with batched writes and
+reclaimed private pages, real `integrity_check`/`quick_check` tree and index
+verification, `WITHOUT ROWID` and `STRICT` SQLite import, an interactive disk
+shell with filtered schema and dump commands, and the local agent interface
+behind `rusql --agent`, `rusql --mcp` and `rusql::agent::Session` (JSON lines or
+stdio MCP tools, scoped table and insert-only grants, guarded write previews and
+optional host approval; see [AGENTS.md](AGENTS.md)),
 planner OR/IN index unions, covering index-only reads and cost-ordered disk
 joins with collation-safe equality probes, deterministic fuzz, property and
 differential targets for lexer/parser, SQL evaluation, WAL/page decoders,

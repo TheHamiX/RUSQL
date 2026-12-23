@@ -6,6 +6,7 @@ on:
       - "examples/bench_suite.rs"
       - "benchmarks/*.py"
       - ".github/workflows/benchmark.yml"
+      - "docs/BENCHMARKS.md"
       - "Cargo.toml"
   workflow_dispatch:
     inputs:

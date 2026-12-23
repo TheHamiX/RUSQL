@@ -1,6 +1,6 @@
 # Using RUSQL from an agent
 
-This guide covers the unreleased branch. Build the local binary with
+This guide covers unreleased work after 0.5.0. Build the local binary with
 `cargo build --release --bin rusql`. The prebuilt v0.5.0 archive predates
 these commands. Back up existing databases with the previous version before
 allowing writes. See [file compatibility](DISK.md#file-compatibility-and-migration).

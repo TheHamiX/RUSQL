@@ -1,4 +1,13 @@
-# Engine branch validation
+# Validation record
+
+## Merged main history
+
+The agent branch that produced the entries below was merged into `main` as a
+fast-forward and its commits were attributed to the repository owner; the
+history was rewritten once, so SHAs quoted from that branch no longer resolve.
+The entries below keep the hashes they were written against and remain
+historical record; a fresh entry for the merged tree is added above this note
+when CI runs.
 
 ## Bounded windows and the interactive shell
 

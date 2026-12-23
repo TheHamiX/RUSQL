@@ -131,7 +131,11 @@
         </li>
         <li>
           <h3>SQLite-shaped SQL <span class="feature-tag">own dialect</span></h3>
-          <p>Use familiar SQL patterns: joins, CTEs, window frames with <code>GROUPS</code> and <code>EXCLUDE</code>, upserts, <code>RETURNING</code>, views, triggers, partial and expression indexes, <code>COLLATE</code>, pragmas and date/JSON scalar functions.</p>
+          <p>Use familiar SQL patterns: joins, CTEs, all eleven built-in window functions with <code>GROUPS</code> and <code>EXCLUDE</code>, upserts, <code>RETURNING</code>, views, triggers, partial and expression indexes, <code>COLLATE</code>, pragmas, date functions, scalar and table-valued JSON functions, JSON operators and real <code>integrity_check</code>.</p>
+        </li>
+        <li>
+          <h3>Local agent interface <span class="feature-tag">unreleased</span></h3>
+          <p>Connect over stdio MCP or JSON lines for schema discovery, parameterized queries, plans and guarded write previews. Grants can be limited to chosen tables or plain inserts, with an optional host approval before every commit.</p>
         </li>
         <li>
           <h3>Work limits you can inspect <span class="feature-tag">no wall-clock promises</span></h3>
@@ -139,7 +143,7 @@
         </li>
         <li>
           <h3>Interchange without pretending <span class="feature-tag">read-only import</span></h3>
-          <p>Import CSV, replay SQL dumps, export portable snapshots, compact with <code>vacuum</code> and read SQLite 3 database files. rusql writes its own independently documented format, never the SQLite file format.</p>
+          <p>Import CSV, replay SQL dumps, export portable snapshots, compact with <code>vacuum</code> and read SQLite 3 database files, including <code>WITHOUT ROWID</code> tables. rusql writes its own independently documented format, never the SQLite file format.</p>
         </li>
       </ul>
     </section>
@@ -246,11 +250,12 @@ cargo test --manifest-path \
             <tr><th scope="col">Area</th><th scope="col">Status</th><th scope="col">Notes</th></tr>
           </thead>
           <tbody>
-            <tr><td>SQL queries and DML</td><td><span class="status status-yes">Supported</span></td><td>Joins, CTEs, subqueries, upserts, <code>RETURNING</code>, window frames and common scalar/date/JSON functions.</td></tr>
-            <tr><td>Disk storage and WAL</td><td><span class="status status-yes">Supported</span></td><td>Private pages, checksums, snapshots, checkpoints, recovery, vacuum and explicit resource limits.</td></tr>
-            <tr><td>SQLite file format</td><td><span class="status status-partial">Import only</span></td><td>Read-only SQLite 3 import in <code>Database::import</code> and CLI <code>--import</code>; rusql never writes SQLite files.</td></tr>
-            <tr><td>JSON operators and aggregates</td><td><span class="status status-partial">Partial</span></td><td>Scalar JSON and private JSONB BLOB functions exist; <code>-&gt;</code>/<code>-&gt;&gt;</code> operators and aggregate/table-valued JSON are not implemented.</td></tr>
-            <tr><td><code>WITHOUT ROWID</code>, C API, virtual tables</td><td><span class="status status-no">Not implemented</span></td><td>Tracked as explicit roadmap gaps rather than implied compatibility.</td></tr>
+            <tr><td>SQL queries and DML</td><td><span class="status status-yes">Supported</span></td><td>Joins, CTEs, subqueries, upserts, <code>RETURNING</code>, all eleven built-in window functions, common scalar/date functions and JSON operators and table-valued functions.</td></tr>
+            <tr><td>Disk storage and WAL</td><td><span class="status status-yes">Supported</span></td><td>Private pages, checksums, snapshots, checkpoints, recovery, vacuum, <code>integrity_check</code>/<code>quick_check</code> and explicit resource limits.</td></tr>
+            <tr><td>SQLite file format</td><td><span class="status status-partial">Import only</span></td><td>Read-only SQLite 3 import in <code>Database::import</code> and CLI <code>--import</code>, including <code>WITHOUT ROWID</code> and <code>STRICT</code> tables; rusql never writes SQLite files.</td></tr>
+            <tr><td>JSON operators, aggregates, table-valued functions</td><td><span class="status status-yes">Supported</span></td><td><code>-&gt;</code>/<code>-&gt;&gt;</code>, JSON and JSONB aggregates, <code>json_each</code>/<code>json_tree</code>, SQLite JSONB interchange and the earlier RUSQL envelope.</td></tr>
+            <tr><td>Agent interface (unreleased)</td><td><span class="status status-partial">Guarded writes</span></td><td><code>--agent</code>/<code>--mcp</code> and <code>rusql::agent::Session</code>: read-only by default, scoped writes and previews, optional host approval before commit.</td></tr>
+            <tr><td>Native <code>WITHOUT ROWID</code>, C API, virtual tables</td><td><span class="status status-no">Not implemented</span></td><td>Tracked as explicit roadmap gaps rather than implied compatibility.</td></tr>
           </tbody>
         </table>
       </div>
@@ -276,7 +281,7 @@ cargo test --manifest-path \
           <h3>Inspect the contract</h3>
           <p><a href="https://github.com/TheHamiX/RUSQL/blob/main/docs/READINESS.md">docs/READINESS.md</a> defines the embedded database contract and compatibility boundaries. <a href="https://github.com/TheHamiX/RUSQL/blob/main/docs/DISK.md">docs/DISK.md</a> describes the disk engine, formats and migration paths.</p>
           <h3>Follow the roadmap</h3>
-          <p><a href="https://github.com/TheHamiX/RUSQL/blob/main/docs/ROADMAP.md">docs/ROADMAP.md</a> lists the remaining SQLite parity gaps: <code>WITHOUT ROWID</code>, additional window functions, JSON operators/aggregates, full join-cardinality statistics and a fuller CLI.</p>
+          <p><a href="https://github.com/TheHamiX/RUSQL/blob/main/docs/ROADMAP.md">docs/ROADMAP.md</a> lists the remaining SQLite parity gaps: native <code>WITHOUT ROWID</code> storage, hidden JSON table columns, timezone-aware <code>localtime</code>, virtual-table import, full join-cardinality statistics and writing SQLite files.</p>
         </div>
       </div>
     </section>

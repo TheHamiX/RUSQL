@@ -87,7 +87,7 @@ INSERT INTO readings VALUES (1, 'Ada');
 SELECT * FROM readings;
 "</span></code></pre>
           </div>
-          <p>Scripts can also be read from a file or stdin. The runner buffers one bounded statement at a time, streams SELECT output and stops on the first error. Earlier committed statements stay committed unless you use <code>--atomic</code>, which stages the whole script in one disk transaction and withholds output in a spool until commit.</p>
+          <p>Scripts can also be read from a file or stdin. The runner buffers one bounded statement at a time, streams SELECT output and stops on the first error. Earlier committed statements stay committed unless you use <code>--atomic</code>, which stages the whole script in one disk transaction and withholds output in a spool until commit. Run <code>rusql app.db</code> at a terminal for the interactive shell: prompts and diagnostics stay on stderr, a continuation prompt appears for multiline statements and trigger bodies, <code>.read file</code> nests up to eight files and <code>.schema [pattern]</code> or <code>.dump [pattern ...]</code> filter by table or view name.</p>
           <div class="code-card terminal">
             <div class="code-head"><span>Scripts and exchange</span><span>CLI</span></div>
             <pre><code><span class="command">rusql app.db --atomic -f examples/embedded.sql
@@ -161,7 +161,7 @@ SELECT u.name, COUNT(n.id)
 FROM users u LEFT JOIN notes n ON u.id = n.user_id
 GROUP BY u.name;</code></pre>
           </div>
-          <p>The dialect includes joins, derived sources, correlated subqueries, CTEs and recursive CTEs, <code>UNION</code>/<code>INTERSECT</code>/<code>EXCEPT</code> including <code>ALL</code> forms, window frames with <code>ROWS</code>, <code>RANGE</code>, <code>GROUPS</code> and <code>EXCLUDE</code>, aggregate <code>FILTER</code>, upserts, <code>RETURNING</code>, temporary tables, <code>UPDATE ... FROM</code>, views, row triggers, <code>INSTEAD OF</code> view triggers and attached databases.</p>
+          <p>The dialect includes joins, derived sources, correlated subqueries, CTEs and recursive CTEs, <code>UNION</code>/<code>INTERSECT</code>/<code>EXCEPT</code> including <code>ALL</code> forms, all eleven built-in window functions with <code>ROWS</code>, <code>RANGE</code>, <code>GROUPS</code> and <code>EXCLUDE</code> frames, aggregate <code>FILTER</code>, upserts, <code>RETURNING</code>, temporary tables, <code>UPDATE ... FROM</code>, views, row triggers, <code>INSTEAD OF</code> view triggers, attached databases, JSON operators, JSON aggregates and table-valued JSON functions.</p>
           <p>Foreign-key actions support <code>NO ACTION</code>, <code>RESTRICT</code>, <code>CASCADE</code>, <code>SET NULL</code> and <code>SET DEFAULT</code> with bounded cascades. Atomic batches defer <code>NO ACTION</code> to the final batch state while <code>RESTRICT</code> stays immediate. <code>PRAGMA foreign_keys</code> is a connection-local switch; <code>PRAGMA user_version</code> is transactional and persisted in writable files.</p>
           <p><a href="compatibility.html">See the compatibility matrix</a> for exact supported, partial and planned features.</p>
         </section>
@@ -199,15 +199,26 @@ GROUP BY u.name;</code></pre>
             <li>CSV import is atomic; headers may be reordered or omitted. Unquoted <code>\N</code> means NULL, quoted text preserves that spelling and blobs use <code>X'HEX'</code>.</li>
             <li>SQL dump/restore streams schema and typed inserts. Restore rolls back on late data or I/O errors.</li>
             <li>Exact portable export/import preserves stable identities, REAL bits, schema, indexes and metadata.</li>
-            <li><code>Database::import</code> and CLI <code>--import</code> read SQLite 3 database files in read-only mode, including rowid tables, overflow chains, UTF-8/UTF-16 records and schema replay.</li>
+            <li><code>Database::import</code> and CLI <code>--import</code> read SQLite 3 database files in read-only mode, including rowid and <code>WITHOUT ROWID</code> tables, supported <code>STRICT</code> definitions, overflow chains, UTF-8/UTF-16 records, <code>user_version</code> and schema replay.</li>
           </ul>
-          <p>rusql never writes SQLite files. SQLite import rejects <code>WITHOUT ROWID</code> tables, virtual tables, pending <code>-wal</code>/<code>-journal</code> sidecars and unsupported SQLite-only schema syntax explicitly.</p>
+          <p>rusql never writes SQLite files. SQLite import rejects virtual tables, pending <code>-wal</code>/<code>-journal</code> sidecars and unsupported SQLite-only schema syntax explicitly.</p>
         </section>
 
         <section class="article-section" id="cli">
           <h2>CLI and sqlite3-style commands</h2>
           <p>Scripts passed to the CLI may use these dot commands: <code>.tables [pattern]</code>, <code>.schema</code>, <code>.indexes [pattern]</code>, <code>.databases</code>, <code>.mode list|tabs|csv|column|insert [table]</code>, <code>.headers on|off</code>, <code>.footer on|off</code>, <code>.separator text</code>, <code>.nullvalue text</code>, <code>.read file</code>, <code>.import file table</code>, <code>.dump</code>, <code>.quit</code> and <code>.help</code>.</p>
           <p>Flags <code>-header</code>, <code>-noheader</code>, <code>-list</code>, <code>-tabs</code>, <code>-csv</code>, <code>-separator</code>, <code>-nullvalue</code> and <code>-cmd command</code> set initial state. Default output keeps tab-separated headers and the <code>(N rows)</code> footer. <code>.mode column</code> buffers the whole result and fails above 1,000,000 rows or 64 MiB of cell text; use <code>list</code> or <code>csv</code> for larger output.</p>
+        </section>
+
+        <section class="article-section" id="agent">
+          <h2>Connect an AI agent</h2>
+          <p><code>rusql --agent DATABASE</code> speaks strict JSON lines and <code>rusql --mcp DATABASE</code> exposes the same operations as local stdio MCP tools. Both open an existing database read-only by default and answer schema discovery, parameterized queries and execution plans inside stated row, byte and work budgets.</p>
+          <ul>
+            <li>Grants restrict visible tables at startup; <code>--write-table</code> names the tables a session may change and <code>--insert-only</code> limits mutations to plain inserts.</li>
+            <li>Writable sessions stage changes as single-use previews with exact row-count guards; discarded previews release their private pages.</li>
+            <li><code>rusql::agent::Session::open_reviewed</code> lets an embedded host inspect the scoped before and after snapshots and refuse a commit.</li>
+          </ul>
+          <p>The protocol, grants and approval flow are documented in <a href="https://github.com/TheHamiX/RUSQL/blob/main/docs/AGENTS.md">docs/AGENTS.md</a>.</p>
         </section>
 
         <section class="article-section" id="development">
@@ -247,6 +258,7 @@ cargo +1.89.0 check --all-targets</span></code></pre>
           <li><a href="#limits">Limits and cancellation</a></li>
           <li><a href="#interchange">Interchange and import</a></li>
           <li><a href="#cli">CLI commands</a></li>
+          <li><a href="#agent">Connect an agent</a></li>
           <li><a href="#development">Development and validation</a></li>
           <li><a href="#faq">Common questions</a></li>
         </ol>

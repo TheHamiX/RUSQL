@@ -19,9 +19,9 @@
 
 **rusql** is an embedded SQL database engine and SQLite-shaped alternative written from scratch in safe Rust. It is a pure-Rust, zero-dependency engine with its own file format, a disk-first pager/WAL and a bounded embedded API. The primary `rusql::Database` API and the default `rusql` CLI execute directly from disk pages: rows, indexes, transaction changes and blocking query results do not need to fit in RAM.
 
-**Version 0.5.0** extends the 0.4.0 SQLite catch-up with `COLLATE` and expression/partial indexes, `RETURNING`, `INSERT OR ...` / `ON CONFLICT` upserts, `CREATE TABLE ... AS SELECT`, temporary tables, `UPDATE ... FROM`, and `INSTEAD OF` triggers on views — across the memory, v2 and disk engines. The unreleased branch adds packed disk pages, batched writes, more efficient index probes, all eleven built-in window functions, JSON operators, JSON aggregates, table-valued functions and SQLite JSONB interchange. See [CHANGELOG.md](CHANGELOG.md) for details.
+**Version 0.5.0** extends the 0.4.0 SQLite catch-up with `COLLATE` and expression/partial indexes, `RETURNING`, `INSERT OR ...` / `ON CONFLICT` upserts, `CREATE TABLE ... AS SELECT`, temporary tables, `UPDATE ... FROM`, and `INSTEAD OF` triggers on views — across the memory, v2 and disk engines. Unreleased work after it adds packed disk pages and batched writes, more efficient index probes, all eleven built-in window functions, JSON operators, JSON aggregates, table-valued JSON functions and SQLite JSONB interchange, real `integrity_check`/`quick_check`, `WITHOUT ROWID` import, an interactive shell and a local agent interface over JSON lines and MCP. See [CHANGELOG.md](CHANGELOG.md) for details.
 
-**Before upgrading an existing database**, make a consistent backup with the previous binary. The new reader accepts legacy pages, but earlier binaries cannot read the packed pages written by this branch. See [file compatibility and migration](docs/DISK.md#file-compatibility-and-migration).
+**Before upgrading an existing database**, make a consistent backup with the previous binary. The new reader accepts legacy pages, but earlier binaries cannot read the packed pages written by the unreleased code. See [file compatibility and migration](docs/DISK.md#file-compatibility-and-migration).
 
 ## Contents
 
@@ -45,9 +45,9 @@
 - **Disk-first execution.** Pages, overflow values, indexes, root descriptors and external operators keep the working set bounded. Immutable roots provide snapshot readers, and the page file is append-only with in-place page reuse for unobserved pages.
 - **Zero core dependencies.** The library and CLI build from scratch with no external crates. Optional crates under `experimental/` (acceleration, durable BwTree, Linux `io_uring`, constrained replication) keep their own scope and evidence.
 - **Atomic commits and recovery.** WAL frames, checkpoint descriptors and 4096-byte pages are versioned and CRC-32C validated; a synced root journal decides commits; rollback, savepoints, `OutcomeUnknown` reconciliation and `vacuum` have documented bounds.
-- **A practical SQLite-style dialect.** Views, row triggers and `INSTEAD OF` view triggers, CTEs, window functions, upserts, `RETURNING`, `ATTACH`, expression and partial indexes, `COLLATE`, pragmas, and more.
+- **A practical SQLite-style dialect.** Views, row triggers and `INSTEAD OF` view triggers, CTEs, all eleven built-in window functions, upserts, `RETURNING`, `ATTACH`, expression and partial indexes, `COLLATE`, pragmas, date/time functions, JSON operators, JSON aggregates, table-valued JSON functions and real `integrity_check`/`quick_check`.
 - **Bounded resources and work controls.** Page caches, spooling, external sort/group/join operators, query/output/work ceilings and shared cancellation are configurable and documented.
-- **Interchange.** Atomic CSV and SQL dump/restore, portable snapshot export/import, compaction, and read-only import of SQLite 3 database files.
+- **Interchange.** Atomic CSV and SQL dump/restore, portable snapshot export/import, compaction, and read-only import of SQLite 3 database files including `WITHOUT ROWID` tables.
 - **Reference engines for comparison.** `MemoryDatabase` and `v2::MemoryDatabase` are explicit resident engines used by SQL equivalence and format tests; disk execution never falls back to them.
 
 ## Quick start
@@ -470,6 +470,7 @@ Bug reports and reproducible test cases are welcome through [issues](https://git
 | [Architecture and platforms](https://thehamix.github.io/RUSQL/architecture.html) | pages, WAL, snapshots, limits and platform support |
 | [معرفی فارسی](https://thehamix.github.io/RUSQL/fa.html) | Persian overview |
 | [docs/DISK.md](docs/DISK.md) | disk architecture, operational bounds, formats and migration |
+| [docs/AGENTS.md](docs/AGENTS.md) | local agent interface: JSON lines, MCP, grants, previews and host approval |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | architecture notes |
 | [docs/VALIDATION.md](docs/VALIDATION.md) | fresh validation evidence |
 | [docs/FUZZING.md](docs/FUZZING.md) | deterministic fuzz/differential seeds and reproduction |
