@@ -675,6 +675,71 @@ fn selected_index(
 }
 
 impl DiskRead for Snapshot {
+    fn ordered_primary(
+        &self,
+        name: &str,
+        lower: Option<(i64, bool)>,
+        upper: Option<(i64, bool)>,
+        descending: bool,
+        key_only: bool,
+    ) -> crate::Result<Option<disk_query::RowScan<'_>>> {
+        if self.temp_table(name).is_some()
+            || (name.contains('.') && Catalog::main_qualified(name).is_none())
+            || self.index_layout()? != IndexLayout::Current
+        {
+            return Ok(None);
+        }
+        let table = self.state.catalog.get_table(name)?;
+        let Some((index, _)) = table.integer_primary_index() else {
+            return Ok(None);
+        };
+        let tid = table_id(&self.state, &Self::main_name(name))?;
+        let primary = table.integer_primary_key().expect("integer primary index");
+        let width = table.columns.len();
+        // A real index key ends in one encoded row ID. A suffix beyond all
+        // row IDs implements strict lower or inclusive upper bounds even at
+        // i64::MAX without integer arithmetic on the value.
+        let bound = |n, after| {
+            let mut key = index_prefix(tid, index, &[Value::Integer(n)]);
+            if after {
+                key.extend([number(u64::MAX), Value::Null]);
+            }
+            key
+        };
+        let lo = lower.map_or_else(
+            || index_prefix(tid, index, &[]),
+            |(n, incl)| bound(n, !incl),
+        );
+        let hi = upper.map_or_else(
+            || index_prefix(tid, index + 1, &[]),
+            |(n, incl)| bound(n, incl),
+        );
+        let mut cursor = if descending {
+            self.pages.scan_reverse(Some(lo), Some(hi))
+        } else {
+            self.pages.scan(Some(lo), Some(hi))
+        };
+        let rows = std::iter::from_fn(move || {
+            cursor
+                .next_size(|key, _| match key {
+                    [_, _, _, Value::Integer(n), row_id] => Ok((*n, id(row_id)?)),
+                    _ => Err(sql_error("invalid integer primary key entry")),
+                })
+                .map(|entry| {
+                    let (n, rid) = entry.map_err(sql_error)??;
+                    let row = if key_only {
+                        let mut row = vec![Value::Null; width];
+                        row[primary] = Value::Integer(n);
+                        row
+                    } else {
+                        get_row(self, tid, RowId(rid))?
+                            .ok_or_else(|| sql_error("dangling disk index"))?
+                    };
+                    Ok((rid, row))
+                })
+        });
+        Ok(Some(Box::new(rows)))
+    }
     fn index_contains(
         &self,
         name: &str,

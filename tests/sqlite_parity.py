@@ -53,6 +53,21 @@ def windows():
         yield f"SELECT id, {args} FROM t ORDER BY id"
 
 
+def pages():
+    for direction, offset, predicate in itertools.product(
+        ["ASC", "DESC"], [0, 1, 5], [
+            "", "id > 35", "10 <= id", "id < 9", "16 >= id", "id=19",
+            "id >= 15 AND id < 15", "id>5 AND id>20", "id<23 AND id<=23",
+            "id BETWEEN 13 AND 18", "id BETWEEN 25 AND 8", "id>2 AND k=1",
+            "id<=32 AND g='A'", "id>9223372036854775807", "id>=-100",
+        ],
+    ):
+        clause = " WHERE " + predicate if predicate else ""
+        for projection, key in [("id", "1"), ("id AS cursor,g,k", "cursor")]:
+            yield (f"SELECT {projection} FROM t{clause} ORDER BY {key} {direction} "
+                   f"LIMIT 6 OFFSET {offset}")
+
+
 def aggregates():
     for grouping in ["", " GROUP BY g ORDER BY g", " GROUP BY k ORDER BY k"]:
         yield ("SELECT group_concat(g), group_concat(DISTINCT g COLLATE NOCASE), "
@@ -280,6 +295,7 @@ def main():
     with tempfile.TemporaryDirectory() as temp:
         path = pathlib.Path(temp) / "disk.db"
         run(args.binary, path, setup)
+        verify(args.binary, path, sqlite, pages())
         verify(args.binary, path, sqlite, windows())
         verify(args.binary, path, sqlite, aggregates())
         binary_json(args.binary, path, sqlite, rng)

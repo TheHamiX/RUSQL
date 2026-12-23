@@ -43,6 +43,19 @@ pub type RowSizes<'a> = Box<dyn Iterator<Item = Result<(u64, usize)>> + 'a>;
 pub trait DiskRead {
     fn catalog(&self) -> &Catalog;
     fn scan(&self, table: &str) -> Result<RowScan<'_>>;
+    /// Optional range read in integer primary-key order. The two bounds are
+    /// (value, inclusive). When key_only is true, the caller will only use the
+    /// primary-key column. The other positions may contain NULL placeholders.
+    fn ordered_primary(
+        &self,
+        _table: &str,
+        _lower: Option<(i64, bool)>,
+        _upper: Option<(i64, bool)>,
+        _descending: bool,
+        _key_only: bool,
+    ) -> Result<Option<RowScan<'_>>> {
+        Ok(None)
+    }
     /// Optional key-only scan. A row of width N must have at most the returned
     /// length plus 8*N bytes of SQL value payload.
     fn row_sizes(&self, _table: &str) -> Result<Option<RowSizes<'_>>> {
@@ -345,6 +358,32 @@ impl<'a> Context<'a> {
             config: self.config,
             depth: self.depth + 1,
         })
+    }
+    /// Keep EXPLAIN and execution on the same physical path. Constructing
+    /// a cursor only pins the snapshot, without fetching result rows.
+    pub(crate) fn primary_page(
+        &self,
+        select: &Select,
+        plan: &crate::exec::SelectPlan<'_>,
+        bindings: &Bindings<'_>,
+    ) -> Result<Option<(plan::PrimaryPage, RowScan<'_>)>> {
+        let Some(from) = &select.from else {
+            return Ok(None);
+        };
+        if from.arguments.is_some() || self.local(&from.name)?.is_some() {
+            return Ok(None);
+        }
+        let Some(page) = plan::primary_page(self.table(&from.name)?, select, plan, bindings) else {
+            return Ok(None);
+        };
+        let scan = self.source.ordered_primary(
+            &from.name,
+            page.lower,
+            page.upper,
+            page.descending,
+            page.key_only,
+        )?;
+        Ok(scan.map(|rows| (page, rows)))
     }
     fn local(&self, name: &str) -> Result<Option<&Local>> {
         let name = name.to_ascii_lowercase();
@@ -1012,6 +1051,7 @@ fn run_prefix(
                 statement,
                 *query_plan,
                 bindings,
+                prefix.is_some(),
             )?
             else {
                 unreachable!("EXPLAIN returns rows")

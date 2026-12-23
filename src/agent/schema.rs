@@ -3,7 +3,7 @@ use crate::catalog::{Catalog, Table};
 
 impl Session {
     pub(super) fn schema(&self, snapshot: &Snapshot, args: Fields<'_>) -> Reply<Json> {
-        only(args, &["table", "names_only", "preview_id"])?;
+        only(args, &["table", "names_only", "preview_id", "commit_seq"])?;
         let name = get(args, "table")
             .map(|_| text(args, "table"))
             .transpose()?;

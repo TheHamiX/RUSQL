@@ -800,7 +800,7 @@ fn run(statement: &Statement, bindings: &Bindings<'_>) -> Result<QueryResult> {
         Statement::Explain {
             query_plan,
             statement,
-        } => crate::explain::explain(context.catalog, statement, *query_plan, bindings),
+        } => crate::explain::explain(context.catalog, statement, *query_plan, bindings, false),
         _ => Err(Error::new("subquery and WITH bodies must be read queries")),
     }
 }

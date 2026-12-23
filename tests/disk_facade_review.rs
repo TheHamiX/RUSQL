@@ -382,3 +382,71 @@ fn large_unique_values_use_bounded_scratch_and_recheck_full_keys() {
         .unwrap();
     assert_eq!(db.snapshot().unwrap().scan_table("t").unwrap().count(), 99);
 }
+
+#[test]
+fn keyset_pages_use_bounded_work_and_skip_unprojected_overflow_values() {
+    let temp = Temp::new();
+    {
+        let mut db = Database::open(temp.file()).unwrap();
+        db.execute_sql(
+            "CREATE TABLE docs(payload BLOB, id INTEGER PRIMARY KEY, flag INT);
+            CREATE INDEX aaa ON docs(id) WHERE id<0",
+        )
+        .unwrap();
+        db.bulk_insert(
+            "docs",
+            &[],
+            (-512..512).rev().map(|n| {
+                Ok(vec![
+                    Value::Blob(vec![42; 1024]),
+                    Value::Integer(n),
+                    Value::Integer(n % 2),
+                ])
+            }),
+        )
+        .unwrap();
+        db.execute_sql("DELETE FROM docs WHERE id=-103").unwrap();
+    }
+    let mut options = Database::default_options();
+    options.execution_limits.max_work_steps = 80;
+    options.query_limits.max_intermediate_bytes = 256;
+    let db = Database::open_with_options(temp.file(), options).unwrap();
+    let prepared = db
+        .prepare("SELECT id FROM docs WHERE id < ? ORDER BY id DESC LIMIT 3")
+        .unwrap();
+    for (bound, expected) in [
+        (-101, vec![-102, -104, -105]),
+        (1, vec![0, -1, -2]),
+        (-512, vec![]),
+        (i64::MAX, vec![511, 510, 509]),
+    ] {
+        let rows = db
+            .query_prepared(&prepared, &[Value::Integer(bound)])
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            expected
+                .into_iter()
+                .map(|v| vec![Value::Integer(v)])
+                .collect::<Vec<_>>()
+        );
+    }
+    let plan = db
+        .query("EXPLAIN QUERY PLAN SELECT id FROM docs ORDER BY id DESC LIMIT 3")
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(&plan[3],Value::Text(s) if s.contains("COVERING INDEX") && s.contains("DESC")),
+        "{plan:?}"
+    );
+    assert!(db
+        .query("SELECT payload FROM docs ORDER BY id LIMIT 3")
+        .is_err());
+    assert!(db
+        .query("SELECT flag AS id FROM docs ORDER BY id LIMIT 3")
+        .is_err());
+}

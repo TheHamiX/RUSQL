@@ -288,6 +288,7 @@ impl Session {
             }
         };
         snapshot.set_deadline(deadline);
+        check_sequence(args, snapshot.commit_seq())?;
         let mut result = match op {
             "schema" => self.schema(&snapshot, args)?,
             "query" | "explain" => self.read(&snapshot, op, args)?,
@@ -313,7 +314,10 @@ impl Session {
         Ok(p)
     }
     fn read(&mut self, snapshot: &Snapshot, op: &str, args: Fields<'_>) -> Reply<Json> {
-        only(args, &["sql", "params", "max_rows", "preview_id"])?;
+        only(
+            args,
+            &["sql", "params", "max_rows", "preview_id", "commit_seq"],
+        )?;
         let cap = positive(args, "max_rows", self.policy.max_rows)?;
         let sql = text(args, "sql")?;
         let mut p = self.prepare(snapshot, sql)?;
@@ -352,6 +356,16 @@ impl Session {
             snapshot.commit_seq(),
         )
     }
+}
+
+fn check_sequence(args: Fields<'_>, current: u64) -> Reply<()> {
+    if get(args, "commit_seq").is_some() && text(args, "commit_seq")? != current.to_string() {
+        return Err(Failure::new(
+            "stale_snapshot",
+            "commit sequence changed, read the current state before continuing",
+        ));
+    }
+    Ok(())
 }
 
 fn allows_read(statement: &Statement) -> bool {

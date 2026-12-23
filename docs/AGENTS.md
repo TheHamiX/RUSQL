@@ -90,10 +90,28 @@ large signed integers as `{"integer":"9223372036854775807"}` to avoid
 rounding in JavaScript. Integers outside ±(2^53−1) use that tag in results.
 Send JSON documents as strings and use SQL JSON functions to interpret them.
 
-A true `truncated` means additional rows exist. Use a stable ordering and a
-bound continuation key, such as `WHERE id > ? ORDER BY id LIMIT 20`, for
-pagination. A small response can still require a full sort or aggregation.
-A simple unordered column projection can stop after one extra matching row.
+## Read the next page
+
+Use a unique ordering key and keep the same session open. Start without a
+lower bound so negative IDs are included. If `truncated` is true, copy the
+last ID and `commit_seq` from the result into the next request. For example,
+if the first page ends at ID 23 at sequence 7, send the second request below.
+
+```json
+{"op":"query","sql":"SELECT id,title FROM tasks ORDER BY id","max_rows":20}
+{"op":"query","sql":"SELECT id,title FROM tasks WHERE id > ? ORDER BY id","params":[23],"max_rows":20,"commit_seq":"7"}
+```
+
+Use `id < ? ORDER BY id DESC` when reading newest IDs first. Use `max_rows`
+for paging. A SQL `LIMIT 20` makes 20 rows the entire SQL result, so a page
+capped at 20 cannot tell you if the table has more. Simple column projections
+ordered by a column-level integer primary key can seek in either direction and
+stop after one extra match. Other sorts and aggregates may need the full input.
+
+`schema`, `query`, `explain` and `preview` accept an optional `commit_seq`
+string. On `stale_snapshot`, restart from the current state. The sequence is
+local to a database. For uncommitted pages, also pass the same `preview_id`
+on every request and discard cached results when that preview ends.
 
 ## Preview and publish changes
 

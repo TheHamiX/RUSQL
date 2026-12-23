@@ -127,13 +127,8 @@ impl Writer {
             Some(Json::Array(v)) if (1..=MAX_STATEMENTS).contains(&v.len()) => v,
             _ => return Err(invalid("expected 1 to 32 statements")),
         };
-        let base = self.reader.snapshot()?.commit_seq().to_string();
-        if get(args, "commit_seq").is_some() && text(args, "commit_seq")? != base {
-            return Err(Failure::new(
-                "stale_snapshot",
-                "commit sequence changed; read the current state before previewing",
-            ));
-        }
+        let base = self.reader.snapshot()?.commit_seq();
+        check_sequence(args, base)?;
         self.db.begin()?;
         let result = (|| {
             let mut total = 0usize;
@@ -153,7 +148,7 @@ impl Writer {
             let id = next_id();
             let result = object([
                 ("preview_id", string(&id)),
-                ("commit_seq", string(base)),
+                ("commit_seq", string(base.to_string())),
                 ("affected", number(total)),
                 ("expires_in_ms", number(REVIEW_WINDOW.as_millis() as usize)),
                 ("statements", Json::Array(details)),

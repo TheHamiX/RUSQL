@@ -152,6 +152,14 @@ to a single child. The `fkid` column matches `PRAGMA foreign_key_list`, which
 numbers constraints in reverse declaration order. An omitted target column
 list is shown as NULL and resolves to the full primary key during checks.
 
+Queries with a SQL LIMIT or an agent row cap can seek in either direction
+on a column-level INTEGER PRIMARY KEY. This applies to simple column
+projections ordered by that key, with optional integer equality, range or
+BETWEEN bounds. A key-only page skips table row fetches. The executor
+rechecks the complete predicate and skips OFFSET matches before counting
+returned rows. Use [keyset pagination](AGENTS.md#read-the-next-page) to
+avoid walking all earlier pages.
+
 Disk windows sort normalized partition and ordering keys in bounded runs.
 An original ordinal restores input order after evaluation. Frame rows and
 peer offsets use checksummed scratch files once the small buffers fill.

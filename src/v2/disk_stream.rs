@@ -40,13 +40,23 @@ pub(super) fn simple(
     if !from.joins.is_empty()
         || !plan.group_by.is_empty()
         || plan.having.is_some()
-        || !plan.order_by.is_empty()
         || select.distinct
         || ((select.limit.is_some() || select.offset.is_some())
-            && (prefix.is_none() || plan.aggregated))
+            && (plan.aggregated || (prefix.is_none() && plan.order_by.is_empty())))
     {
         return Ok(None);
     }
+    let ordered = if plan.order_by.is_empty() {
+        None
+    } else {
+        if prefix.is_none() && select.limit.is_none() {
+            return Ok(None);
+        }
+        let Some((_, rows)) = context.primary_page(select, plan, b)? else {
+            return Ok(None);
+        };
+        Some(rows)
+    };
     let table = context.source_table(&from.name, from.arguments.as_deref())?;
     let label = crate::query::table_label(&from.name, &from.alias);
     let mut scope = crate::validate::table_scope(table, &label);
@@ -103,7 +113,10 @@ pub(super) fn simple(
         return Ok(Some(output.finish()?));
     }
     let mut filter_error = None;
-    let candidates = base_candidates(context, select, from, &label, b)?;
+    let candidates = match ordered {
+        Some(rows) => rows,
+        None => base_candidates(context, select, from, &label, b)?,
+    };
     for (index, row) in candidates.enumerate() {
         b.step(2)?;
         let (_, row) = row?;

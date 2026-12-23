@@ -386,6 +386,138 @@ impl TermCollector<'_> {
     }
 }
 
+/// An outer page of a single table in INTEGER PRIMARY KEY order. The key
+/// is unique and non-null, so no sort tie-breaker is needed in either direction.
+pub(crate) struct PrimaryPage {
+    pub index: String,
+    pub descending: bool,
+    pub key_only: bool,
+    pub lower: Option<(i64, bool)>,
+    pub upper: Option<(i64, bool)>,
+}
+
+impl PrimaryPage {
+    fn constrain(&mut self, op: BinaryOp, n: i64) {
+        if matches!(op, BinaryOp::Eq | BinaryOp::Gt | BinaryOp::GtEq) {
+            let bound = (n, op != BinaryOp::Gt);
+            // An exclusive endpoint wins on equal keys, in either direction.
+            if self
+                .lower
+                .is_none_or(|(old, incl)| n > old || (n == old && incl))
+            {
+                self.lower = Some(bound);
+            }
+        }
+        if matches!(op, BinaryOp::Eq | BinaryOp::Lt | BinaryOp::LtEq) {
+            let bound = (n, op != BinaryOp::Lt);
+            self.upper = Some(self.upper.map_or(bound, |old| old.min(bound)));
+        }
+    }
+}
+
+pub(crate) fn primary_page(
+    table: &Table,
+    select: &crate::ast::Select,
+    plan: &crate::exec::SelectPlan<'_>,
+    b: &Bindings<'_>,
+) -> Option<PrimaryPage> {
+    let from = select.from.as_ref()?;
+    let [order] = plan.order_by.as_slice() else {
+        return None;
+    };
+    if !from.joins.is_empty()
+        || select.distinct
+        || plan.aggregated
+        || plan.having.is_some()
+        || !plan.group_by.is_empty()
+    {
+        return None;
+    }
+    let label = crate::query::table_label(&from.name, &from.alias);
+    let primary = table.integer_primary_key()?;
+    let (_, index) = table.integer_primary_index()?;
+    let column = |expr: &Expr| match expr {
+        Expr::Column {
+            table: qualifier,
+            name,
+        } if qualifier
+            .as_ref()
+            .is_none_or(|q| q.eq_ignore_ascii_case(&label)) =>
+        {
+            table.column_index(name)
+        }
+        _ => None,
+    };
+    if column(&order.expr)? != primary {
+        return None;
+    }
+    let mut page = PrimaryPage {
+        index: index.name.clone(),
+        descending: order.desc,
+        key_only: true,
+        lower: None,
+        upper: None,
+    };
+    for item in &plan.projections {
+        page.key_only &= column(&item.expr)? == primary;
+    }
+    // Restrict early stopping to side-effect-free comparisons. Keep the
+    // usual evaluator for arbitrary expressions, aliases and subqueries.
+    let mut pending = select.where_clause.iter().collect::<Vec<_>>();
+    while let Some(expr) = pending.pop() {
+        match expr {
+            Expr::Binary {
+                left,
+                op: BinaryOp::And,
+                right,
+            } => {
+                pending.extend([left.as_ref(), right.as_ref()]);
+            }
+            Expr::Binary { left, op, right }
+                if matches!(
+                    op,
+                    BinaryOp::Eq | BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq
+                ) =>
+            {
+                let (pos, op, bound) = if let Some(pos) = column(left) {
+                    (pos, *op, constant(right, b)?)
+                } else {
+                    (column(right)?, flipped(*op), constant(left, b)?)
+                };
+                if pos == primary {
+                    let Value::Integer(n) = bound else {
+                        return None;
+                    };
+                    page.constrain(op, n);
+                } else {
+                    page.key_only = false;
+                }
+            }
+            Expr::Between {
+                expr,
+                low,
+                high,
+                negated: false,
+            } if column(expr) == Some(primary) => {
+                let (Value::Integer(low), Value::Integer(high)) =
+                    (constant(low, b)?, constant(high, b)?)
+                else {
+                    return None;
+                };
+                page.constrain(BinaryOp::GtEq, low);
+                page.constrain(BinaryOp::LtEq, high);
+            }
+            _ => return None,
+        }
+    }
+    // Leave filters without a primary bound to the cost-based planner,
+    // which can seek a more selective secondary index.
+    if select.where_clause.is_some() && page.lower.is_none() && page.upper.is_none() {
+        return None;
+    }
+    Some(page)
+}
+
 fn table_rows(stats: Option<&TableStats>) -> f64 {
     stats::table_rows(stats).unwrap_or(ESTIMATED_ROWS)
 }

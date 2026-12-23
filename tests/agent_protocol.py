@@ -114,6 +114,9 @@ class AgentTest(unittest.TestCase):
             self.assertFalse(t["annotations"]["openWorldHint"])
             self.assertFalse(t["inputSchema"]["additionalProperties"])
             self.assertNotIn("preview_id", t["inputSchema"]["properties"])
+            self.assertEqual(
+                t["inputSchema"]["properties"]["commit_seq"]["type"], "string"
+            )
         self.assertEqual(
             rpc("tools/call", {"name": "rusql_commit"})["error"]["code"], -32602
         )
@@ -273,6 +276,14 @@ class AgentTest(unittest.TestCase):
         receipt = a.result("commit", preview_id=token)
         self.assertEqual(int(receipt["commit_seq"]), int(before["commit_seq"]) + 1)
         self.assertEqual(receipt["affected"], 4)
+        for op, args in (
+            ("schema", {}),
+            ("query", {"sql": q}),
+            ("explain", {"sql": q}),
+        ):
+            a.error("stale_snapshot", op, commit_seq=before["commit_seq"], **args)
+            current = a.result(op, commit_seq=receipt["commit_seq"], **args)
+            self.assertEqual(current["commit_seq"], receipt["commit_seq"])
         a.error("invalid_preview", "commit", preview_id=token)
         a.error("invalid_preview", "query", preview_id=token, sql=q)
         a.close()
@@ -524,6 +535,86 @@ class AgentTest(unittest.TestCase):
         self.assertEqual(
             a.result("query", sql="SELECT count(*) FROM tasks")["rows"], [[3]]
         )
+
+    def test_primary_key_pages_seek_past_previous_results_in_both_directions(self):
+        self.sql(
+            "INSERT INTO tasks VALUES "
+            + ",".join(f"({n},1,'job-{n}')" for n in range(1203, 3, -1))
+            + "; DELETE FROM tasks WHERE id=903;"
+        )
+        a = self.server("--table", "tasks", "--max-steps", "75", "--max-rows", "3")
+        query = (
+            "SELECT t.id AS cursor,t.body FROM tasks t WHERE t.id > ? ORDER BY cursor"
+        )
+        first = a.result("query", sql=query, params=[899])
+        self.assertEqual(first["rows"], [[n, f"job-{n}"] for n in (900, 901, 902)])
+        self.assertTrue(first["truncated"])
+        second = a.result(
+            "query",
+            sql=query,
+            params=[first["rows"][-1][0]],
+            commit_seq=first["commit_seq"],
+        )
+        a.error("invalid_request", "query", sql=query, params=[900], commit_seq=1)
+        a.error("stale_snapshot", "query", sql=query, params=[900], commit_seq="0")
+        self.assertEqual(second["rows"], [[n, f"job-{n}"] for n in (904, 905, 906)])
+        self.assertEqual(first["commit_seq"], second["commit_seq"])
+        for condition in (
+            "id>1 AND id>899",
+            "id>899 AND id>1",
+            "id BETWEEN 2 AND 1200 AND id>=900",
+            "id>899 AND team=1",
+        ):
+            page = a.result(
+                "query",
+                sql=f"SELECT id FROM tasks WHERE {condition} ORDER BY id",
+                max_rows=2,
+            )
+            self.assertEqual(page["rows"], [[900], [901]])
+        reverse = a.result(
+            "query",
+            sql="SELECT id FROM tasks WHERE ? > id ORDER BY 1 DESC LIMIT ? OFFSET ?",
+            params=[205, 3, 1],
+        )
+        self.assertEqual(reverse["rows"], [[203], [202], [201]])
+        self.assertFalse(reverse["truncated"])
+        self.assertEqual(
+            a.result("query", sql="SELECT * FROM tasks ORDER BY id DESC", max_rows=1)[
+                "rows"
+            ],
+            [[1203, 1, "job-1203"]],
+        )
+        self.assertEqual(
+            a.result(
+                "query",
+                sql="SELECT id FROM tasks WHERE id BETWEEN 901 AND 903 ORDER BY id DESC",
+            )["rows"],
+            [[902], [901]],
+        )
+        self.assertEqual(
+            a.result("query", sql="SELECT body FROM tasks WHERE id>=1203 ORDER BY id")[
+                "rows"
+            ],
+            [["job-1203"]],
+        )
+        self.assertEqual(
+            a.result(
+                "query", sql="SELECT id FROM tasks WHERE id<10 AND id>=10 ORDER BY id"
+            )["rows"],
+            [],
+        )
+        self.assertIn(
+            "INDEX",
+            a.result("explain", sql="SELECT id FROM tasks ORDER BY id DESC LIMIT 3")[
+                "rows"
+            ][0][-1],
+        )
+        for sql in [
+            "SELECT body AS id FROM tasks ORDER BY id LIMIT 2",
+            "SELECT id FROM tasks ORDER BY id+1 DESC LIMIT 2",
+            "SELECT DISTINCT team FROM tasks ORDER BY team LIMIT 1",
+        ]:
+            a.error("limit_exceeded", "query", sql=sql)
 
     def test_small_response_stops_a_simple_scan_but_not_aggregate_inputs(self):
         self.sql(

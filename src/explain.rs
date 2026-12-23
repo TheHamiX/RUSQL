@@ -486,10 +486,38 @@ pub(crate) fn explain(
     statement: &Statement,
     query_plan: bool,
     bindings: &Bindings<'_>,
+    bounded: bool,
 ) -> Result<QueryResult> {
     let memory = bindings.disk_context().is_none();
     let mut details = Vec::new();
-    describe_statement(catalog, statement, bindings, memory, &mut details)?;
+    if let (Some(context), Statement::Select(select)) = (bindings.disk_context(), statement) {
+        if !select.order_by.is_empty() && (bounded || select.limit.is_some()) {
+            let plan = crate::exec::plan_select(catalog, select, bindings)?;
+            if let Some((page, _)) = context.primary_page(select, &plan, bindings)? {
+                let from = select.from.as_ref().expect("ordered source");
+                let label = crate::query::table_label(&from.name, &from.alias);
+                let access = if page.lower.is_some() || page.upper.is_some() {
+                    "SEARCH"
+                } else {
+                    "SCAN"
+                };
+                let kind = if page.key_only {
+                    "COVERING INDEX"
+                } else {
+                    "INDEX"
+                };
+                let order = if page.descending { "DESC" } else { "ASC" };
+                details.push(Detail {
+                    opcode: if page.descending { "SeekLE" } else { "SeekGE" },
+                    text: format!("{access} {label} USING {kind} {} ({order})", page.index),
+                    table: label,
+                });
+            }
+        }
+    }
+    if details.is_empty() {
+        describe_statement(catalog, statement, bindings, memory, &mut details)?;
+    }
     let columns = columns(query_plan);
     let rows = if query_plan {
         details
