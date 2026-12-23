@@ -34,6 +34,23 @@ fn point_and_short_range_probes_do_not_walk_unrelated_indexes() {
     assert_eq!(snapshot.metadata("version"), None);
     assert_eq!(peer.metadata("version").unwrap(), Some(vec![7]));
     drop(peer);
+    let lookup = || {
+        reset_cache_counters();
+        let row = snapshot
+            .query("SELECT k FROM t WHERE k=1")
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        assert_eq!(row, [Value::Integer(1)]);
+        visits()
+    };
+    let initial = lookup();
+    let repeated = lookup();
+    assert!(
+        initial > repeated,
+        "layout probes should be shared per generation, got {initial} then {repeated}"
+    );
     let mut costs = Vec::new();
     for (sql, value) in [
         ("SELECT n FROM t WHERE k=1", 2),

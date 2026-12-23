@@ -21,7 +21,7 @@ use crate::{
 use std::{
     path::Path,
     rc::Rc,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 #[path = "disk_insert.rs"]
@@ -143,6 +143,7 @@ fn next(n: &mut u64) -> crate::Result<u64> {
 
 #[derive(Clone)]
 pub struct Snapshot {
+    layout: Arc<OnceLock<IndexLayout>>,
     state: Arc<State>,
     pages: DiskSnapshot,
     options: Options,
@@ -150,6 +151,25 @@ pub struct Snapshot {
     pragmas: crate::execution::PragmaSettings,
 }
 impl Snapshot {
+    fn index_layout(&self) -> crate::Result<IndexLayout> {
+        if let Some(layout) = self.layout.get() {
+            return Ok(*layout);
+        }
+        let layout = match self
+            .pages
+            .get(&layout_marker())
+            .map_err(sql_error)?
+            .as_deref()
+        {
+            Some(INDEX_LAYOUT) => IndexLayout::Current,
+            None => IndexLayout::Hash,
+            Some(_) => IndexLayout::Other,
+        };
+        // Concurrent readers may observe the same immutable marker. Errors
+        // are never memoized and a private root gets its own empty cell.
+        let _ = self.layout.set(layout);
+        Ok(layout)
+    }
     pub fn resident_row_count(&self) -> usize {
         self.state
             .catalog
@@ -436,13 +456,7 @@ impl Snapshot {
         {
             return Ok(None);
         }
-        if self
-            .pages
-            .get(&layout_marker())
-            .map_err(sql_error)?
-            .as_deref()
-            != Some(INDEX_LAYOUT)
-        {
+        if self.index_layout()? != IndexLayout::Current {
             return Ok(None);
         }
         let lookup = Self::main_name(name);
@@ -682,12 +696,7 @@ impl DiskRead for Snapshot {
     ) -> crate::Result<Option<disk_query::IndexHits<'_>>> {
         if self.temp_table(name).is_some()
             || (name.contains('.') && Catalog::main_qualified(name).is_none())
-            || self
-                .pages
-                .get(&layout_marker())
-                .map_err(sql_error)?
-                .as_deref()
-                != Some(INDEX_LAYOUT)
+            || self.index_layout()? != IndexLayout::Current
         {
             return Ok(None);
         }
@@ -747,9 +756,9 @@ impl DiskRead for Snapshot {
         let lookup = Self::main_name(name);
         let table = self.state.catalog.get_table(name)?;
         let definitions = super::plan::index_definitions(&self.state.catalog, table);
-        let marker = self.pages.get(&layout_marker()).map_err(sql_error)?;
-        let old_hash = marker.is_none();
-        if marker.as_deref() != Some(INDEX_LAYOUT) && !old_hash {
+        let layout = self.index_layout()?;
+        let old_hash = layout == IndexLayout::Hash;
+        if layout == IndexLayout::Other {
             // Older ordered layouts remain readable through full scans and
             // upgrade on first write.
             return Ok(None);
@@ -835,13 +844,7 @@ impl DiskRead for Snapshot {
         {
             return Ok(None);
         }
-        if self
-            .pages
-            .get(&layout_marker())
-            .map_err(sql_error)?
-            .as_deref()
-            != Some(INDEX_LAYOUT)
-        {
+        if self.index_layout()? != IndexLayout::Current {
             return Ok(None);
         }
         let lookup = Self::main_name(name);
@@ -952,10 +955,21 @@ struct SavepointEntry {
     rows: super::disk_store::DiskSavepoint,
     state: State,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IndexLayout {
+    Current,
+    Hash,
+    Other,
+}
+struct CachedCatalog {
+    generation: u64,
+    state: Arc<State>,
+    layout: Arc<OnceLock<IndexLayout>>,
+}
 struct Shared {
     store: DiskStore,
     // Only decoded, committed state. Caching a DiskSnapshot would pin old pages.
-    catalog_cache: Option<(u64, Arc<State>)>,
+    catalog_cache: Option<CachedCatalog>,
     writer: Option<u64>,
     next_connection: u64,
 }
@@ -1320,16 +1334,21 @@ impl Database {
     fn load(shared: &mut Shared, options: Options, spill: Config) -> Result<Snapshot> {
         let pages = shared.store.snapshot();
         let seq = pages.commit_seq();
-        let state = match &shared.catalog_cache {
-            Some((generation, state)) if *generation == seq => Arc::clone(state),
-            _ => {
-                let state = Arc::new(Self::decode_catalog(&pages, &options)?);
-                shared.catalog_cache = Some((seq, Arc::clone(&state)));
-                state
-            }
-        };
+        if shared
+            .catalog_cache
+            .as_ref()
+            .is_none_or(|entry| entry.generation != seq)
+        {
+            shared.catalog_cache = Some(CachedCatalog {
+                generation: seq,
+                state: Arc::new(Self::decode_catalog(&pages, &options)?),
+                layout: Arc::default(),
+            });
+        }
+        let cached = shared.catalog_cache.as_ref().expect("cache initialized");
         Ok(Snapshot {
-            state,
+            state: cached.state.clone(),
+            layout: cached.layout.clone(),
             pages,
             options,
             spill,
@@ -1363,6 +1382,7 @@ impl Database {
             return Ok(Snapshot {
                 state: Arc::new(tx.state.clone()),
                 pages: tx.rows.snapshot(),
+                layout: Arc::default(),
                 options: self.options.clone(),
                 spill: self.spill,
                 pragmas: self.pragmas,
@@ -1382,6 +1402,7 @@ impl Database {
         Ok(Snapshot {
             state: Arc::new(state),
             pages: snapshot.pages,
+            layout: snapshot.layout,
             options: snapshot.options,
             spill: snapshot.spill,
             pragmas: self.pragmas,
@@ -1902,6 +1923,7 @@ fn view(tx: &Transaction, options: &Options, spill: Config) -> Snapshot {
     Snapshot {
         state: Arc::new(tx.state.clone()),
         pages: tx.rows.snapshot(),
+        layout: Arc::default(),
         options: options.clone(),
         spill,
         pragmas: crate::execution::PragmaSettings::default(),

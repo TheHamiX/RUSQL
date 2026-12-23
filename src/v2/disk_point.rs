@@ -99,13 +99,7 @@ impl Snapshot {
                     .unwrap_or_else(|| crate::exec::expr_name(expr)),
             );
         }
-        if self
-            .pages
-            .get(&layout_marker())
-            .map_err(sql_error)?
-            .as_deref()
-            != Some(INDEX_LAYOUT)
-        {
+        if self.index_layout()? != IndexLayout::Current {
             return Ok(None);
         }
         let tid = self
