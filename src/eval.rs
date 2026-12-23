@@ -187,10 +187,11 @@ fn sql_or(left: &Value, right: &Value) -> Result<Value> {
 }
 
 pub fn is_aggregate_name(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
     matches!(
-        name.to_ascii_lowercase().as_str(),
-        "count" | "sum" | "avg" | "min" | "max"
-    )
+        name.as_str(),
+        "count" | "sum" | "avg" | "min" | "max" | "total" | "group_concat" | "string_agg"
+    ) || crate::json::is_group(&name)
 }
 
 /// `min(a, b, ...)` and `max(a, b, ...)` with two or more arguments are scalar
@@ -227,6 +228,9 @@ pub(crate) fn validate_function(
         | "len" | "abs" | "floor" | "ceil" | "ceiling" | "sqrt" | "hex" | "quote" | "unicode"
         | "sign" | "ln" | "exp" | "log2" | "log10" | "likely" | "unlikely" => arity == 1,
         "min" | "max" => arity >= 1,
+        "total" | "json_group_array" | "jsonb_group_array" => arity == 1,
+        "string_agg" | "json_group_object" | "jsonb_group_object" => arity == 2 && !distinct,
+        "group_concat" => arity == 1 || (arity == 2 && !distinct),
         "ifnull" | "nullif" | "power" | "pow" | "mod" | "instr" | "like" | "glob"
         | "likelihood" => arity == 2,
         "replace" => arity == 3,
@@ -323,8 +327,9 @@ pub(crate) fn validate_window_function(
         "ntile" | "first_value" | "last_value" => arity == 1 && !star,
         "nth_value" => arity == 2 && !star,
         "lag" | "lead" => (1..=3).contains(&arity) && !star,
-        "count" => arity == 1,
-        "sum" | "avg" | "min" | "max" => arity == 1 && !star,
+        _ if is_aggregate_call(&lower, arity) => {
+            return validate_function(&lower, arity, false, star, false)
+        }
         _ => {
             return Err(Error::new(format!(
                 "unknown or unsupported window function: {name}"
@@ -933,7 +938,10 @@ fn eval_function(
         let g = group.ok_or_else(|| {
             Error::new(format!("aggregate function {lower}() is not allowed here"))
         })?;
-        return eval_aggregate(&lower, args, distinct, filter, g, bindings);
+        if matches!(args, [Expr::Star]) && filter.is_none() {
+            return Ok(Value::Integer(g.len() as i64));
+        }
+        return accumulate(&lower, args, distinct, filter, g.iter().map(Ok), bindings);
     }
     if distinct {
         return Err(Error::new("DISTINCT is only valid in aggregate functions"));
@@ -985,167 +993,9 @@ fn eval_function(
     eval_scalar(&lower, &argv, bindings)
 }
 
-/// Returns true when `value` should be kept for a (possibly DISTINCT)
-/// aggregate: always true without DISTINCT, or on first sighting with it.
-fn keep_distinct(
-    value: &Value,
-    seen: &mut Option<HashSet<Value>>,
-    bytes: &mut usize,
-    bindings: &Bindings<'_>,
-) -> Result<bool> {
-    match seen {
-        Some(set) if !set.contains(value) => {
-            let limits = bindings.execution_limits();
-            limits.check_rows(set.len().saturating_add(1), "aggregate DISTINCT")?;
-            limits.charge_bytes(bytes, value.payload_bytes(), "aggregate DISTINCT")?;
-            Ok(set.insert(value.clone()))
-        }
-        Some(_) => Ok(false),
-        None => Ok(true),
-    }
-}
-
-fn filter_passes(filter: Option<&Expr>, scope: &Scope, bindings: &Bindings<'_>) -> Result<bool> {
-    match filter {
-        Some(expr) => sql_truthy(&eval_expr_bound(expr, scope, None, bindings)?),
-        None => Ok(true),
-    }
-}
-
-fn eval_aggregate(
-    name: &str,
-    args: &[Expr],
-    distinct: bool,
-    filter: Option<&Expr>,
-    group: &[Scope],
-    bindings: &Bindings<'_>,
-) -> Result<Value> {
-    if args.len() == 1 && matches!(args[0], Expr::Star) {
-        if distinct {
-            return Err(Error::new("DISTINCT cannot be used with '*'"));
-        }
-        if name == "count" {
-            if filter.is_none() {
-                return Ok(Value::Integer(group.len() as i64));
-            }
-            let mut n = 0i64;
-            for s in group {
-                if filter_passes(filter, s, bindings)? {
-                    n = n
-                        .checked_add(1)
-                        .ok_or_else(|| Error::new("COUNT overflow"))?;
-                }
-            }
-            return Ok(Value::Integer(n));
-        }
-        return Err(Error::new(format!("{name}(*) is not valid")));
-    }
-    if args.len() != 1 {
-        return Err(Error::new(format!(
-            "aggregate function {name}() takes exactly one argument"
-        )));
-    }
-    // Accumulate each aggregate in one pass over the group, without
-    // materializing a Vec<Value> per aggregate call. DISTINCT keeps a small
-    // seen-set instead of a full vector plus a retain pass.
-    let mut distinct_bytes = 0;
-    match name {
-        "count" => {
-            let mut n = 0i64;
-            let mut seen: Option<HashSet<Value>> =
-                if distinct { Some(HashSet::new()) } else { None };
-            for s in group {
-                if !filter_passes(filter, s, bindings)? {
-                    continue;
-                }
-                let v = eval_expr_bound(&args[0], s, None, bindings)?;
-                if v.is_null() {
-                    continue;
-                }
-                if !keep_distinct(&v, &mut seen, &mut distinct_bytes, bindings)? {
-                    continue;
-                }
-                n += 1;
-            }
-            Ok(Value::Integer(n))
-        }
-        "sum" => {
-            let mut acc = Value::Integer(0);
-            let mut any = false;
-            let mut seen: Option<HashSet<Value>> =
-                if distinct { Some(HashSet::new()) } else { None };
-            for s in group {
-                if !filter_passes(filter, s, bindings)? {
-                    continue;
-                }
-                let v = eval_expr_bound(&args[0], s, None, bindings)?;
-                if v.is_null() || !keep_distinct(&v, &mut seen, &mut distinct_bytes, bindings)? {
-                    continue;
-                }
-                acc = add_values(&acc, &v)?;
-                any = true;
-            }
-            if any {
-                Ok(acc)
-            } else {
-                Ok(Value::Null)
-            }
-        }
-        "avg" => {
-            let mut sum = 0.0;
-            let mut count = 0usize;
-            let mut seen: Option<HashSet<Value>> =
-                if distinct { Some(HashSet::new()) } else { None };
-            for s in group {
-                if !filter_passes(filter, s, bindings)? {
-                    continue;
-                }
-                let v = eval_expr_bound(&args[0], s, None, bindings)?;
-                if v.is_null() || !keep_distinct(&v, &mut seen, &mut distinct_bytes, bindings)? {
-                    continue;
-                }
-                sum += v
-                    .as_f64()
-                    .ok_or_else(|| Error::new("avg() requires numeric values"))?;
-                count += 1;
-            }
-            if count == 0 {
-                Ok(Value::Null)
-            } else {
-                Ok(Value::Real(sum / count as f64))
-            }
-        }
-        "min" | "max" => {
-            let mut best: Option<Value> = None;
-            let mut seen: Option<HashSet<Value>> =
-                if distinct { Some(HashSet::new()) } else { None };
-            for s in group {
-                if !filter_passes(filter, s, bindings)? {
-                    continue;
-                }
-                let v = eval_expr_bound(&args[0], s, None, bindings)?;
-                if v.is_null() || !keep_distinct(&v, &mut seen, &mut distinct_bytes, bindings)? {
-                    continue;
-                }
-                match &mut best {
-                    None => best = Some(v),
-                    Some(b) => {
-                        let better = if name == "min" {
-                            v.cmp(b) == Ordering::Less
-                        } else {
-                            v.cmp(b) == Ordering::Greater
-                        };
-                        if better {
-                            best = Some(v);
-                        }
-                    }
-                }
-            }
-            Ok(best.unwrap_or(Value::Null))
-        }
-        _ => unreachable!(),
-    }
-}
+#[path = "aggregate.rs"]
+mod aggregate;
+pub(crate) use aggregate::{accumulate, filter_passes, Aggregate};
 
 fn expect_arity(args: &[Value], n: usize, name: &str) -> Result<()> {
     if args.len() != n {

@@ -9,70 +9,7 @@ pub(crate) struct WindowInput {
     pub args: Vec<Value>,
     /// False when a FILTER clause excluded this row from aggregate frames.
     pub included: bool,
-}
-
-struct WindowAcc {
-    name: String,
-    count: i64,
-    sum: Value,
-    real_sum: f64,
-    best: Option<Value>,
-}
-impl WindowAcc {
-    fn new(name: &str) -> Self {
-        Self {
-            name: name.to_string(),
-            count: 0,
-            sum: Value::Integer(0),
-            real_sum: 0.0,
-            best: None,
-        }
-    }
-    fn add(&mut self, input: &WindowInput, star: bool) -> Result<()> {
-        if !input.included {
-            return Ok(());
-        }
-        if star {
-            self.count = self
-                .count
-                .checked_add(1)
-                .ok_or_else(|| Error::new("COUNT overflow"))?;
-            return Ok(());
-        }
-        let value = &input.args[0];
-        if value.is_null() {
-            return Ok(());
-        }
-        self.count = self
-            .count
-            .checked_add(1)
-            .ok_or_else(|| Error::new("COUNT overflow"))?;
-        match self.name.as_str() {
-            "sum" => self.sum = add_values(&self.sum, value)?,
-            "avg" => {
-                self.real_sum += value
-                    .as_f64()
-                    .ok_or_else(|| Error::new("avg() requires numeric values"))?
-            }
-            "min" if self.best.as_ref().is_none_or(|best| value < best) => {
-                self.best = Some(value.clone());
-            }
-            "max" if self.best.as_ref().is_none_or(|best| value > best) => {
-                self.best = Some(value.clone());
-            }
-            _ => {}
-        }
-        Ok(())
-    }
-    fn finish(&self) -> Value {
-        match self.name.as_str() {
-            "count" => Value::Integer(self.count),
-            "sum" if self.count > 0 => self.sum.clone(),
-            "avg" if self.count > 0 => Value::Real(self.real_sum / self.count as f64),
-            "min" | "max" => self.best.clone().unwrap_or(Value::Null),
-            _ => Value::Null,
-        }
-    }
+    pub collation: Collation,
 }
 
 /// Check a window frame once at plan time, before any row is read.
@@ -134,20 +71,23 @@ impl WindowInput {
             .iter()
             .map(|order| normalized(&order.expr))
             .collect::<Result<_>>()?;
-        let args = if matches!(window.args.as_slice(), [Expr::Star]) {
+        let included = filter_passes(window.filter.as_deref(), scope, bindings)?;
+        let args = if !included || matches!(window.args.as_slice(), [Expr::Star]) {
             Vec::new()
         } else {
             window.args.iter().map(eval).collect::<Result<_>>()?
         };
-        let included = match window.filter.as_deref() {
-            Some(filter) => sql_truthy(&eval(filter)?)?,
-            None => true,
-        };
+        let collation = window
+            .args
+            .first()
+            .map(|expr| expression_collation(expr, scope))
+            .unwrap_or_default();
         Ok(Self {
             partition,
             order,
             args,
             included,
+            collation,
         })
     }
 }
@@ -348,7 +288,8 @@ pub(crate) fn window_column(
     b: &Bindings<'_>,
 ) -> Result<Vec<Value>> {
     let name = window.name.to_ascii_lowercase();
-    let star = matches!(window.args.as_slice(), [Expr::Star]);
+    let aggregate = is_aggregate_call(&name, window.args.len());
+    let mut bytes = 0;
     let mut out = vec![Value::Null; inputs.len()];
     let mut partitions: BTreeMap<&[Value], Vec<usize>> = BTreeMap::new();
     for (index, input) in inputs.iter().enumerate() {
@@ -374,7 +315,9 @@ pub(crate) fn window_column(
         } else {
             1
         };
-        let mut cumulative = WindowAcc::new(&name);
+        let mut cumulative = aggregate
+            .then(|| Aggregate::new(&name, &window.args, b))
+            .transpose()?;
         let mut through = 0;
         for (group, peers) in part.groups.iter().enumerate() {
             for pos in peers.clone() {
@@ -397,7 +340,8 @@ pub(crate) fn window_column(
                         part.frame(window.frame.as_ref(), group, pos),
                         pos,
                     )?,
-                    "count" | "sum" | "avg" | "min" | "max" => {
+                    _ if aggregate => {
+                        let cumulative = cumulative.as_mut().unwrap();
                         let frame = part.frame(window.frame.as_ref(), group, pos);
                         // Extend a prefix only once across all peers and all
                         // explicit unbounded-preceding frames without holes.
@@ -408,15 +352,21 @@ pub(crate) fn window_column(
                         {
                             while through < frame[0].end {
                                 b.step(1)?;
-                                cumulative.add(part.input(through), star)?;
+                                let input = part.input(through);
+                                if input.included {
+                                    cumulative.add(&input.args, input.collation, b)?;
+                                }
                                 through += 1;
                             }
-                            cumulative.finish()
+                            cumulative.value()
                         } else {
-                            let mut acc = WindowAcc::new(&name);
+                            let mut acc = Aggregate::new(&name, &window.args, b)?;
                             for j in frame.into_iter().flatten() {
                                 b.step(1)?;
-                                acc.add(part.input(j), star)?;
+                                let input = part.input(j);
+                                if input.included {
+                                    acc.add(&input.args, input.collation, b)?;
+                                }
                             }
                             acc.finish()
                         }
@@ -428,6 +378,11 @@ pub(crate) fn window_column(
                         )))
                     }
                 };
+                b.execution_limits().charge_bytes(
+                    &mut bytes,
+                    out[indices[pos]].payload_bytes(),
+                    "window result",
+                )?;
             }
         }
     }

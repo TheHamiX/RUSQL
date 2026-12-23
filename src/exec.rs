@@ -830,7 +830,7 @@ pub(crate) fn ctas_static_types(
                     | "json_valid"
                     | "json_error_position"
                     | "unixepoch" => Some(crate::value::DataType::Integer),
-                    "avg" | "round" | "sqrt" | "power" | "sign" | "julianday" => {
+                    "avg" | "total" | "round" | "sqrt" | "power" | "sign" | "julianday" => {
                         Some(crate::value::DataType::Real)
                     }
                     "sum" | "min" | "max" | "abs" | "mod" | "coalesce" | "ifnull" | "nullif"
@@ -844,9 +844,11 @@ pub(crate) fn ctas_static_types(
                     | "strftime" | "timediff" | "json" | "json_array" | "json_object"
                     | "json_insert" | "json_replace" | "json_set" | "json_remove"
                     | "json_patch" | "json_pretty" | "json_quote" | "json_type"
-                    | "json_array_insert" => Some(crate::value::DataType::Text),
+                    | "json_array_insert" | "json_group_array" | "json_group_object"
+                    | "group_concat" | "string_agg" => Some(crate::value::DataType::Text),
                     "jsonb" | "jsonb_array" | "jsonb_object" | "jsonb_insert" | "jsonb_replace"
-                    | "jsonb_set" | "jsonb_remove" | "jsonb_patch" | "jsonb_array_insert" => {
+                    | "jsonb_set" | "jsonb_remove" | "jsonb_patch" | "jsonb_array_insert"
+                    | "jsonb_group_array" | "jsonb_group_object" => {
                         Some(crate::value::DataType::Blob)
                     }
                     _ => None,

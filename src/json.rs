@@ -884,31 +884,33 @@ fn direct_json_function(expr: &Expr) -> Option<&str> {
     let Expr::Function { name, .. } = expr else {
         return None;
     };
-    let matches = matches!(
-        name.to_ascii_lowercase().as_str(),
-        "json"
-            | "jsonb"
-            | "json_array"
-            | "jsonb_array"
-            | "json_array_insert"
-            | "jsonb_array_insert"
-            | "json_extract"
-            | "jsonb_extract"
-            | "json_insert"
-            | "jsonb_insert"
-            | "json_object"
-            | "jsonb_object"
-            | "json_patch"
-            | "jsonb_patch"
-            | "json_pretty"
-            | "json_quote"
-            | "json_remove"
-            | "jsonb_remove"
-            | "json_replace"
-            | "jsonb_replace"
-            | "json_set"
-            | "jsonb_set"
-    );
+    let lower = name.to_ascii_lowercase();
+    let matches = is_group(&lower)
+        || matches!(
+            lower.as_str(),
+            "json"
+                | "jsonb"
+                | "json_array"
+                | "jsonb_array"
+                | "json_array_insert"
+                | "jsonb_array_insert"
+                | "json_extract"
+                | "jsonb_extract"
+                | "json_insert"
+                | "jsonb_insert"
+                | "json_object"
+                | "jsonb_object"
+                | "json_patch"
+                | "jsonb_patch"
+                | "json_pretty"
+                | "json_quote"
+                | "json_remove"
+                | "jsonb_remove"
+                | "json_replace"
+                | "jsonb_replace"
+                | "json_set"
+                | "jsonb_set"
+        );
     matches.then_some(name.as_str())
 }
 
@@ -936,7 +938,10 @@ fn value_arg(
     group: Option<&[Scope]>,
     bindings: &Bindings<'_>,
 ) -> Result<Json> {
-    let value = eval_arg(expr, scope, group, bindings)?;
+    nested_value(expr, eval_arg(expr, scope, group, bindings)?)
+}
+
+fn nested_value(expr: &Expr, value: Value) -> Result<Json> {
     let Some(name) = direct_json_function(expr) else {
         return json_value(value);
     };
@@ -1431,4 +1436,87 @@ fn merge_patch(target: Json, patch: Json) -> Json {
         }
     }
     Json::Object(entries)
+}
+
+pub(crate) fn is_group(name: &str) -> bool {
+    matches!(
+        name,
+        "json_group_array" | "jsonb_group_array" | "json_group_object" | "jsonb_group_object"
+    )
+}
+
+/// Render incrementally. A running window may request the result repeatedly,
+/// so the final delimiter is supplied only when producing a value.
+pub(crate) struct JsonGroup<'a> {
+    expr: &'a Expr,
+    object: bool,
+    binary: bool,
+    used: usize,
+    out: String,
+    part: String,
+}
+impl<'a> JsonGroup<'a> {
+    pub(crate) fn new(name: &str, args: &'a [Expr], b: &Bindings<'_>) -> Result<Self> {
+        let object = name.ends_with("_object");
+        let binary = name.starts_with("jsonb_");
+        let mut used = 0;
+        b.execution_limits().charge_bytes(
+            &mut used,
+            2 + if binary { JSONB_MAGIC.len() } else { 0 },
+            "JSON aggregate",
+        )?;
+        let mut out = if binary {
+            String::from_utf8(JSONB_MAGIC.to_vec()).unwrap()
+        } else {
+            String::new()
+        };
+        out.push(if object { '{' } else { '[' });
+        Ok(Self {
+            expr: &args[usize::from(object)],
+            object,
+            binary,
+            used,
+            out,
+            part: String::new(),
+        })
+    }
+    pub(crate) fn add(&mut self, args: &[Value], b: &Bindings<'_>) -> Result<()> {
+        self.part.clear();
+        if self.out.len() > 1 + if self.binary { JSONB_MAGIC.len() } else { 0 } {
+            self.part.push(',');
+        }
+        if self.object {
+            match &args[0] {
+                Value::Null => return Ok(()),
+                Value::Text(key) => write_string(key, &mut self.part),
+                Value::Blob(bytes) => write_string(
+                    std::str::from_utf8(bytes)
+                        .map_err(|_| Error::new("invalid UTF-8 in JSON label"))?,
+                    &mut self.part,
+                ),
+                other => write_string(&other.to_text(), &mut self.part),
+            }
+            self.part.push(':');
+        }
+        let item = nested_value(self.expr, args[usize::from(self.object)].clone())?;
+        write_compact(&item, &mut self.part);
+        b.execution_limits()
+            .charge_bytes(&mut self.used, self.part.len(), "JSON aggregate")?;
+        self.out.push_str(&self.part);
+        Ok(())
+    }
+    fn close(mut out: String, object: bool, binary: bool) -> Value {
+        out.push(if object { '}' } else { ']' });
+        if binary {
+            Value::Blob(out.into_bytes())
+        } else {
+            Value::Text(out)
+        }
+    }
+    pub(crate) fn value(&self) -> Value {
+        Self::close(self.out.clone(), self.object, self.binary)
+    }
+    pub(crate) fn finish(self) -> Value {
+        Self::close(self.out, self.object, self.binary)
+    }
 }

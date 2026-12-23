@@ -427,3 +427,103 @@ fn json_arrows_distinguish_sql_from_json_and_survive_expression_indexes() {
     drop(disk);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn aggregates_keep_input_order_and_json_types_across_spills() {
+    let dir = temp_dir("groups");
+    let mut disk = Database::open(dir.join("app.db")).unwrap();
+    disk.set_spill_config(rusql::v2::spill::Config {
+        run_bytes: 1,
+        merge_fan_in: 2,
+        ..Default::default()
+    });
+    let mut memory = MemoryDatabase::new();
+    let mut v2 = rusql::v2::MemoryDatabase::new();
+    let setup = r#"CREATE TABLE t(id INT,k TEXT COLLATE NOCASE,v INT, doc TEXT);
+        INSERT INTO t VALUES (1,'a',7,'{"a":[0]}'),(2,'B',NULL,'{"a":null}'),
+        (3,'A',7,'{"a":"str"}'),(4,NULL,4,'{}')"#;
+    disk.execute_atomic(setup).unwrap();
+    memory.execute_sql(setup).unwrap();
+    v2.execute_sql(setup).unwrap();
+    for (sql, expected) in [
+        ("SELECT json_group_array(v), json_group_array(DISTINCT v), json_group_object(k,v), json_group_array(v) FILTER (WHERE id<3) FROM t",
+         vec![vec![t("[7,null,7,4]"), t("[7,null,4]"), t(r#"{"a":7,"B":null,"A":7}"#), t("[7,null]")]]),
+        ("SELECT json_group_array(doc->'a'), json_group_array(doc->>'a'), json_array(json_group_array(v)),json(jsonb_group_object(k,json_array(v))) FROM t",
+         vec![vec![t(r#"[[0],null,"str",null]"#),t(r#"["[0]",null,"str",null]"#),t("[[7,null,7,4]]"),t(r#"{"a":[7],"B":[null],"A":[7]}"#)]]),
+        ("SELECT json_group_array(DISTINCT k), count(DISTINCT k),group_concat(DISTINCT k), min(k),max(k), string_agg(k,'-'),group_concat(v,NULL),total(v) FROM t",
+         vec![vec![t(r#"["a","B",null]"#),i(2),t("a,B"),t("a"),t("B"),t("a-B-A"),t("774"),r(18.)]]),
+        ("SELECT json(jsonb_group_array(v)), json_group_object(k,v), group_concat(k), total(v), string_agg(v,',') FROM t WHERE 0",
+         vec![vec![t("[]"),t("{}"),Value::Null,r(0.),Value::Null]]),
+        ("SELECT json_group_array(v) FILTER(WHERE id<4) OVER(ORDER BY id ROWS 1 PRECEDING), group_concat(k,id) OVER(ORDER BY id), max(k) OVER(ORDER BY id), total(v) OVER(ORDER BY id), json(jsonb_group_object(k,v) OVER (ORDER BY id ROWS CURRENT ROW)) FROM t ORDER BY id",
+         vec![vec![t("[7]"),t("a"),t("a"),r(7.),t(r#"{"a":7}"#)],vec![t("[7,null]"),t("a2B"),t("B"),r(7.),t(r#"{"B":null}"#)],vec![t("[null,7]"),t("a2B3A"),t("B"),r(14.),t(r#"{"A":7}"#)],vec![t("[7]"),t("a2B3A"),t("B"),r(18.),t("{}")]]),
+        ("SELECT json_group_array(json('bad')) FILTER (WHERE 0), group_concat(k) FILTER (WHERE id=4), json_group_array('é' || k) FROM t",
+         vec![vec![t("[]"), Value::Null,t(r#"["éa","éB","éA",null]"#)]]),
+    ] {
+        assert_eq!(disk_rows(&disk, sql), expected, "{sql}");
+        assert_eq!(mem_rows(&mut memory, sql), expected, "{sql}");
+        let QueryResult::Select {rows, ..} = v2.execute_sql(sql).unwrap().pop().unwrap() else { panic!() };
+        assert_eq!(rows, expected, "{sql}");
+    }
+    for sql in [
+        "SELECT json_group_array() FROM t WHERE 0",
+        "SELECT json_group_object(k) FROM t",
+        "SELECT json_group_object(DISTINCT k,v) FROM t",
+        "SELECT jsonb_group_array(*) FROM t",
+        "SELECT json_group_array(x'ff') FROM t",
+        "SELECT json_group_array(sum(v)) FROM t",
+        "SELECT string_agg(k) FROM t",
+        "SELECT group_concat(DISTINCT k,',') FROM t",
+        "SELECT json_group_array(DISTINCT k) OVER() FROM t",
+    ] {
+        assert!(disk.query(sql).is_err(), "{sql}");
+        assert!(memory.execute_sql(sql).is_err(), "{sql}");
+    }
+    drop(disk);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn aggregate_strings_obey_byte_limits_even_inside_scalars() {
+    let dir = temp_dir("group-bytes");
+    let limits = rusql::ExecutionLimits {
+        max_output_bytes: 20,
+        ..Default::default()
+    };
+    let mut memory = MemoryDatabase::new();
+    memory.set_execution_limits(limits);
+    let mut disk = Database::open_with_options(
+        dir.join("a.db"),
+        rusql::v2::Options {
+            execution_limits: limits,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let setup = "CREATE TABLE s(x INT); INSERT INTO s VALUES (1),(2),(3)";
+    disk.execute_atomic(setup).unwrap();
+    memory.execute_sql(setup).unwrap();
+    for sql in [
+        "SELECT length(group_concat('1234567')) FROM s",
+        "SELECT length(json_group_array('1234567')) FROM s",
+        "SELECT length(json_group_object('abcd',x)) FROM s",
+    ] {
+        assert!(
+            memory
+                .execute_sql(sql)
+                .unwrap_err()
+                .to_string()
+                .contains("byte limit"),
+            "{sql}"
+        );
+        assert!(
+            disk.query(sql)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("byte limit"),
+            "{sql}"
+        );
+    }
+    drop(disk);
+    std::fs::remove_dir_all(dir).unwrap();
+}

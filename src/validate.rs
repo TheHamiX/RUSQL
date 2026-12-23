@@ -95,12 +95,7 @@ pub(crate) fn expression_with_window(
             window.distinct,
             star,
         )?;
-        if window.filter.is_some()
-            && !matches!(
-                window.name.to_ascii_lowercase().as_str(),
-                "count" | "sum" | "avg" | "min" | "max"
-            )
-        {
+        if window.filter.is_some() && !is_aggregate_call(&window.name, window.args.len()) {
             return Err(Error::new(
                 "FILTER clause may only be used with aggregate window functions",
             ));
@@ -159,7 +154,13 @@ pub(crate) fn expression_with_window(
                 return Ok(());
             }
             for arg in args {
-                expression_with_window(arg, scope, allow_aggregate && !aggregate, false, bindings)?;
+                expression_with_window(
+                    arg,
+                    scope,
+                    allow_aggregate && !aggregate,
+                    allow_window && !aggregate,
+                    bindings,
+                )?;
             }
             return Ok(());
         }

@@ -1562,85 +1562,47 @@ impl Group<'_> {
         filter: Option<&Expr>,
         bindings: &Bindings<'_>,
     ) -> Result<Value> {
-        if matches!(args, [Expr::Star]) {
-            if filter.is_none() {
-                return Ok(Value::Integer(
-                    i64::try_from(self.rows.len()).map_err(|_| Error::new("COUNT overflow"))?,
-                ));
-            }
-            let mut count = 0i64;
-            for row in self.rows.iter()? {
-                bindings.step(1)?;
-                let scope = crate::exec::scope_from_row(self.names, &row?);
-                if sql_truthy(&eval_expr_bound(filter.unwrap(), &scope, None, bindings)?)? {
-                    count = count
-                        .checked_add(1)
-                        .ok_or_else(|| Error::new("COUNT overflow"))?;
-                }
-            }
-            return Ok(Value::Integer(count));
+        if matches!(args, [Expr::Star]) && filter.is_none() {
+            return Ok(Value::Integer(
+                i64::try_from(self.rows.len()).map_err(|_| Error::new("COUNT overflow"))?,
+            ));
         }
-        let mut values = builder(self.config, bindings)?;
-        for (index, row) in self.rows.iter()?.enumerate() {
+        let rows = self.rows.iter()?.map(|row| {
             bindings.step(1)?;
-            let scope = crate::exec::scope_from_row(self.names, &row?);
-            if let Some(filter) = filter {
-                if !sql_truthy(&eval_expr_bound(filter, &scope, None, bindings)?)? {
-                    continue;
-                }
+            Ok(crate::exec::scope_from_row(self.names, &row?))
+        });
+        if !distinct {
+            return crate::eval::accumulate(name, args, false, filter, rows, bindings);
+        }
+        // Keep the first spelling of each collated value. Sorting by ordinal
+        // restores the scan order for string/JSON and numeric aggregates.
+        let mut collation = None;
+        let mut values = builder(self.config, bindings)?;
+        for (index, row) in rows.enumerate() {
+            let scope = row?;
+            if !crate::eval::filter_passes(filter, &scope, bindings)? {
+                continue;
             }
             let value = eval_expr_bound(&args[0], &scope, None, bindings)?;
-            if !value.is_null() {
+            if !value.is_null() || crate::json::is_group(name) {
+                collation
+                    .get_or_insert_with(|| crate::eval::expression_collation(&args[0], &scope));
                 values.push(&[value, ordinal(index as u64)])?;
             }
         }
-        let mut values = values.finish()?;
-        if distinct {
-            values = values
-                .sort_by(|a, b| a[0].cmp(&b[0]))?
-                .dedup_sorted_by(|a, b| a[0].cmp(&b[0]))?
-                .sort_by(|a, b| a[1].cmp(&b[1]))?;
-        }
-        let mut count = 0i64;
-        let mut sum = Value::Integer(0);
-        let mut real_sum = 0.0;
-        let mut best: Option<Value> = None;
+        let collation = collation.unwrap_or_default();
+        let compare = |a: &Row, b: &Row| collation.compare(&a[0], &b[0]);
+        let values = values
+            .finish()?
+            .sort_by(|a, b| compare(a, b).then_with(|| a[1].cmp(&b[1])))?
+            .dedup_sorted_by(compare)?
+            .sort_by(|a, b| a[1].cmp(&b[1]))?;
+        let mut acc = crate::eval::Aggregate::new(name, args, bindings)?;
         for row in values.iter()? {
             bindings.step(1)?;
-            let mut row = row?;
-            let value = row.remove(0);
-            count = count
-                .checked_add(1)
-                .ok_or_else(|| Error::new("COUNT overflow"))?;
-            match name {
-                "sum" => sum = crate::eval::add_values(&sum, &value)?,
-                "avg" => {
-                    real_sum += value
-                        .as_f64()
-                        .ok_or_else(|| Error::new("avg() requires numeric values"))?
-                }
-                "min" | "max" => {
-                    if best.as_ref().is_none_or(|v| {
-                        if name == "min" {
-                            value < *v
-                        } else {
-                            value > *v
-                        }
-                    }) {
-                        best = Some(value);
-                    }
-                }
-                "count" => {}
-                _ => return Err(Error::new("unknown aggregate")),
-            }
+            acc.add(&row?[..1], collation, bindings)?;
         }
-        Ok(match name {
-            "count" => Value::Integer(count),
-            "sum" if count > 0 => sum,
-            "avg" if count > 0 => Value::Real(real_sum / count as f64),
-            "min" | "max" => best.unwrap_or(Value::Null),
-            _ => Value::Null,
-        })
+        Ok(acc.finish())
     }
 }
 

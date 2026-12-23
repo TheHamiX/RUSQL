@@ -52,6 +52,22 @@ def windows():
         yield f"SELECT id, {args} FROM t ORDER BY id"
 
 
+def aggregates():
+    for grouping in ["", " GROUP BY g ORDER BY g", " GROUP BY k ORDER BY k"]:
+        yield ("SELECT group_concat(g), group_concat(DISTINCT g COLLATE NOCASE), "
+               "group_concat(v,id), total(v), count(DISTINCT g COLLATE NOCASE), "
+               "min(g COLLATE NOCASE), max(g COLLATE NOCASE), json_group_array(v), "
+               "json_group_array(DISTINCT k), json_group_object(id,json_array(k,v)), "
+               "json_group_array(g) FILTER (WHERE v IS NOT NULL) FROM t" + grouping)
+    for frame in ["ROWS 2 PRECEDING", "RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING",
+                  "GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW EXCLUDE TIES"]:
+        calls = ["group_concat(g,'|')", "total(v)", "json_group_array(v)",
+                 "json_group_object(id,k)", "json_group_array(k) FILTER (WHERE v>0)"]
+        spec = f"(PARTITION BY g ORDER BY k {frame})"
+        args = ', '.join(f"{call} OVER {spec}" for call in calls)
+        yield f"SELECT id,{args} FROM t ORDER BY id"
+
+
 def same(expected, value):
     if expected is None:
         return value == NULL
@@ -98,6 +114,7 @@ def main():
         path = pathlib.Path(temp) / "disk.db"
         run(args.binary, path, setup)
         verify(args.binary, path, sqlite, windows())
+        verify(args.binary, path, sqlite, aggregates())
     sqlite.close()
 
 
