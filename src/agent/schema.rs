@@ -2,8 +2,8 @@ use super::*;
 use crate::catalog::{Catalog, Table};
 
 impl Session {
-    pub(super) fn schema(&self, args: Fields<'_>) -> Reply<Json> {
-        only(args, &["table", "names_only"])?;
+    pub(super) fn schema(&self, snapshot: &Snapshot, args: Fields<'_>) -> Reply<Json> {
+        only(args, &["table", "names_only", "preview_id"])?;
         let name = get(args, "table")
             .map(|_| text(args, "table"))
             .transpose()?;
@@ -12,7 +12,7 @@ impl Session {
             None => false,
             _ => return Err(invalid("names_only must be a boolean")),
         };
-        let catalog = self.snapshot.catalog();
+        let catalog = snapshot.catalog();
         let include = |key: &str| name.is_none_or(|n| n.eq_ignore_ascii_case(key));
         let mut tables = Vec::new();
         let mut used = 0usize;
@@ -40,16 +40,18 @@ impl Session {
             return Err(Failure::new("not_found", "unknown table or view"));
         }
         Ok(object([
-            ("access", string("read_only")),
-            ("commit_seq", string(self.snapshot.commit_seq().to_string())),
+            ("access", string(self.policy.access.label())),
+            ("allow_schema", Json::Bool(self.policy.allow_schema)),
+            ("commit_seq", string(snapshot.commit_seq().to_string())),
             (
                 "schema_version",
-                string(self.snapshot.schema_version().to_string()),
+                string(snapshot.schema_version().to_string()),
             ),
             (
                 "limits",
                 object([
                     ("max_rows", number(self.policy.max_rows)),
+                    ("max_changes", number(self.policy.max_changes)),
                     ("max_bytes", number(self.policy.max_result_bytes)),
                     ("max_steps", string(self.policy.max_steps.to_string())),
                     (

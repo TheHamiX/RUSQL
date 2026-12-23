@@ -130,7 +130,10 @@ pub(super) enum Parameters<'a> {
 }
 impl<'a> Parameters<'a> {
     pub(super) fn parse(items: Fields<'a>) -> Reply<Self> {
-        match get(items, "params") {
+        Self::values(get(items, "params"))
+    }
+    pub(super) fn values(source: Option<&'a Json>) -> Reply<Self> {
+        match source {
             None => Ok(Self::Positional(Vec::new())),
             Some(Json::Array(data)) => Ok(Self::Positional(
                 data.iter().map(sql_value).collect::<Reply<_>>()?,

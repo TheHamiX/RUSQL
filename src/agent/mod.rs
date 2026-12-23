@@ -2,6 +2,7 @@
 //! database. Requests carry values and SQL, never a file path or permissions.
 mod schema;
 mod wire;
+mod write;
 
 use crate::{
     ast::Statement,
@@ -18,9 +19,35 @@ use std::{
 };
 use wire::*;
 
+/// Preview and write modes require exclusive access. A preview-only host
+/// can evaluate a batch but cannot publish a new database root.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Access {
+    #[default]
+    ReadOnly,
+    PreviewOnly,
+    Write,
+}
+impl Access {
+    fn label(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read_only",
+            Self::PreviewOnly => "preview_only",
+            Self::Write => "write",
+        }
+    }
+}
+
 /// Permissions and budgets are chosen by the host before accepting input.
 #[derive(Clone, Debug)]
 pub struct Policy {
+    pub access: Access,
+    /// Grant additive CREATE TABLE and CREATE INDEX only.
+    pub allow_schema: bool,
+    /// Require a new database at this path. Existing files are never adopted.
+    pub create: bool,
+    /// Maximum combined number of changed rows across one preview.
+    pub max_changes: usize,
     /// Empty grants reads of the whole database. Listing base tables hides
     /// views, unlisted tables, and references to other tables from SQL binding.
     pub tables: Vec<String>,
@@ -34,6 +61,10 @@ pub struct Policy {
 impl Default for Policy {
     fn default() -> Self {
         Self {
+            access: Access::ReadOnly,
+            allow_schema: false,
+            create: false,
+            max_changes: 100,
             tables: Vec::new(),
             max_rows: 100,
             max_result_bytes: 256 * 1024,
@@ -44,10 +75,28 @@ impl Default for Policy {
 }
 impl Policy {
     fn options(&self) -> DatabaseResult<DatabaseOptions> {
+        if self.create && (self.access != Access::Write || !self.allow_schema) {
+            return Err(DatabaseError::new(
+                ErrorKind::Sql,
+                "--create requires --allow-write and --allow-schema",
+            ));
+        }
+        if self.allow_schema && (self.access == Access::ReadOnly || !self.tables.is_empty()) {
+            return Err(DatabaseError::new(
+                ErrorKind::Sql,
+                "--allow-schema requires preview or write access without --table",
+            ));
+        }
+        if !(1..=10000).contains(&self.max_changes) {
+            return Err(DatabaseError::new(
+                ErrorKind::ResourceLimit,
+                "--max-changes must be in 1..10000",
+            ));
+        }
         if !(1..=10000).contains(&self.max_rows)
             || !(256..=16 * 1024 * 1024).contains(&self.max_result_bytes)
             || self.max_steps == 0
-            || self.timeout.is_zero()
+            || self.timeout < Duration::from_millis(1)
             || self.timeout > Duration::from_secs(300)
         {
             return Err(DatabaseError::new(ErrorKind::ResourceLimit,
@@ -145,16 +194,30 @@ impl From<crate::Error> for Failure {
 /// or serve newline-delimited JSON with [`Self::serve`].
 pub struct Session {
     policy: Policy,
-    snapshot: Snapshot,
+    source: Source,
     cache: StatementCache,
+}
+enum Source {
+    Reader(Box<Snapshot>),
+    Writer(Box<write::Writer>),
 }
 impl Session {
     pub fn open(path: impl AsRef<Path>, policy: Policy) -> DatabaseResult<Self> {
-        let mut snapshot = Database::open_read_only_with_options(path, policy.options()?)?;
-        snapshot.restrict_tables(&policy.tables)?;
+        let options = policy.options()?;
+        let source = if policy.access == Access::ReadOnly {
+            let mut snapshot = Database::open_read_only_with_options(path, options)?;
+            snapshot.restrict_tables(&policy.tables)?;
+            Source::Reader(Box::new(snapshot))
+        } else {
+            Source::Writer(Box::new(write::Writer::open(
+                path.as_ref(),
+                options,
+                &policy,
+            )?))
+        };
         Ok(Self {
             policy,
-            snapshot,
+            source,
             cache: StatementCache::default(),
         })
     }
@@ -184,29 +247,68 @@ impl Session {
         render_compact(&envelope(id, reply))
     }
     /// Flush exactly one response per input line and stop at EOF.
-    pub fn serve(&mut self, mut input: impl BufRead, mut output: impl Write) -> io::Result<()> {
-        let mut buf = Vec::new();
-        while frame(&mut input, &mut buf)? {
-            let reply = if buf.len() > MAX_INPUT {
-                Err(limit("request exceeds 256 KiB"))
-            } else {
-                std::str::from_utf8(&buf)
-                    .map_err(|_| Failure::new("invalid_json", "expected UTF-8"))
-                    .and_then(parse)
-            };
-            writeln!(output, "{}", self.respond(reply))?;
-            output.flush()?;
+    pub fn serve(&mut self, input: impl BufRead, output: impl Write) -> io::Result<()> {
+        self.serve_with(input, output, |session, request| {
+            Some(session.respond(request))
+        })
+    }
+    fn serve_with(
+        &mut self,
+        mut input: impl BufRead,
+        mut output: impl Write,
+        mut handle: impl FnMut(&mut Self, Reply<Json>) -> Option<String>,
+    ) -> io::Result<()> {
+        let result = (|| {
+            let mut buf = Vec::new();
+            while frame(&mut input, &mut buf)? {
+                let reply = if buf.len() > MAX_INPUT {
+                    Err(limit("request exceeds 256 KiB"))
+                } else {
+                    std::str::from_utf8(&buf)
+                        .map_err(|_| Failure::new("invalid_json", "expected UTF-8"))
+                        .and_then(parse)
+                };
+                if let Some(response) = handle(self, reply) {
+                    writeln!(output, "{response}")?;
+                    output.flush()?;
+                }
+            }
+            Ok(())
+        })();
+        // The host may reuse this Session for a later client. A disconnected
+        // client's unpublished changes must never transfer to the next one.
+        if let Source::Writer(w) = &mut self.source {
+            w.discard().map_err(io::Error::other)?;
         }
-        Ok(())
+        result
     }
     fn dispatch(&mut self, op: &str, args: Fields<'_>) -> Reply<Json> {
-        self.snapshot
-            .set_deadline(Instant::now() + self.policy.timeout);
-        let result = match op {
-            "schema" => self.schema(args)?,
-            "query" | "explain" => self.read(op, args)?,
-            _ => return Err(denied("available operations: schema, query, explain")),
+        let deadline = Instant::now() + self.policy.timeout;
+        let mut snapshot = match &mut self.source {
+            Source::Reader(s) => {
+                if get(args, "preview_id").is_some() {
+                    return Err(denied("this session has no previews"));
+                }
+                s.as_ref().clone()
+            }
+            Source::Writer(w) => {
+                w.expire()?;
+                if matches!(op, "preview" | "commit" | "discard") {
+                    return w.change(op, args, &self.policy, deadline);
+                }
+                w.snapshot(args, &self.policy)?
+            }
         };
+        snapshot.set_deadline(deadline);
+        let mut result = match op {
+            "schema" => self.schema(&snapshot, args)?,
+            "query" | "explain" => self.read(&snapshot, op, args)?,
+            _ => return Err(denied("operation is unavailable for this session")),
+        };
+        if let (Some(id), Json::Object(fields)) = (get(args, "preview_id"), &mut result) {
+            fields.push(("preview_id".into(), id.clone()));
+            fields.push(("committed".into(), Json::Bool(false)));
+        }
         if render_compact(&result).len() > self.policy.max_result_bytes {
             return Err(limit(
                 "result exceeds the JSON byte budget; narrow the selection",
@@ -214,19 +316,19 @@ impl Session {
         }
         Ok(result)
     }
-    fn prepare(&mut self, sql: &str) -> Reply<PreparedStatement> {
+    fn prepare(&mut self, snapshot: &Snapshot, sql: &str) -> Reply<PreparedStatement> {
         if let Some(p) = self.cache.get(sql) {
             return Ok(p);
         }
-        let p = self.snapshot.prepare(sql)?;
+        let p = snapshot.prepare(sql)?;
         self.cache.insert(p.clone());
         Ok(p)
     }
-    fn read(&mut self, op: &str, args: Fields<'_>) -> Reply<Json> {
-        only(args, &["sql", "params", "max_rows"])?;
+    fn read(&mut self, snapshot: &Snapshot, op: &str, args: Fields<'_>) -> Reply<Json> {
+        only(args, &["sql", "params", "max_rows", "preview_id"])?;
         let cap = positive(args, "max_rows", self.policy.max_rows)?;
         let sql = text(args, "sql")?;
-        let mut p = self.prepare(sql)?;
+        let mut p = self.prepare(snapshot, sql)?;
         if !allows_read(&p.inner.statement) {
             return Err(denied(
                 "expected one SELECT, WITH query or VALUES statement",
@@ -254,14 +356,12 @@ impl Session {
             Parameters::Named(v) => crate::params::Bindings::named(&p.inner.parameters, v)?,
         };
         // Probe one extra result to distinguish a complete response from a prefix.
-        let cursor = self
-            .snapshot
-            .query_bound(&p.inner.statement, &bindings, Some(cap + 1))?;
+        let cursor = snapshot.query_bound(&p.inner.statement, &bindings, Some(cap + 1))?;
         rows(
             cursor,
             cap,
             self.policy.max_result_bytes,
-            self.snapshot.commit_seq(),
+            snapshot.commit_seq(),
         )
     }
 }

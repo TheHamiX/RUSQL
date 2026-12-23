@@ -40,7 +40,7 @@
 
 ## Highlights
 
-- **Local agent interface (unreleased).** [Use JSON requests](docs/AGENTS.md) for schema discovery, parameterized queries and execution plans. The default session uses shared read-only locks with optional table restrictions and work limits.
+- **Local agent interface (unreleased).** [Use JSON requests](docs/AGENTS.md) for schema discovery, parameterized queries and execution plans. The default session uses shared read-only locks with optional table restrictions and work limits. Hosts can opt into [transaction previews](docs/AGENTS.md#preview-and-publish-changes) and explicitly permit commits.
 - **Disk-first execution.** Pages, overflow values, indexes, root descriptors and external operators keep the working set bounded. Immutable roots provide snapshot readers, and the page file is append-only with in-place page reuse for unobserved pages.
 - **Zero core dependencies.** The library and CLI build from scratch with no external crates. Optional crates under `experimental/` (acceleration, durable BwTree, Linux `io_uring`, constrained replication) keep their own scope and evidence.
 - **Atomic commits and recovery.** WAL frames, checkpoint descriptors and 4096-byte pages are versioned and CRC-32C validated; a synced root journal decides commits; rollback, savepoints, `OutcomeUnknown` reconciliation and `vacuum` have documented bounds.

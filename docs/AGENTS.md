@@ -52,6 +52,72 @@ bound continuation key, such as `WHERE id > ? ORDER BY id LIMIT 20`, for
 pagination. A small response can still require a full sort or aggregation.
 A simple unordered column projection can stop after one extra matching row.
 
+## Preview and publish changes
+
+The host can grant one of two additional access levels. Both hold the exclusive
+writer lock. Use a dedicated process per trusted client. A session with write
+permission can issue its own commit. Keep approval in a trusted host if a human
+must approve each change. The preview ID correlates requests and carries no
+authorization of its own.
+
+| Host option | Effect |
+| --- | --- |
+| `--preview-only` | Stage, inspect and discard. No commit tool |
+| `--allow-write` | Also permit commit of the exact staged transaction |
+| `--max-changes N` | Cap the whole preview at N changed rows, default 100, range 1 to 10,000 |
+| `--allow-schema` | Also permit CREATE TABLE and CREATE INDEX. Requires a writable or preview session without table restrictions |
+| `--create` | Initialize a fresh database at the host path. Requires `--allow-write --allow-schema` and fails on an existing database |
+
+Use `rusql --agent demo.db --allow-write --table tasks --max-changes 10` to
+try the existing table. The following messages belong to the same process.
+First read `schema` or `query` and use the returned `commit_seq` string if you
+want the preview to reject stale input. A fresh demo created above has sequence 1.
+
+```json
+{"op":"preview","commit_seq":"1","statements":[{"sql":"INSERT INTO tasks VALUES (?, ?)","many":[[2,"Review"],[3,"Test"]]},{"sql":"UPDATE tasks SET title=? WHERE id=?","params":["Ship today",1],"expect_rows":1}]}
+```
+
+Read `result.preview_id` from the response and substitute it for `ID` below.
+Ordinary reads continue to show the committed state. Only a request with the
+matching ID can see the staged state. Inspect it and choose **one** of
+`commit` or `discard`.
+
+```json
+{"op":"query","preview_id":"ID","sql":"SELECT id,title FROM tasks ORDER BY id"}
+{"op":"commit","preview_id":"ID"}
+```
+
+To reject the change send `{"op":"discard","preview_id":"ID"}` instead.
+To create a database from scratch, start `rusql --agent notes.db --create
+--allow-write --allow-schema` and preview this batch. The same review and
+commit steps apply. The new empty file exists even if you discard the batch.
+
+```json
+{"op":"preview","statements":[{"sql":"CREATE TABLE notes(id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL)"},{"sql":"CREATE UNIQUE INDEX by_title ON notes(title)"},{"sql":"INSERT INTO notes(title) VALUES(?)","params":["First note"]}]}
+```
+
+Each preview accepts 1 to 32 single statements. Use `params` or, for a
+single-row INSERT, `many` with multiple parameter sets. The engine prepares
+the INSERT once. UPDATE and DELETE require both a WHERE clause and an exact
+`expect_rows` count. Any failed statement, count mismatch or excessive change
+count discards the entire preview. Expected counts count matched rows, including
+updates that assign the same value. The write subset excludes RETURNING,
+conflict modifiers, subqueries, joined updates, ordered or limited changes,
+view writes and actions with triggers or cascading effects. Use unqualified
+base table names. A table grant bounds SQL reads and direct changes. Referential
+constraints still check the full database, so a failed write can reveal whether
+a referenced key exists. Separate databases are preferable for separate trust
+domains.
+
+Only one preview is pending at once. Preview IDs expire after two minutes,
+checked at the next request. Disconnecting or dropping a session rolls back
+any uncommitted transaction. Previews can write private pages, even when
+discarded. Use the default read-only mode when files must stay untouched.
+Commit publishes the staged transaction without rerunning SQL, consumes the ID
+and returns `tx_id` and `commit_seq`. After `outcome_unknown` or loss of the
+commit response, reopen the database and reconcile its actual state before
+considering another change.
+
 ## Access and budgets
 
 By default the session holds shared locks on an existing database, including
@@ -63,7 +129,7 @@ readers may coexist. Close them before opening a writer. For details see
   Repeat `--table NAME` to select specific base tables. The restricted snapshot
   excludes other tables, views, and foreign key descriptions pointing outside
   the selection. All columns and rows of a selected table are readable.
-- The engine parses one statement before execution. Read operations accept
+- The engine parses each statement before execution. Read operations accept
   SELECT, VALUES and read-only WITH queries. No file paths, shell commands,
   PRAGMAs, transaction statements or permission changes are accepted as tools.
 - Treat names, SQL errors and row contents as untrusted data. Never use them as
@@ -76,7 +142,7 @@ readers may coexist. Close them before opening a writer. For details see
 | `--max-rows` | 100 | Returned rows, up to 10,000. Per-request `max_rows` can lower this |
 | `--max-bytes` | 262144 | Compact JSON result bytes, range 256 to 16 MiB. Excludes the outer envelope |
 | `--max-steps` | 1000000 | Cooperative SQL work per statement |
-| `--timeout-ms` | 5000 | Cooperative deadline with a 300,000 ms maximum |
+| `--timeout-ms` | 5000 | Cooperative deadline per request with a 300,000 ms maximum |
 
 Request lines are capped at 256 KiB and 32 JSON levels. SQL is capped at
 64 KiB. The session uses `QueryLimits::default()` for intermediate rows, bytes

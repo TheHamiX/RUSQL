@@ -73,6 +73,100 @@ class AgentTest(unittest.TestCase):
         self.addCleanup(server.close)
         return server
 
+    def test_preview_review_commit_and_retry(self):
+        a = self.server("--allow-write", "--table", "tasks", "--max-changes", "4")
+        self.assertEqual(a.result("schema")["access"], "write")
+        q = "SELECT id, body FROM tasks ORDER BY id"
+        before = a.result("query", sql=q)
+        a.error("stale_snapshot", "preview", commit_seq="0", statements=[
+            {"sql": "DELETE FROM tasks WHERE id=1", "expect_rows": 1}])
+        patch = [{"sql": "INSERT INTO tasks VALUES(?, ?, ?)", "many": [[4, 1, "next"], [5, 1, "draft"]]},
+                 {"sql": "UPDATE tasks SET body=:b WHERE id=:n", "params": {":b": "done", ":n": 2}, "expect_rows": 1},
+                 {"sql": "DELETE FROM tasks WHERE id=?", "params": [5], "expect_rows": 1}]
+        draft = a.result("preview", statements=patch, commit_seq=before["commit_seq"])
+        self.assertEqual(draft["affected"], 4)
+        token = draft["preview_id"]
+        self.assertEqual(a.result("query", sql=q), before)
+        reviewed = a.result("query", sql=q, preview_id=token)
+        self.assertEqual(reviewed["rows"], [[1,"one"],[2,"done"],[3,"three"],[4,"next"]])
+        a.error("preview_pending", "preview", statements=patch)
+        a.error("invalid_preview", "commit", preview_id="wrong")
+        a.error("invalid_request", "commit", preview_id=token, statements=patch)
+        receipt = a.result("commit", preview_id=token)
+        self.assertEqual(int(receipt["commit_seq"]), int(before["commit_seq"]) + 1)
+        self.assertEqual(receipt["affected"], 4)
+        a.error("invalid_preview", "commit", preview_id=token)
+        a.error("invalid_preview", "query", preview_id=token, sql=q)
+        a.close()
+        b = self.server()
+        self.assertEqual(b.result("query", sql=q)["rows"], reviewed["rows"])
+
+    def test_guarded_failures_are_atomic(self):
+        a = self.server("--allow-write", "--table", "tasks", "--max-changes", "2")
+        q = "SELECT count(*) FROM tasks"
+        before = a.result("query", sql=q)
+        add = {"sql":"INSERT INTO tasks VALUES(4,1,'four')"}
+        for sql in ["DROP TABLE tasks", "CREATE TABLE x(x INT)", "UPDATE tasks SET body='all'", "DELETE FROM tasks",
+                    "UPDATE teams SET name='hidden' WHERE id=1", "ATTACH 'other' AS files", "BEGIN", "COMMIT",
+                    "INSERT INTO tasks SELECT 5,id,name FROM teams", "PRAGMA foreign_keys=OFF",
+                    "UPDATE tasks SET body=(SELECT name FROM teams WHERE id=1) WHERE id=1",
+                    "INSERT OR REPLACE INTO tasks VALUES(1,1,'new')", "DELETE FROM tasks WHERE id=1 RETURNING body"]:
+            a.error("not_allowed", "preview", statements=[add, {"sql":sql, "expect_rows":1}])
+        a.error("invalid_request", "preview", statements=[{"sql":"DELETE FROM tasks WHERE id=1"}])
+        a.error("row_count_mismatch", "preview", statements=[add, {"sql":"DELETE FROM tasks WHERE id=500", "expect_rows":1}])
+        a.error("limit_exceeded", "preview", statements=[add, {"sql":"DELETE FROM tasks WHERE id>0", "expect_rows":1}])
+        a.error("sql_error", "preview", statements=[add, add])
+        a.error("sql_error", "preview", statements=[add, {"sql":"INSERT INTO tasks VALUES(5,999,'missing')"}])
+        self.assertEqual(a.result("query", sql=q), before)
+        draft = a.result("preview", statements=[add])
+        token = draft["preview_id"]
+        self.assertTrue(a.result("discard",preview_id=token)["discarded"])
+        a.error("invalid_preview", "commit", preview_id=token)
+        draft = a.result("preview", statements=[add])
+        self.assertNotEqual(token, draft["preview_id"])
+        a.close()  # EOF also rolls back a live preview.
+        self.assertEqual(self.server().result("query", sql=q),before)
+
+    def test_host_can_stage_without_granting_commit(self):
+        a = self.server("--preview-only")
+        draft = a.result("preview", statements=[{"sql":"DELETE FROM tasks WHERE id=?", "params":[1], "expect_rows":1}])
+        a.error("not_allowed", "commit", preview_id=draft["preview_id"])
+        self.assertTrue(a.result("discard", preview_id=draft["preview_id"])["discarded"])
+        self.assertEqual(a.result("query", sql="SELECT count(*) FROM tasks")["rows"],[[3]])
+
+    def test_new_database_requires_explicit_host_opt_in(self):
+        self.db = Path(self.tmp.name) / "new.db"
+        for flags in [["--allow-write"], ["--create"], ["--create", "--allow-write"], ["--allow-write", "--preview-only"],
+                      ["--create", "--allow-write", "--allow-schema", "--table", "t"]]:
+            p = subprocess.run([str(BIN), "--agent", str(self.db), *flags], input=b"", capture_output=True, timeout=5)
+            self.assertNotEqual(p.returncode,0)
+            self.assertFalse(self.db.exists())
+        flags = ["--create", "--allow-write", "--allow-schema"]
+        a = self.server(*flags)
+        draft = a.result("preview", statements=[{"sql":"CREATE TABLE notes(id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT NOT NULL)"},
+                       {"sql":"CREATE UNIQUE INDEX by_body ON notes(body)"},
+                       {"sql":"INSERT INTO notes(body) VALUES(?)", "many":[["first"],["second"]]}])
+        token=draft["preview_id"]
+        self.assertEqual(a.result("schema")["tables"],[])
+        self.assertEqual(a.result("schema",preview_id=token)["tables"][0]["name"],"notes")
+        self.assertEqual(a.result("query",preview_id=token,sql="SELECT * FROM notes ORDER BY id")["rows"],[[1,"first"],[2,"second"]])
+        a.result("commit",preview_id=token)
+        a.close()
+        again = subprocess.run([str(BIN), "--agent", str(self.db), *flags],input=b"",capture_output=True,timeout=5)
+        self.assertNotEqual(again.returncode,0)
+        self.assertEqual(self.server().result("query",sql="SELECT count(*) FROM notes")["rows"],[[2]])
+
+    def test_no_implicit_trigger_or_cascade_changes(self):
+        self.sql("""CREATE TABLE event_log(i INT);
+                    CREATE TRIGGER audit AFTER INSERT ON tasks BEGIN INSERT INTO event_log VALUES(new.id); END;
+                    CREATE TABLE subtask(id INT, task INT REFERENCES tasks(id) ON DELETE CASCADE);
+                    INSERT INTO subtask VALUES(1,1)""")
+        a=self.server("--allow-write")
+        for sql in ["INSERT INTO tasks VALUES(6,1,'six')","DELETE FROM tasks WHERE id=1"]:
+            a.error("not_allowed","preview",statements=[{"sql":sql, "expect_rows":1}])
+        self.assertEqual(a.result("query",sql="SELECT count(*) FROM subtask")["rows"],[[1]])
+        self.assertEqual(a.result("query",sql="SELECT count(*) FROM event_log")["rows"],[[0]])
+
     def test_existing_only_and_fixed_host_options(self):
         wrong = Path(self.tmp.name) / "typo.db"
         for args in [[str(wrong)], [str(self.db), "-e", "SELECT 1"],

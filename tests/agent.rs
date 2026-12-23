@@ -87,3 +87,58 @@ fn restricted_sessions_do_not_share_schema_or_cached_plans() {
         assert!(no.contains(r#""ok":false"#), "{no}");
     }
 }
+
+#[test]
+fn ending_a_transport_discards_its_preview_even_if_the_session_is_reused() {
+    let db = TestDb::new("disconnect");
+    let mut s = Session::open(
+        db.path(),
+        Policy {
+            access: rusql::agent::Access::Write,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let request =
+        r#"{"op":"preview","statements":[{"sql":"INSERT INTO items VALUES(3,'staged')"}]}"#;
+    let mut reply = Vec::new();
+    s.serve(request.as_bytes(), &mut reply).unwrap();
+    let reply = String::from_utf8(reply).unwrap();
+    let id = reply
+        .split(r#""preview_id":""#)
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
+    let retry = s.handle(&format!(r#"{{"op":"commit","preview_id":"{id}"}}"#));
+    assert!(retry.contains("invalid_preview"), "{retry}");
+    assert!(s.handle(request).contains("preview_id"));
+    drop(s);
+    let snapshot = Database::open_read_only(db.path()).unwrap();
+    assert_eq!(snapshot.query("SELECT id FROM items").unwrap().count(), 2);
+}
+
+#[test]
+fn response_limit_aborts_preview_and_scope_cannot_change_over_the_wire() {
+    let db = TestDb::new("budget");
+    let mut s = Session::open(
+        db.path(),
+        Policy {
+            access: rusql::agent::Access::Write,
+            max_result_bytes: 256,
+            tables: vec!["items".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let big = r#"{"op":"preview","statements":[{"sql":"INSERT INTO items VALUES(3,'A')"},{"sql":"INSERT INTO items VALUES(4,'B')"},{"sql":"INSERT INTO items VALUES(5,'C')"},{"sql":"INSERT INTO items VALUES(6,'D')"}]}"#;
+    let reply = s.handle(big);
+    assert!(reply.contains("limit_exceeded"), "{reply}");
+    let response = s.handle(
+        r#"{"op":"preview","statements":[{"sql":"DELETE FROM extra WHERE n=5","expect_rows":1}]}"#,
+    );
+    assert!(response.contains("not_allowed"), "{response}");
+    let response = s.handle(r#"{"op":"query","sql":"SELECT count(*) FROM items"}"#);
+    assert!(response.contains(r#""rows":[[2]]"#), "{response}");
+}

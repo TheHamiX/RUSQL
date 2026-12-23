@@ -1089,6 +1089,19 @@ impl Database {
         let store = DiskStore::open(path.as_ref(), options.pager_options)?;
         Self::from_store(store, options)
     }
+    /// Create a fresh database. Never adopt a database already at the path.
+    pub fn create_new(path: impl AsRef<Path>) -> Result<Self> {
+        Self::create_new_with_options(path, Self::default_options())
+    }
+    /// Like [`Self::create_new`], with explicit per-connection limits.
+    pub fn create_new_with_options(path: impl AsRef<Path>, options: Options) -> Result<Self> {
+        migration::ensure_complete(path.as_ref())?;
+        let store = DiskStore::create_new(path.as_ref(), options.pager_options)?;
+        Self::from_store(store, options)
+    }
+    pub(crate) fn set_deadline(&mut self, deadline: std::time::Instant) {
+        self.options.cancellation.set_deadline(deadline);
+    }
     /// Open a writable database without creating it if the path is missing.
     pub fn open_existing(path: impl AsRef<Path>) -> Result<Self> {
         Self::open_existing_with_options(path, Self::default_options())

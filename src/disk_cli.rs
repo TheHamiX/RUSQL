@@ -47,9 +47,12 @@ enum Input {
 
 const HELP: &str = "rusql DATABASE [-e SQL | -f FILE] [--atomic] [--checkpoint]
 rusql --agent DATABASE [--table NAME] [--max-rows N] [--max-bytes N]
-      [--max-steps N] [--timeout-ms N]
---agent accepts newline-delimited JSON on stdin. It opens an existing
-read-only database. Repeat --table to restrict reads to named base tables.
+      [--max-steps N] [--timeout-ms N] [--max-changes N]
+      [--preview-only | --allow-write] [--allow-schema] [--create]
+--agent accepts newline-delimited JSON. Default access is read-only.
+Repeat --table to restrict access to named base tables. --allow-schema
+permits CREATE TABLE and CREATE INDEX in previews. --create requires
+--allow-write --allow-schema and a fresh path.
 SQL executes from disk pages with bounded caches and work files.
 Use a terminal for interactive SQL or pipe a script to stdin.
 --interactive forces prompts on stderr. --batch disables prompts.
@@ -90,17 +93,41 @@ fn agent(mut args: impl Iterator<Item = String>) -> Result<(), String> {
         println!("{HELP}");
         return Ok(());
     }
+    use rusql::agent::Access;
     let mut policy = rusql::agent::Policy::default();
     let mut seen = std::collections::HashSet::new();
     while let Some(flag) = args.next() {
         if flag != "--table" && !seen.insert(flag.clone()) {
             return Err(format!("duplicate flag: {flag}"));
         }
+        match flag.as_str() {
+            "--preview-only" | "--allow-write" => {
+                if policy.access != Access::ReadOnly {
+                    return Err("choose either --preview-only or --allow-write".into());
+                }
+                policy.access = if flag == "--preview-only" {
+                    Access::PreviewOnly
+                } else {
+                    Access::Write
+                };
+                continue;
+            }
+            "--allow-schema" => {
+                policy.allow_schema = true;
+                continue;
+            }
+            "--create" => {
+                policy.create = true;
+                continue;
+            }
+            _ => {}
+        }
         let value = args.next().ok_or_else(|| format!("{flag} needs a value"))?;
         let invalid = || format!("invalid value for {flag}");
         match flag.as_str() {
             "--table" => policy.tables.push(value),
             "--max-rows" => policy.max_rows = value.parse().map_err(|_| invalid())?,
+            "--max-changes" => policy.max_changes = value.parse().map_err(|_| invalid())?,
             "--max-bytes" => policy.max_result_bytes = value.parse().map_err(|_| invalid())?,
             "--max-steps" => policy.max_steps = value.parse().map_err(|_| invalid())?,
             "--timeout-ms" => {
