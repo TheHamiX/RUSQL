@@ -26,6 +26,7 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
+pub mod agent;
 pub mod ast;
 pub mod catalog;
 mod collation;

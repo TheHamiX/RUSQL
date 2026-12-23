@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add `rusql --agent DATABASE` and `rusql::agent::Session` for bounded JSON schema discovery, parameterized reads and query plans. Limit visible tables at startup and stop simple scans after the requested prefix.
+
 - Add shared, file-level read-only disk snapshots and writable existing-only opens. Readers leave recovery tails and manifests untouched.
 
 - Read persistent inputs for temporary tables from the disk statement snapshot. Preserve CTE visibility and table shadowing without copying the database into memory.

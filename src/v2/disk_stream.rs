@@ -32,6 +32,7 @@ pub(super) fn simple(
     select: &Select,
     plan: &crate::exec::SelectPlan<'_>,
     b: &Bindings<'_>,
+    prefix: Option<usize>,
 ) -> Result<Option<Relation>> {
     let Some(from) = &select.from else {
         return Ok(None);
@@ -41,8 +42,8 @@ pub(super) fn simple(
         || plan.having.is_some()
         || !plan.order_by.is_empty()
         || select.distinct
-        || select.limit.is_some()
-        || select.offset.is_some()
+        || ((select.limit.is_some() || select.offset.is_some())
+            && (prefix.is_none() || plan.aggregated))
     {
         return Ok(None);
     }
@@ -85,6 +86,22 @@ pub(super) fn simple(
     let budget = crate::query_limits::QueryBudget::new(context.limits);
     let mut bytes = 0;
     let mut output = builder(context.config, b)?;
+    let mut offset = select
+        .offset
+        .as_ref()
+        .map(|e| eval_const_int_bound(e, b))
+        .transpose()?
+        .unwrap_or(0);
+    let mut remaining = select
+        .limit
+        .as_ref()
+        .map(|e| eval_const_int_bound(e, b))
+        .transpose()?
+        .unwrap_or(usize::MAX)
+        .min(prefix.unwrap_or(usize::MAX));
+    if !plan.aggregated && remaining == 0 {
+        return Ok(Some(output.finish()?));
+    }
     let mut filter_error = None;
     let candidates = base_candidates(context, select, from, &label, b)?;
     for (index, row) in candidates.enumerate() {
@@ -117,12 +134,20 @@ pub(super) fn simple(
                 }
             }
         } else {
+            if offset != 0 {
+                offset -= 1;
+                continue;
+            }
             b.step(positions.len() as u64 + 1)?;
             let values = positions
                 .iter()
                 .map(|&i| scope.entries[i].2.clone())
                 .collect::<Row>();
             output.push(&values)?;
+            remaining -= 1;
+            if remaining == 0 {
+                break;
+            }
         }
     }
     if let Some(error) = filter_error {

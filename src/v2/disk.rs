@@ -144,6 +144,51 @@ pub struct Snapshot {
     pragmas: crate::execution::PragmaSettings,
 }
 impl Snapshot {
+    pub(crate) fn set_deadline(&mut self, deadline: std::time::Instant) {
+        self.options.cancellation.set_deadline(deadline);
+    }
+    /// Reduce a private read snapshot before binding any agent statement.
+    /// Scans and point probes must agree about which table identities exist.
+    pub(crate) fn restrict_tables(&mut self, names: &[String]) -> Result<()> {
+        if names.is_empty() {
+            return Ok(());
+        }
+        let allow = names
+            .iter()
+            .map(|n| n.to_ascii_lowercase())
+            .collect::<std::collections::BTreeSet<_>>();
+        for name in &allow {
+            if !self.state.catalog.tables.contains_key(name) {
+                return Err(Error::new(
+                    ErrorKind::Sql,
+                    format!("unknown base table: {name}"),
+                ));
+            }
+        }
+        // Resolve the physical layout using the complete schema before filtering.
+        self.index_layout()?;
+        let state = Arc::make_mut(&mut self.state);
+        state.identities.retain(|name, _| allow.contains(name));
+        let catalog = &mut state.catalog;
+        catalog.tables.retain(|name, _| allow.contains(name));
+        catalog.stats.retain(|name, _| allow.contains(name));
+        catalog.autoincrement.retain(|name, _| allow.contains(name));
+        catalog.constraints.retain(|name, constraints| {
+            constraints.retain(|c| match crate::constraints::inner(c) {
+                TableConstraint::ForeignKey {
+                    referenced_table, ..
+                } => allow.contains(&Catalog::bare_table_name(referenced_table)),
+                _ => true,
+            });
+            allow.contains(name)
+        });
+        catalog.views.clear();
+        catalog.triggers.clear();
+        catalog.temp = Default::default();
+        catalog.attached.clear();
+        catalog.attached_files.clear();
+        Ok(())
+    }
     fn index_layout(&self) -> crate::Result<IndexLayout> {
         if let Some(layout) = self.layout.get() {
             return Ok(*layout);
@@ -322,7 +367,7 @@ impl Snapshot {
     ) -> Result<Cursor> {
         super::check_sql(&prepared.inner.sql, &self.options)?;
         let bindings = Bindings::positional(&prepared.inner.parameters, values)?;
-        self.query_bound(&prepared.inner.statement, &bindings)
+        self.query_bound(&prepared.inner.statement, &bindings, None)
     }
     pub fn query_prepared_named(
         &self,
@@ -331,9 +376,14 @@ impl Snapshot {
     ) -> Result<Cursor> {
         super::check_sql(&prepared.inner.sql, &self.options)?;
         let bindings = Bindings::named(&prepared.inner.parameters, values)?;
-        self.query_bound(&prepared.inner.statement, &bindings)
+        self.query_bound(&prepared.inner.statement, &bindings, None)
     }
-    fn query_bound(&self, statement: &Statement, values: &Bindings<'_>) -> Result<Cursor> {
+    pub(crate) fn query_bound(
+        &self,
+        statement: &Statement,
+        values: &Bindings<'_>,
+        prefix: Option<usize>,
+    ) -> Result<Cursor> {
         if !crate::query::is_read(statement) {
             return Err(Error::new(ErrorKind::Sql, "cursor requires one read"));
         }
@@ -350,12 +400,13 @@ impl Snapshot {
         crate::params::preflight(statement, &bindings)?;
         let output = match self.point_select(statement, &bindings)? {
             Some(output) => output,
-            None => disk_query::relation(
+            None => disk_query::relation_prefix(
                 self,
                 statement,
                 &bindings,
                 self.options.query_limits,
                 self.spill,
+                prefix,
             )?,
         };
         Ok(Cursor {

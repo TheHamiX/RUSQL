@@ -46,6 +46,10 @@ enum Input {
 }
 
 const HELP: &str = "rusql DATABASE [-e SQL | -f FILE] [--atomic] [--checkpoint]
+rusql --agent DATABASE [--table NAME] [--max-rows N] [--max-bytes N]
+      [--max-steps N] [--timeout-ms N]
+--agent accepts newline-delimited JSON on stdin. It opens an existing
+read-only database. Repeat --table to restrict reads to named base tables.
 SQL executes from disk pages with bounded caches and work files.
 Use a terminal for interactive SQL or pipe a script to stdin.
 --interactive forces prompts on stderr. --batch disables prompts.
@@ -80,9 +84,45 @@ const DOT_HELP: &str = ".databases              List databases and their files
 .separator TEXT         Set the column separator
 .tables [PATTERN]       List table and view names";
 
+fn agent(mut args: impl Iterator<Item = String>) -> Result<(), String> {
+    let path = args.next().ok_or("--agent requires a database path")?;
+    if path == "--help" || path == "-h" {
+        println!("{HELP}");
+        return Ok(());
+    }
+    let mut policy = rusql::agent::Policy::default();
+    let mut seen = std::collections::HashSet::new();
+    while let Some(flag) = args.next() {
+        if flag != "--table" && !seen.insert(flag.clone()) {
+            return Err(format!("duplicate flag: {flag}"));
+        }
+        let value = args.next().ok_or_else(|| format!("{flag} needs a value"))?;
+        let invalid = || format!("invalid value for {flag}");
+        match flag.as_str() {
+            "--table" => policy.tables.push(value),
+            "--max-rows" => policy.max_rows = value.parse().map_err(|_| invalid())?,
+            "--max-bytes" => policy.max_result_bytes = value.parse().map_err(|_| invalid())?,
+            "--max-steps" => policy.max_steps = value.parse().map_err(|_| invalid())?,
+            "--timeout-ms" => {
+                policy.timeout =
+                    std::time::Duration::from_millis(value.parse().map_err(|_| invalid())?)
+            }
+            _ => return Err(format!("unknown agent option: {flag}")),
+        }
+    }
+    let mut session = rusql::agent::Session::open(&path, policy).map_err(|e| e.to_string())?;
+    session
+        .serve(io::stdin().lock(), io::stdout().lock())
+        .map_err(|e| e.to_string())
+}
+
 pub fn run() -> Result<(), String> {
     let mut args = Args::default();
     let mut words = std::env::args().skip(1).peekable();
+    if words.peek().is_some_and(|arg| arg == "--agent") {
+        words.next();
+        return agent(words);
+    }
     if words.peek().is_some_and(|arg| arg == "--disk") {
         words.next();
     }

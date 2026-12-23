@@ -490,6 +490,19 @@ pub(crate) fn relation(
     limits: QueryLimits,
     config: Config,
 ) -> Result<Output> {
+    relation_prefix(source, statement, bindings, limits, config, None)
+}
+
+/// Only the outer result may be shortened. All inner sources, compound
+/// operands and aggregate inputs must retain their full SQL semantics.
+pub(crate) fn relation_prefix(
+    source: &dyn DiskRead,
+    statement: &Statement,
+    bindings: &Bindings<'_>,
+    limits: QueryLimits,
+    config: Config,
+    prefix: Option<usize>,
+) -> Result<Output> {
     if !crate::query::is_read(statement) {
         return Err(Error::new("disk query requires a read statement"));
     }
@@ -512,7 +525,7 @@ pub(crate) fn relation(
     };
     crate::query::with_catalog(source.catalog(), &disk, limits, |bound| {
         crate::query::schema(statement, bound)?;
-        run(&context, statement, bound)
+        run_prefix(&context, statement, bound, prefix)
     })
 }
 pub(crate) fn execute(
@@ -931,9 +944,17 @@ fn relation_difference(
     out.finish()
 }
 fn run(context: &Context<'_>, statement: &Statement, bindings: &Bindings<'_>) -> Result<Output> {
+    run_prefix(context, statement, bindings, None)
+}
+fn run_prefix(
+    context: &Context<'_>,
+    statement: &Statement,
+    bindings: &Bindings<'_>,
+    prefix: Option<usize>,
+) -> Result<Output> {
     bindings.step(1)?;
     match statement {
-        Statement::Select(select) => select_rows(context, select, bindings),
+        Statement::Select(select) => select_rows(context, select, bindings, prefix),
         Statement::CompoundSelect(select) => compound(context, select, bindings),
         Statement::Values {
             rows,
@@ -1008,7 +1029,7 @@ fn run(context: &Context<'_>, statement: &Statement, bindings: &Bindings<'_>) ->
         Statement::With { ctes, body } | Statement::WithRecursive { ctes, body } => {
             let recursive = matches!(statement, Statement::WithRecursive { .. });
             with_ctes(context, ctes, recursive, bindings, |child, bound| {
-                run(child, body, bound)
+                run_prefix(child, body, bound, prefix)
             })
         }
         _ => Err(Error::new("disk query requires a read statement")),
@@ -1854,7 +1875,12 @@ fn leaf_count(
     ))
 }
 
-fn select_rows(context: &Context<'_>, select: &Select, bindings: &Bindings<'_>) -> Result<Output> {
+fn select_rows(
+    context: &Context<'_>,
+    select: &Select,
+    bindings: &Bindings<'_>,
+    prefix: Option<usize>,
+) -> Result<Output> {
     let mut plan = crate::exec::plan_select(context.source.catalog(), select, bindings)?;
     if plan.projections.len() == 1
         && matches!(plan.projections[0].expr.as_ref(),Expr::Function{name,args,distinct:false,filter:None} if name.eq_ignore_ascii_case("count") && matches!(args.as_slice(),[Expr::Star]))
@@ -1868,7 +1894,7 @@ fn select_rows(context: &Context<'_>, select: &Select, bindings: &Bindings<'_>) 
             });
         }
     }
-    if let Some(rows) = streaming::simple(context, select, &plan, bindings)? {
+    if let Some(rows) = streaming::simple(context, select, &plan, bindings, prefix)? {
         return Ok(Output {
             columns: plan.names,
             rows,
@@ -2142,7 +2168,7 @@ fn compound(
     let mut rows = empty(context.config, bindings)?;
     let mut columns = Vec::new();
     for (index, operand) in query.operands.iter().enumerate() {
-        let branch = select_rows(context, operand, bindings)?;
+        let branch = select_rows(context, operand, bindings, None)?;
         if index == 0 {
             columns = branch.columns;
         }

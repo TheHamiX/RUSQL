@@ -37,6 +37,7 @@ jobs:
         name: Check interactive input and compare disk queries with SQLite
         run: |
           cargo build --bin rusql
+          python3 -B tests/agent_protocol.py
           python3 -B tests/interactive_shell.py
           python3 -B tests/sqlite_parity.py
       - run: cargo run --example prepared

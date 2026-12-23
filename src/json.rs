@@ -49,8 +49,8 @@ pub(crate) fn is_json_function(name: &str) -> bool {
 
 const MAX_DEPTH: usize = 1000;
 
-#[derive(Debug, PartialEq)]
-enum Json {
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Json {
     Null,
     Bool(bool),
     Int(i64),
@@ -469,7 +469,7 @@ impl<'a> Parser<'a> {
 
     // An explicit stack keeps the documented depth independent of the
     // platform's thread stack. Count empty containers toward the limit too.
-    fn parse_value(&mut self) -> std::result::Result<Json, ParseError> {
+    fn parse_value(&mut self, max_depth: usize) -> std::result::Result<Json, ParseError> {
         enum Frame {
             Array(Vec<Json>),
             Object(Vec<(String, Json)>, String),
@@ -478,7 +478,7 @@ impl<'a> Parser<'a> {
         loop {
             self.skip_ws()?;
             let mut value = if let Some(open @ ('[' | '{')) = self.peek() {
-                if stack.len() >= MAX_DEPTH {
+                if stack.len() >= max_depth {
                     return self.error();
                 }
                 self.bump();
@@ -564,8 +564,17 @@ fn identifier_continue(ch: char) -> bool {
 }
 
 fn parse_json_text(input: &str, json5: bool) -> std::result::Result<Json, ParseError> {
+    parse_text(input, json5, MAX_DEPTH)
+}
+
+/// Protocol messages have a much smaller depth ceiling than SQL documents.
+pub(crate) fn parse_message(input: &str) -> Option<Json> {
+    parse_text(input, false, 32).ok()
+}
+
+fn parse_text(input: &str, json5: bool, max_depth: usize) -> std::result::Result<Json, ParseError> {
     let mut parser = Parser::new(input, json5);
-    let value = parser.parse_value()?;
+    let value = parser.parse_value(max_depth)?;
     parser.skip_ws()?;
     if parser.pos != input.len() {
         return parser.error();
@@ -714,7 +723,7 @@ fn check_depth(mut node: &Json, parents: usize) -> Result<()> {
     }
 }
 
-fn render_compact(json: &Json) -> String {
+pub(crate) fn render_compact(json: &Json) -> String {
     let mut out = String::new();
     write_compact(json, &mut out);
     out

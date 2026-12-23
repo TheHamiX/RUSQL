@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, HashSet};
 #[path = "foreign_key.rs"]
 pub(crate) mod foreign;
 
-fn inner(mut constraint: &TableConstraint) -> &TableConstraint {
+pub(crate) fn inner(mut constraint: &TableConstraint) -> &TableConstraint {
     while let TableConstraint::Named {
         constraint: nested, ..
     } = constraint
