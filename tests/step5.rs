@@ -286,9 +286,33 @@ fn sqlite_utf16_empty_wal_and_unsupported_files() {
     let message = import_error(&stale, dir.join("stale.disk"));
     assert!(message.contains("sidecar"), "{message}");
 
-    // WITHOUT ROWID tables use index b-trees and are rejected clearly.
-    let message = import_error(&source("without_rowid.sqlite", &dir), dir.join("wr.disk"));
-    assert!(message.contains("WITHOUT ROWID"), "{message}");
+    // WITHOUT ROWID source records become writable, constrained rows.
+    let wr = source("without_rowid.sqlite", &dir);
+    let bytes = std::fs::read(&wr).unwrap();
+    let dest = dir.join("wr.disk");
+    let mut db = Database::import(&wr, &dest).unwrap();
+    assert_eq!(
+        disk_rows(&db, "SELECT k,v FROM kv"),
+        vec![vec![t("a"), t("b")]]
+    );
+    assert!(db.execute_sql("INSERT INTO kv VALUES('a','c')").is_err());
+    db.execute_sql("INSERT INTO kv VALUES('c','d')").unwrap();
+    drop(db);
+    let db = Database::open(&dest).unwrap();
+    assert_eq!(
+        disk_rows(&db, "SELECT k,v FROM kv ORDER BY k"),
+        vec![vec![t("a"), t("b")], vec![t("c"), t("d")]]
+    );
+    drop(db);
+    assert_eq!(std::fs::read(&wr).unwrap(), bytes);
+    // A schema marked WITHOUT ROWID cannot point to a rowid leaf.
+    let page_size = u16::from_be_bytes([bytes[16], bytes[17]]) as usize;
+    let mut bad = bytes;
+    assert_eq!(bad[page_size], 0x0a);
+    bad[page_size] = 0x0d;
+    std::fs::write(&wr, &bad).unwrap();
+    let message = import_error(&wr, dir.join("forged-wr.disk"));
+    assert!(message.contains("b-tree"), "{message}");
 
     // A truncated or forged header fails cleanly.
     let junk = dir.join("junk.sqlite");

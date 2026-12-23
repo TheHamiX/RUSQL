@@ -138,6 +138,63 @@ def binary_json(binary, path, sqlite, rng):
     print(f"SQLite {sqlite3.sqlite_version}, {len(cases)} JSONB values matched in both directions")
 
 
+def import_sqlite(binary, folder):
+    # With 512-byte pages many rows are on interior pages and many payloads
+    # cross the index b-tree's much smaller overflow threshold.
+    for page, encoding in [(512, 'UTF-8'), (1024, 'UTF-16be'), (4096, 'UTF-16le'), (65536, 'UTF-8')]:
+        source = folder / f"source-{page}.sqlite"
+        dest = folder / f"copy-{page}.db"
+        sqlite = sqlite3.connect(source)
+        strict = ", STRICT" if sqlite3.sqlite_version_info >= (3, 37) else ""
+        sqlite.executescript(f"""
+            PRAGMA page_size={page}; PRAGMA encoding='{encoding}'; PRAGMA user_version=-7000;
+            CREATE TABLE items(payload BLOB, part INTEGER, note TEXT, code TEXT COLLATE NOCASE,
+                               CONSTRAINT key_pair PRIMARY KEY(code DESC, part ASC)) WITHOUT ROWID{strict};
+            CREATE TABLE singles(note TEXT, k INTEGER PRIMARY KEY DESC) WITHOUT ROWID;
+            CREATE TABLE empty(k TEXT PRIMARY KEY) WITHOUT ROWID;
+            CREATE TABLE normal(k INTEGER PRIMARY KEY, v TEXT);
+            INSERT INTO normal VALUES(-101, 'rowid');
+            INSERT INTO singles VALUES('low', -9223372036854775808),('high',9223372036854775807), ('zero', 0);
+        """)
+        rows = [(bytes([i % 256]) * (3100 if i % 31 == 0 else i % 153), i % 19,
+                 'تهران 🌊' + str(i), f'Code{i // 19:03d}') for i in range(521)]
+        sqlite.executemany('INSERT INTO items VALUES(?,?,?,?)', rows)
+        sqlite.executescript("""
+            ALTER TABLE items ADD COLUMN extra TEXT DEFAULT 'old';
+            UPDATE items SET extra = 'new' WHERE part = 1;
+            CREATE INDEX secondary ON items(part DESC, note ASC);
+            CREATE VIEW selected AS SELECT part, code FROM items WHERE part=3;
+        """)
+        sqlite.close()
+        original = source.read_bytes()
+        result = subprocess.run([binary, str(dest), '--import', str(source)],
+                                text=True, capture_output=True, check=False)
+        if result.returncode:
+            raise AssertionError(result.stderr or result.stdout)
+        assert source.read_bytes() == original
+        sqlite = sqlite3.connect(f'{source.as_uri()}?mode=ro', uri=True)
+        verify(binary, dest, sqlite, [
+            'PRAGMA user_version', 'SELECT * FROM normal', 'SELECT * FROM singles ORDER BY k',
+            'SELECT hex(payload),part,note,code,extra FROM items ORDER BY code,part',
+            "SELECT note FROM items WHERE code='code010' AND part=2",
+            'SELECT count(*) FROM empty', 'SELECT * FROM selected ORDER BY code',
+            'PRAGMA integrity_check',
+        ])
+        sqlite.close()
+
+    # A database containing only a version header has no text encoding yet.
+    source = folder / 'version.sqlite'
+    dest = folder / 'version.db'
+    sqlite = sqlite3.connect(source)
+    sqlite.execute('PRAGMA user_version=2147483647')
+    sqlite.close()
+    result = subprocess.run([binary, str(dest), '--import', str(source)],
+                            text=True, capture_output=True, check=False)
+    if result.returncode:
+        raise AssertionError(result.stderr or result.stdout)
+    assert run(binary, dest, 'PRAGMA user_version;') == [['2147483647']]
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("binary", nargs="?", default="target/debug/rusql")
@@ -162,6 +219,7 @@ def main():
         verify(args.binary, path, sqlite, windows())
         verify(args.binary, path, sqlite, aggregates())
         binary_json(args.binary, path, sqlite, rng)
+        import_sqlite(args.binary, pathlib.Path(temp))
     sqlite.close()
 
 

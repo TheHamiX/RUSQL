@@ -14,14 +14,7 @@ pub fn parse_statements(sql: &str) -> Result<Vec<Statement>> {
 
 /// Parse one standalone expression, used for persisted expression indexes.
 pub(crate) fn parse_expression(sql: &str) -> Result<Expr> {
-    let tokens = tokenize(sql)?;
-    let mut p = Parser {
-        tokens,
-        pos: 0,
-        nesting: 0,
-        derived: Vec::new(),
-        parameters: Default::default(),
-    };
+    let mut p = Parser::new(sql)?;
     let expr = p.nested(|parser| parser.parse_expr())?;
     if !p.at_end() {
         return Err(Error::new(format!(
@@ -35,14 +28,7 @@ pub(crate) fn parse_expression(sql: &str) -> Result<Expr> {
 pub(crate) fn parse_with_metadata(
     sql: &str,
 ) -> Result<Vec<(Statement, crate::params::ParameterMetadata)>> {
-    let tokens = tokenize(sql)?;
-    let mut p = Parser {
-        tokens,
-        pos: 0,
-        nesting: 0,
-        derived: Vec::new(),
-        parameters: Default::default(),
-    };
+    let mut p = Parser::new(sql)?;
     let mut out = Vec::new();
     loop {
         while p.match_symbol(Sym::Semicolon) {}
@@ -61,7 +47,47 @@ pub(crate) fn parse_with_metadata(
     Ok(out)
 }
 
+/// SQLite stores table options and index directions in sqlite_schema.
+/// Import translates a single definition into ordinary RUSQL DDL. These
+/// physical options do not change how native CREATE statements are parsed.
+pub(crate) fn parse_sqlite_definition(sql: &str) -> Result<(Statement, bool)> {
+    let mut p = Parser::new(sql)?;
+    p.sqlite_schema = true;
+    let statement = p.parse_statement()?;
+    let mut without_rowid = false;
+    if matches!(
+        statement,
+        Statement::CreateTable { .. } | Statement::CreateConstrainedTable { .. }
+    ) {
+        let mut strict = false;
+        loop {
+            if !without_rowid && p.match_word("without") {
+                p.expect_word("rowid")?;
+                without_rowid = true;
+            } else if !strict && p.match_word("strict") {
+                strict = true;
+            } else if strict || without_rowid {
+                return Err(Error::new("invalid SQLite table option"));
+            } else {
+                break;
+            }
+            if !p.match_symbol(Sym::Comma) {
+                break;
+            }
+        }
+    }
+    p.match_symbol(Sym::Semicolon);
+    if !p.at_end() {
+        return Err(Error::new(format!(
+            "unexpected {} after SQLite definition",
+            describe(p.peek())
+        )));
+    }
+    Ok((statement, without_rowid))
+}
+
 struct Parser {
+    sqlite_schema: bool,
     tokens: Vec<Token>,
     pos: usize,
     nesting: usize,
@@ -70,6 +96,23 @@ struct Parser {
 }
 
 impl Parser {
+    fn new(sql: &str) -> Result<Self> {
+        Ok(Self {
+            sqlite_schema: false,
+            tokens: tokenize(sql)?,
+            pos: 0,
+            nesting: 0,
+            derived: Vec::new(),
+            parameters: Default::default(),
+        })
+    }
+
+    fn sqlite_key_direction(&mut self) {
+        if self.sqlite_schema && !self.match_word("asc") {
+            self.match_word("desc");
+        }
+    }
+
     fn peek(&self) -> &Token {
         let last = self.tokens.len().saturating_sub(1);
         &self.tokens[self.pos.min(last)]
@@ -442,6 +485,7 @@ impl Parser {
                 columns.push(name.clone());
             }
             keys.push(expr);
+            self.sqlite_key_direction();
             if !self.match_symbol(Sym::Comma) {
                 break;
             }
@@ -544,11 +588,17 @@ impl Parser {
             .any(|word| self.peek_word(word))
     }
 
-    fn parse_constraint_columns(&mut self) -> Result<Vec<String>> {
+    fn parse_constraint_columns(&mut self, key: bool) -> Result<Vec<String>> {
         self.expect_symbol(Sym::LParen)?;
-        let mut columns = vec![self.parse_ident()?];
-        while self.match_symbol(Sym::Comma) {
+        let mut columns = Vec::new();
+        loop {
             columns.push(self.parse_ident()?);
+            if key {
+                self.sqlite_key_direction();
+            }
+            if !self.match_symbol(Sym::Comma) {
+                break;
+            }
         }
         self.expect_symbol(Sym::RParen)?;
         Ok(columns)
@@ -557,7 +607,7 @@ impl Parser {
     fn parse_reference(&mut self, columns: Vec<String>) -> Result<TableConstraint> {
         let referenced_table = self.parse_ident()?;
         let referenced_columns = if matches!(self.peek(), Token::Symbol(Sym::LParen)) {
-            self.parse_constraint_columns()?
+            self.parse_constraint_columns(false)?
         } else {
             Vec::new()
         };
@@ -614,11 +664,11 @@ impl Parser {
         let constraint = if self.match_word("primary") {
             self.expect_word("key")?;
             TableConstraint::PrimaryKey {
-                columns: self.parse_constraint_columns()?,
+                columns: self.parse_constraint_columns(true)?,
             }
         } else if self.match_word("unique") {
             TableConstraint::Unique {
-                columns: self.parse_constraint_columns()?,
+                columns: self.parse_constraint_columns(true)?,
             }
         } else if self.match_word("check") {
             self.expect_symbol(Sym::LParen)?;
@@ -628,7 +678,7 @@ impl Parser {
         } else {
             self.expect_word("foreign")?;
             self.expect_word("key")?;
-            let columns = self.parse_constraint_columns()?;
+            let columns = self.parse_constraint_columns(false)?;
             self.expect_word("references")?;
             self.parse_reference(columns)?
         };
@@ -671,6 +721,7 @@ impl Parser {
                 Some(self.parse_reference(vec![def.name.clone()])?)
             } else if self.match_word("primary") {
                 self.expect_word("key")?;
+                self.sqlite_key_direction();
                 if name.is_some() {
                     Some(TableConstraint::PrimaryKey {
                         columns: vec![def.name.clone()],

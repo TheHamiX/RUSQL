@@ -302,17 +302,24 @@ cannot sync a directory, so file flushes and NTFS metadata journaling provide
 the ordering fallback; the same paths are exercised on Linux, macOS and Windows
 by the test matrix.
 
-SQLite import is read-only and independently implemented from the published
-SQLite file format. It reads rowid table B-trees, overflow chains and record
-serial types for UTF-8, UTF-16le and UTF-16be databases, then replays table,
-index, view and trigger definitions and streams rows into one validated
-transaction with bounded RAM. `INTEGER PRIMARY KEY` values come from the hidden
-rowid and `sqlite_sequence` restores AUTOINCREMENT counters. SQLite's dynamic
-typing is coerced to the declared RUSQL column type; values that cannot be
-coerced fail the import. WITHOUT ROWID and virtual tables, pending `-wal` or
-`-journal` sidecars, and schema SQL that uses SQLite-only syntax are rejected
-with a clear error. The SQLite file is never modified and RUSQL never writes
-the SQLite format.
+### SQLite import
+
+`Database::import` and `--import` read SQLite 3 files without modifying them.
+The reader walks rowid tables and `WITHOUT ROWID` index B-trees, including
+interior records and overflow payloads. It decodes UTF-8, UTF-16le and UTF-16be
+records and streams them into a single validated transaction. For a composite
+primary key, the importer maps the stored key-first fields back to declared
+column order and fills missing trailing fields with ALTER TABLE defaults.
+It restores `user_version` and `sqlite_sequence` counters. Compatible indexes,
+views and triggers are rebuilt after loading rows.
+
+The destination uses native RUSQL rows and indexes. `WITHOUT ROWID`, key sort
+directions and `STRICT` are source layout or type options. The importer
+preserves key columns, uniqueness and required values, and applies RUSQL's
+normal type coercion and row identity rules in the destination. Query with
+`ORDER BY` when order matters. Incompatible values, unsupported types or
+schema syntax, virtual tables and nonempty `-wal` or `-journal` sidecars
+fail the import. RUSQL does not write SQLite files.
 
 ## Memory and operational bounds
 

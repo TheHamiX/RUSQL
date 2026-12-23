@@ -1,7 +1,7 @@
 //! Read-only import of SQLite 3 database files into a fresh disk database.
 //!
 //! The reader parses the public SQLite file format directly (no dependency):
-//! table B-trees, overflow chains, varints and record serial types for UTF-8
+//! rowid and WITHOUT ROWID B-trees, overflow chains and records for UTF-8
 //! and UTF-16 databases. Schema statements from `sqlite_schema` are replayed
 //! through the normal SQL parser and rows stream into `bulk_insert`, so the
 //! import stays bounded and ends in one validated transaction.
@@ -37,6 +37,7 @@ pub(crate) struct SqliteFile {
     page_size: usize,
     usable: usize,
     encoding: u32,
+    user_version: i32,
     pages: u32,
     max_payload: usize,
 }
@@ -97,7 +98,9 @@ impl SqliteFile {
             return Err(corrupt("unsupported SQLite file format version"));
         }
         let encoding = be_u32(&header[56..60]);
-        if !matches!(encoding, 1..=3) {
+        // A version-only database can have no schema format or encoding
+        // yet. No textual record can be decoded until these are assigned.
+        if !(matches!(encoding, 1..=3) || encoding == 0 && be_u32(&header[44..48]) == 0) {
             return Err(corrupt("unsupported SQLite text encoding"));
         }
         let usable = page_size - reserved;
@@ -111,6 +114,7 @@ impl SqliteFile {
             page_size,
             usable,
             encoding,
+            user_version: be_u32(&header[60..64]) as i32,
             pages,
             max_payload: options.pager_options.max_value_bytes,
         })
@@ -131,23 +135,23 @@ impl SqliteFile {
         Ok(page)
     }
 
-    fn tree_header(&self, page: &[u8], number: u32) -> Result<TreeHeader> {
+    fn tree_header(&self, page: &[u8], number: u32, tree: Tree) -> Result<TreeHeader> {
         let base = if number == 1 { 100 } else { 0 };
         if base + 8 > self.usable || page.len() != self.page_size {
             return Err(corrupt("invalid page layout"));
         }
         let kind = page[base];
         let cells = be_u16(&page[base + 3..base + 5]) as usize;
-        let header_len = match kind {
-            0x05 => 12,
-            0x0d => 8,
-            0x02 | 0x0a => {
+        let interior = match (tree, kind) {
+            (Tree::Rowid, 0x05) | (Tree::WithoutRowid, 0x02) => true,
+            (Tree::Rowid, 0x0d) | (Tree::WithoutRowid, 0x0a) => false,
+            _ => {
                 return Err(corrupt(format!(
-                    "page {number} is an index b-tree (WITHOUT ROWID tables are not supported)"
+                    "page {number} has the wrong b-tree kind for {tree:?}"
                 )))
             }
-            _ => return Err(corrupt(format!("page {number} has unknown b-tree kind"))),
         };
+        let header_len = if interior { 12 } else { 8 };
         if base + header_len > self.usable {
             return Err(corrupt("b-tree header exceeds page"));
         }
@@ -171,23 +175,16 @@ impl SqliteFile {
             }
             offsets.push(offset);
         }
-        let rightmost = if kind == 0x05 {
-            be_u32(&page[base + 8..base + 12])
+        let rightmost = if interior {
+            let child = be_u32(&page[base + 8..base + 12]);
+            if child == 0 {
+                return Err(corrupt("interior page has no rightmost child"));
+            }
+            Some(child)
         } else {
-            0
+            None
         };
-        Ok(TreeHeader {
-            kind,
-            offsets,
-            rightmost,
-        })
-    }
-
-    fn check_table_root(&self, page: u32) -> Result<()> {
-        let bytes = self.page(page)?;
-        // tree_header rejects index b-trees with a WITHOUT ROWID message.
-        self.tree_header(&bytes, page)?;
-        Ok(())
+        Ok(TreeHeader { offsets, rightmost })
     }
 
     fn varint(bytes: &[u8], at: usize, end: usize) -> Result<(u64, usize)> {
@@ -208,12 +205,18 @@ impl SqliteFile {
         Err(corrupt("invalid varint"))
     }
 
-    fn leaf_cell(&self, page: &[u8], offset: usize) -> Result<(i64, Vec<u8>)> {
-        let mut at = offset;
-        let (total, next) = Self::varint(page, at, self.usable)?;
-        at = next;
-        let (rowid, next) = Self::varint(page, at, self.usable)?;
-        at = next;
+    /// Index leaf and interior cells both carry complete records. The caller
+    /// skips the interior left-child pointer. Only rowid leaves have an extra
+    /// varint and the larger table-leaf limit on local payload bytes.
+    fn record_cell(&self, page: &[u8], offset: usize, tree: Tree) -> Result<Record> {
+        let (total, mut at) = Self::varint(page, offset, self.usable)?;
+        let rowid = if tree == Tree::Rowid {
+            let (id, next) = Self::varint(page, at, self.usable)?;
+            at = next;
+            Some(id as i64)
+        } else {
+            None
+        };
         let total = usize::try_from(total).map_err(|_| corrupt("record size overflow"))?;
         if total > self.max_payload {
             return Err(corrupt(
@@ -221,16 +224,19 @@ impl SqliteFile {
             ));
         }
         let usable = self.usable;
-        let x = usable as i64 - 35;
-        let m = ((usable as i64 - 12) * 32 / 255) - 23;
-        let local = if total as i64 <= x {
+        let maximum = match tree {
+            Tree::Rowid => usable - 35,
+            Tree::WithoutRowid => ((usable - 12) * 64 / 255) - 23,
+        };
+        let local = if total <= maximum {
             total
         } else {
-            let k = m + ((total as i64 - m) % (usable as i64 - 4));
-            if k <= x {
-                k as usize
+            let minimum = ((usable - 12) * 32 / 255) - 23;
+            let candidate = minimum + (total - minimum) % (usable - 4);
+            if candidate <= maximum {
+                candidate
             } else {
-                m as usize
+                minimum
             }
         };
         let overflow = total > local;
@@ -263,7 +269,7 @@ impl SqliteFile {
                 return Err(corrupt("overflow chain continues past record payload"));
             }
         }
-        Ok((rowid as i64, payload))
+        Ok((rowid, payload))
     }
 
     #[allow(clippy::manual_is_multiple_of, clippy::chunks_exact_to_as_chunks)]
@@ -292,7 +298,7 @@ impl SqliteFile {
         }
     }
 
-    fn decode_record(&self, payload: &[u8]) -> Result<Vec<Value>> {
+    fn decode_record(&self, payload: &[u8], max_fields: usize) -> Result<Vec<Value>> {
         let (header_size, mut at) = Self::varint(payload, 0, payload.len())?;
         let header_size =
             usize::try_from(header_size).map_err(|_| corrupt("record header overflow"))?;
@@ -304,7 +310,7 @@ impl SqliteFile {
             let (serial, next) = Self::varint(payload, at, header_size)?;
             at = next;
             serials.push(serial);
-            if serials.len() > payload.len() {
+            if serials.len() > max_fields {
                 return Err(corrupt("too many record fields"));
             }
         }
@@ -372,127 +378,104 @@ impl SqliteFile {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tree {
+    Rowid,
+    WithoutRowid,
+}
+
+type Record = (Option<i64>, Vec<u8>);
+
 struct TreeHeader {
-    kind: u8,
     offsets: Vec<usize>,
-    rightmost: u32,
+    rightmost: Option<u32>,
 }
 
 struct Frame {
     page: Vec<u8>,
-    cells: Vec<usize>,
-    next: usize,
-    rightmost: u32,
-}
-
-struct Leaf {
-    page: Vec<u8>,
-    cells: Vec<usize>,
+    header: TreeHeader,
     next: usize,
 }
 
-/// Depth-first table b-tree cursor yielding `(rowid, payload)` in rowid order.
-pub(crate) struct Cursor<'a> {
+/// Each interior page visits child 0, key 0, child 1, key 1, ... and the
+/// rightmost child. Only index keys represent rows. Rowid separators do not.
+struct Cursor<'a> {
     file: &'a SqliteFile,
+    tree: Tree,
     stack: Vec<Frame>,
-    leaf: Option<Leaf>,
+    remaining_pages: u32,
 }
 
 impl<'a> Cursor<'a> {
-    pub(crate) fn new(file: &'a SqliteFile, root: u32) -> Result<Self> {
+    fn new(file: &'a SqliteFile, root: u32, tree: Tree) -> Result<Self> {
         let mut cursor = Self {
             file,
+            tree,
             stack: Vec::new(),
-            leaf: None,
+            remaining_pages: file.pages,
         };
-        cursor.descend(root)?;
+        cursor.push(root)?;
         Ok(cursor)
     }
-
-    fn child(page: &[u8], offset: usize) -> Result<u32> {
-        let bytes = page
-            .get(offset..offset + 4)
-            .ok_or_else(|| corrupt("interior cell outside page"))?;
-        Ok(be_u32(bytes))
-    }
-
-    fn descend(&mut self, mut page_no: u32) -> Result<()> {
-        loop {
-            if page_no == 0 {
-                return Err(corrupt("b-tree child page is zero"));
-            }
-            let page = self.file.page(page_no)?;
-            let header = self.file.tree_header(&page, page_no)?;
-            if header.kind == 0x0d {
-                self.leaf = Some(Leaf {
-                    page,
-                    cells: header.offsets,
-                    next: 0,
-                });
-                return Ok(());
-            }
-            let rightmost = header.rightmost;
-            if rightmost == 0 {
-                return Err(corrupt("interior page has no rightmost child"));
-            }
-            match header.offsets.first().copied() {
-                Some(offset) => {
-                    let child = Self::child(&page, offset)?;
-                    self.stack.push(Frame {
-                        page,
-                        cells: header.offsets,
-                        next: 1,
-                        rightmost,
-                    });
-                    if self.stack.len() > 64 {
-                        return Err(corrupt("b-tree depth exceeds 64"));
-                    }
-                    page_no = child;
-                }
-                None => page_no = rightmost,
-            }
+    fn push(&mut self, number: u32) -> Result<()> {
+        if self.stack.len() >= 64 {
+            return Err(corrupt("b-tree depth exceeds 64"));
         }
-    }
-
-    fn advance(&mut self) -> Result<()> {
-        while let Some(frame) = self.stack.last_mut() {
-            let child = if frame.next < frame.cells.len() {
-                let offset = frame.cells[frame.next];
-                frame.next += 1;
-                Self::child(&frame.page, offset)?
-            } else {
-                let rightmost = frame.rightmost;
-                self.stack.pop();
-                rightmost
-            };
-            self.descend(child)?;
-            if self.leaf.is_some() {
-                return Ok(());
-            }
-        }
+        self.remaining_pages = self
+            .remaining_pages
+            .checked_sub(1)
+            .ok_or_else(|| corrupt("b-tree visits more pages than the file contains"))?;
+        let page = self.file.page(number)?;
+        let header = self.file.tree_header(&page, number, self.tree)?;
+        self.stack.push(Frame {
+            page,
+            header,
+            next: 0,
+        });
         Ok(())
     }
-
-    pub(crate) fn next_row(&mut self) -> Result<Option<(i64, Vec<u8>)>> {
-        loop {
-            if let Some(leaf) = self.leaf.as_mut() {
-                if leaf.next < leaf.cells.len() {
-                    let offset = leaf.cells[leaf.next];
-                    leaf.next += 1;
-                    let row = self.file.leaf_cell(&leaf.page, offset)?;
-                    return Ok(Some(row));
+    fn next_row(&mut self) -> Result<Option<Record>> {
+        while let Some(frame) = self.stack.last_mut() {
+            let step = frame.next;
+            frame.next += 1;
+            let cells = &frame.header.offsets;
+            let offset = if let Some(rightmost) = frame.header.rightmost {
+                if step > 2 * cells.len() {
+                    self.stack.pop();
+                    continue;
                 }
-                self.leaf = None;
-            }
-            self.advance()?;
-            if self.leaf.is_none() {
-                return Ok(None);
-            }
+                if step == 2 * cells.len() {
+                    self.push(rightmost)?;
+                    continue;
+                }
+                let offset = cells[step / 2];
+                if step & 1 == 0 {
+                    let child = frame.page[..self.file.usable]
+                        .get(offset..offset + 4)
+                        .ok_or_else(|| corrupt("interior cell outside page"))?;
+                    let child = be_u32(child);
+                    self.push(child)?;
+                    continue;
+                }
+                if self.tree == Tree::Rowid {
+                    continue;
+                }
+                offset + 4
+            } else if let Some(&offset) = cells.get(step) {
+                offset
+            } else {
+                self.stack.pop();
+                continue;
+            };
+            return self
+                .file
+                .record_cell(&frame.page, offset, self.tree)
+                .map(Some);
         }
+        Ok(None)
     }
 }
 
-#[derive(Clone)]
 struct SchemaEntry {
     kind: String,
     name: String,
@@ -502,17 +485,50 @@ struct SchemaEntry {
 
 struct TableImport {
     entry: SchemaEntry,
+    tree: Tree,
+    // Map each record field to its column in the declared schema.
+    order: Vec<usize>,
+    key_len: usize,
     rowid_alias: Option<usize>,
     autoincrement: bool,
 }
 
-fn parse_schema_sql(sql: &str, what: &str) -> Result<Vec<Statement>> {
-    crate::parser::parse_statements(sql).map_err(|e| {
+fn parse_schema_sql(entry: &SchemaEntry) -> Result<(Statement, bool)> {
+    let (statement, without_rowid) = crate::parser::parse_sqlite_definition(
+        entry.sql.as_deref().unwrap_or_default(),
+    )
+    .map_err(|e| {
         Error::new(
             ErrorKind::Sql,
-            format!("SQLite {what} uses unsupported SQL: {}", e.message),
+            format!(
+                "SQLite {} '{}' uses unsupported SQL: {}",
+                entry.kind, entry.name, e.message
+            ),
         )
-    })
+    })?;
+    let (kind, name) = match &statement {
+        Statement::CreateTable {
+            name,
+            temporary: false,
+            ..
+        }
+        | Statement::CreateConstrainedTable {
+            name,
+            temporary: false,
+            ..
+        } => ("table", name),
+        Statement::CreateView { name, .. } => ("view", name),
+        Statement::CreateTrigger { name, .. } => ("trigger", name),
+        Statement::CreateIndex { name, .. } => ("index", name),
+        _ => return Err(corrupt("unexpected statement in SQLite schema")),
+    };
+    if kind != entry.kind || !name.eq_ignore_ascii_case(&entry.name) {
+        return Err(corrupt(format!(
+            "SQLite {} '{}' has a mismatched definition",
+            entry.kind, entry.name
+        )));
+    }
+    Ok((statement, without_rowid))
 }
 
 fn primary_key_columns(
@@ -525,39 +541,28 @@ fn primary_key_columns(
         .filter(|(_, column)| column.primary_key)
         .map(|(index, _)| index)
         .collect();
-    let add = |names: &[String], keys: &mut Vec<usize>| {
-        for name in names {
-            if let Some(index) = columns
-                .iter()
-                .position(|column| column.name.eq_ignore_ascii_case(name))
-            {
-                if !keys.contains(&index) {
-                    keys.push(index);
+    for constraint in constraints {
+        if let TableConstraint::PrimaryKey { columns: names } = inner(constraint) {
+            for name in names {
+                if let Some(index) = columns
+                    .iter()
+                    .position(|c| c.name.eq_ignore_ascii_case(name))
+                {
+                    if !keys.contains(&index) {
+                        keys.push(index);
+                    }
                 }
             }
         }
-    };
-    fn visit(constraint: &TableConstraint, names: &mut dyn FnMut(&[String])) {
-        match constraint {
-            TableConstraint::PrimaryKey { columns } => names(columns),
-            TableConstraint::Named { constraint, .. } => visit(constraint, names),
-            _ => {}
-        }
-    }
-    for constraint in constraints {
-        let mut names = Vec::new();
-        visit(constraint, &mut |columns| {
-            names.extend(columns.iter().cloned())
-        });
-        add(&names, &mut keys);
     }
     keys
 }
 
-/// Locate a single-column INTEGER primary key, which SQLite stores as NULL in
-/// records and exposes through the hidden rowid.
-fn rowid_alias(statement: &Statement) -> Result<(Option<usize>, bool)> {
-    let (columns, constraints) = match statement {
+/// WITHOUT ROWID uses primary-key order followed by all remaining columns
+/// in declaration order. An INTEGER key is an actual field in this layout.
+fn table_layout(entry: SchemaEntry) -> Result<(TableImport, Statement)> {
+    let (mut statement, without_rowid) = parse_schema_sql(&entry)?;
+    let (columns, constraints) = match &mut statement {
         Statement::CreateTable { columns, .. } => (columns, &[][..]),
         Statement::CreateConstrainedTable {
             columns,
@@ -567,17 +572,34 @@ fn rowid_alias(statement: &Statement) -> Result<(Option<usize>, bool)> {
         _ => return Err(corrupt("schema entry is not a CREATE TABLE statement")),
     };
     let keys = primary_key_columns(columns, constraints);
-    let alias = if keys.len() == 1 && columns[keys[0]].data_type == DataType::Integer {
-        Some(keys[0])
-    } else {
-        None
-    };
     let autoincrement = columns.iter().any(|column| column.autoincrement);
-    Ok((alias, autoincrement))
+    let mut layout = TableImport {
+        entry,
+        tree: Tree::Rowid,
+        order: (0..columns.len()).collect(),
+        key_len: 0,
+        rowid_alias: None,
+        autoincrement,
+    };
+    if without_rowid {
+        if keys.is_empty() || autoincrement {
+            return Err(corrupt(
+                "WITHOUT ROWID requires a primary key without AUTOINCREMENT",
+            ));
+        }
+        for &i in &keys {
+            columns[i].not_null = true;
+        }
+        layout.tree = Tree::WithoutRowid;
+        layout.key_len = keys.len();
+        layout.order.retain(|i| !keys.contains(i));
+        layout.order.splice(..0, keys);
+    } else if keys.len() == 1 && columns[keys[0]].data_type == DataType::Integer {
+        layout.rowid_alias = Some(keys[0]);
+    }
+    Ok((layout, statement))
 }
 
-/// Import a SQLite 3 database source into the active migration transaction.
-/// Returns a nonzero sequence when anything was imported.
 pub(crate) fn import(path: &Path, db: &mut Database, options: &Options) -> Result<u64> {
     let reader = SqliteFile::open(path, options)?;
     let schema_limit = options.max_wal_payload_bytes;
@@ -586,9 +608,9 @@ pub(crate) fn import(path: &Path, db: &mut Database, options: &Options) -> Resul
     let mut sequence_root = None;
     let mut schema_bytes = 0usize;
     {
-        let mut cursor = Cursor::new(&reader, 1)?;
+        let mut cursor = Cursor::new(&reader, 1, Tree::Rowid)?;
         while let Some((_, payload)) = cursor.next_row()? {
-            let values = reader.decode_record(&payload)?;
+            let values = reader.decode_record(&payload, 5)?;
             if values.len() != 5 {
                 return Err(corrupt("unexpected sqlite_schema row width"));
             }
@@ -682,9 +704,9 @@ pub(crate) fn import(path: &Path, db: &mut Database, options: &Options) -> Resul
     // even after the largest rows are deleted.
     let mut sequences = BTreeMap::new();
     if let Some(root) = sequence_root {
-        let mut cursor = Cursor::new(&reader, root)?;
+        let mut cursor = Cursor::new(&reader, root, Tree::Rowid)?;
         while let Some((_, payload)) = cursor.next_row()? {
-            let values = reader.decode_record(&payload)?;
+            let values = reader.decode_record(&payload, 2)?;
             if values.len() == 2 {
                 if let (Value::Text(name), Value::Integer(seq)) = (&values[0], &values[1]) {
                     sequences.insert(name.to_ascii_lowercase(), *seq);
@@ -693,59 +715,23 @@ pub(crate) fn import(path: &Path, db: &mut Database, options: &Options) -> Resul
         }
     }
 
-    let table_entries: Vec<SchemaEntry> = entries
-        .iter()
-        .filter(|entry| entry.kind == "table")
-        .cloned()
-        .collect();
-    let mut tables: Vec<TableImport> = Vec::with_capacity(table_entries.len());
-    let mut pending = table_entries.clone();
+    let (mut pending, entries): (Vec<_>, Vec<_>) =
+        entries.into_iter().partition(|entry| entry.kind == "table");
+    let mut tables: Vec<TableImport> = Vec::with_capacity(pending.len());
     let mut last_error = None;
     while !pending.is_empty() {
         let mut next = Vec::new();
         let mut progress = false;
         for entry in pending {
-            reader.check_table_root(entry.root)?;
-            let sql = entry.sql.as_deref().unwrap_or_default();
-            let what = format!("table '{}'", entry.name);
-            let mut statements = parse_schema_sql(sql, &what)?;
-            if statements.len() != 1 {
-                return Err(corrupt(format!(
-                    "SQLite table '{}' has an unexpected statement count",
-                    entry.name
-                )));
-            }
-            let statement = statements.remove(0);
-            match &statement {
-                Statement::CreateTable { name, .. }
-                | Statement::CreateConstrainedTable { name, .. } => {
-                    if !name.eq_ignore_ascii_case(&entry.name) {
-                        return Err(corrupt(format!(
-                            "SQLite table '{}' definition names '{}'",
-                            entry.name, name
-                        )));
-                    }
-                }
-                _ => {
-                    return Err(corrupt(format!(
-                        "SQLite table '{}' is not a CREATE TABLE statement",
-                        entry.name
-                    )))
-                }
-            }
-            let (rowid_alias, autoincrement) = rowid_alias(&statement)?;
+            let (layout, statement) = table_layout(entry)?;
             match db.execute(&statement) {
                 Ok(_) => {
                     progress = true;
-                    tables.push(TableImport {
-                        entry,
-                        rowid_alias,
-                        autoincrement,
-                    });
+                    tables.push(layout);
                 }
                 Err(error) if error.message.contains("no such table") => {
                     last_error = Some(error);
-                    next.push(entry);
+                    next.push(layout.entry);
                 }
                 Err(error) => return Err(error),
             }
@@ -767,10 +753,10 @@ pub(crate) fn import(path: &Path, db: &mut Database, options: &Options) -> Resul
             .get_table(name)?
             .columns
             .clone();
-        let mut cursor = Cursor::new(&reader, table.entry.root)?;
+        let mut cursor = Cursor::new(&reader, table.entry.root, table.tree)?;
         let file = &reader;
         let alias = table.rowid_alias;
-        let row_columns = columns.clone();
+        let row_columns = columns;
         let max_id = std::rc::Rc::new(std::cell::Cell::new(i64::MIN));
         let seen_max = max_id.clone();
         let mut failed = false;
@@ -781,20 +767,24 @@ pub(crate) fn import(path: &Path, db: &mut Database, options: &Options) -> Resul
             match cursor.next_row() {
                 Ok(Some((rowid, payload))) => {
                     let result = (|| -> crate::Result<Row> {
-                        let values = file.decode_record(&payload).map_err(sql_error)?;
-                        if values.len() > row_columns.len() {
+                        let values = file
+                            .decode_record(&payload, row_columns.len())
+                            .map_err(sql_error)?;
+                        if values.len() < table.key_len {
                             return Err(sql_error(format!(
-                                "SQLite table '{name}' row has more values than columns"
+                                "SQLite table '{name}' has an invalid record width"
                             )));
                         }
                         let mut row = vec![Value::Null; row_columns.len()];
-                        for (index, column) in row_columns.iter().enumerate() {
-                            row[index] = match values.get(index) {
-                                Some(value) => value.clone(),
-                                None => column.default.clone().unwrap_or(Value::Null),
-                            };
+                        // Columns added with ALTER TABLE may be absent from
+                        // older records. Only the missing tail uses defaults.
+                        for &index in &table.order[values.len()..] {
+                            row[index] = row_columns[index].default.clone().unwrap_or(Value::Null);
                         }
-                        if let Some(alias) = alias {
+                        for (&index, value) in table.order.iter().zip(values) {
+                            row[index] = value;
+                        }
+                        if let (Some(alias), Some(rowid)) = (alias, rowid) {
                             if row[alias].is_null() {
                                 row[alias] = Value::Integer(rowid);
                             }
@@ -845,24 +835,26 @@ pub(crate) fn import(path: &Path, db: &mut Database, options: &Options) -> Resul
     for entry in entries.iter().filter(|entry| entry.kind == "trigger") {
         replay(entry, db)?;
     }
-    Ok(if entries.is_empty() { 0 } else { 1 })
+    let tx = db
+        .tx
+        .as_mut()
+        .ok_or_else(|| corrupt("missing migration transaction"))?;
+    tx.state.catalog.user_version = reader.user_version;
+    super::super::write_batch::sync_user_version(&tx.state.catalog, &mut tx.state.metadata);
+    Ok(u64::from(
+        !tables.is_empty() || !entries.is_empty() || reader.user_version != 0,
+    ))
 }
 
 fn replay(entry: &SchemaEntry, db: &mut Database) -> Result<()> {
-    let sql = entry.sql.as_deref().unwrap_or_default();
-    let what = format!("{} '{}'", entry.kind, entry.name);
-    for mut statement in parse_schema_sql(sql, &what)? {
-        if entry.kind == "view" {
-            // SQLite names a view column `name` for a qualified `t.name`
-            // projection; alias such projections so the imported view matches.
-            if let Statement::CreateView { columns, query, .. } = &mut statement {
-                if columns.is_empty() {
-                    unqualify_view_columns(query);
-                }
-            }
+    let (mut statement, _) = parse_schema_sql(entry)?;
+    // SQLite names a qualified projection t.name just name in a view.
+    if let Statement::CreateView { columns, query, .. } = &mut statement {
+        if columns.is_empty() {
+            unqualify_view_columns(query);
         }
-        db.execute(&statement)?;
     }
+    db.execute(&statement)?;
     Ok(())
 }
 

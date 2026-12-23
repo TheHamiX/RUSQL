@@ -235,6 +235,7 @@ fn sqlite_import_fuzz_target() {
         "utf16le.sqlite",
         "utf16be.sqlite",
         "overflow.sqlite",
+        "without_rowid.sqlite",
     ];
     let count = cases(12);
     for case in 0..count {
