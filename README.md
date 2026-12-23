@@ -415,11 +415,16 @@ Set `RUSQL_TEMP_DIR` to an existing trusted directory on a disk filesystem if th
 | --- | --- |
 | `v2/disk` | primary SQL API, schema-only state, private roots, DML and constraints |
 | `v2/disk_store` | durable root descriptors, lazy reopen, checkpoint and commit outcomes |
+| `v2/disk_point`, `v2/disk_insert`, `v2/disk_window`, `v2/disk_stream`, `v2/disk_script`, `v2/disk_validate`, `v2/disk_integrity` | batched inserts, point probes, spilling windows, streamed scripts and validation, tree and index integrity checks |
 | `storage/pager` | immutable pages, overflow values, cache and range cursors |
-| `v2/disk_query`, `v2/spill` | disk relations, joins, grouping, sorting and deduplication |
-| `v2/disk_migration`, `v2/disk_interchange` | streamed portable/format import, CSV and SQL |
+| `storage/packed`, `storage/pager/{batch,packed_nodes,search}` | packed page keys, batched page writes and page search |
+| `v2/disk_query`, `v2/spill`, `v2/spill_index` | disk relations, joins, grouping, sorting, deduplication and spilling index unions |
+| `v2/disk_migration`, `v2/disk_interchange`, `v2/disk_sqlite` | streamed portable/format import, CSV and SQL, SQLite 3 reading |
 | `lexer`, `parser`, `ast`, `statement`, `params` | bounded parsing and reusable bound syntax |
-| `eval`, `validate`, `schema`, `value` | shared SQL semantics and schema rules |
+| `eval`, `aggregate`, `window`, `validate`, `schema`, `value` | shared SQL semantics, aggregates, window frames and schema rules |
+| `json`, `jsonb`, `json_table` | JSON functions, JSONB interchange and table-valued JSON |
+| `foreign_key`, `constraints`, `conflict`, `index`, `stats`, `explain` | referential actions, constraints, conflict clauses, indexes and plan output |
+| `agent`, `agent/mcp` | scoped JSON lines and stdio MCP sessions, write previews and host approval |
 | `db`, `query`, resident v2 adapter | explicit reference engines and shared batch tools |
 
 ## Development

@@ -33,7 +33,7 @@ filtered dump/restore, triggers, embedded delimiters and legacy scripts.
 ## Packed storage and JSON interchange
 
 The earlier entries below record the behavior of the revisions they name.
-The following checks cover the engine branch through `75a8b06` on Linux.
+The following checks cover the pre-merge branch commits through `75a8b06` on Linux.
 
 - `cargo test --all-targets --no-fail-fast` passed 783 tests, with five
   opt-in tests or subprocess entry points excluded from the ordinary suite.
