@@ -31,6 +31,13 @@ impl Inspection<'_> {
 /// The catalog supplies descriptors only. Scans must retain their immutable
 /// statement snapshot, use stable row order, and decode rows incrementally.
 pub type RowScan<'a> = Box<dyn Iterator<Item = Result<(u64, Row)>> + 'a>;
+/// An index-only candidate stream and a lookup on the same pinned table.
+/// All probes for the table use the same stable identifier namespace.
+pub struct IndexHits<'a> {
+    pub ids: Box<dyn Iterator<Item = Result<u64>> + 'a>,
+    pub fetch: Box<dyn Fn(u64) -> Result<Row> + 'a>,
+}
+
 pub trait DiskRead {
     fn catalog(&self) -> &Catalog;
     fn scan(&self, table: &str) -> Result<RowScan<'_>>;
@@ -108,6 +115,18 @@ pub trait DiskRead {
     ) -> Result<Option<RowScan<'_>>> {
         Ok(None)
     }
+    /// Optional late materialization for OR and IN. The ordinal and normalized
+    /// prefix come from the current catalog. Bounds constrain the next key.
+    fn index_hits(
+        &self,
+        _table: &str,
+        _position: usize,
+        _key: &[Value],
+        _lower: Option<&(Value, bool)>,
+        _upper: Option<&(Value, bool)>,
+    ) -> Result<Option<IndexHits<'_>>> {
+        Ok(None)
+    }
     /// Optional covering range probe, built without reading table rows.
     #[allow(clippy::too_many_arguments)]
     fn covering_range_probe(
@@ -130,6 +149,8 @@ pub(crate) fn access_rows<'a>(
     source: &'a dyn DiskRead,
     table: &str,
     plan: &AccessPlan,
+    bindings: &Bindings<'_>,
+    config: Config,
 ) -> Result<RowScan<'a>> {
     match plan {
         AccessPlan::Scan => source.scan(table),
@@ -161,45 +182,86 @@ pub(crate) fn access_rows<'a>(
             None => source.scan(table),
         },
         AccessPlan::Union { branches } => {
-            let mut merged: BTreeMap<u64, Row> = BTreeMap::new();
-            for branch in branches {
-                let rows = match branch {
-                    AccessPlan::Probe {
-                        position,
-                        columns,
-                        key,
-                    } => match source.planned_probe(Some(*position), table, columns, key)? {
-                        Some(rows) => rows,
-                        None => return source.scan(table),
-                    },
+            // Keep only sorted row ids for native disk sources. Other DiskRead
+            // implementations may supply full rows; those also spill under the
+            // configured run budget instead of growing a result-sized map.
+            let mut fetch = None;
+            let mut merged = builder(config, bindings)?;
+            for (i, branch) in branches.iter().enumerate() {
+                let (position, key, lower, upper) = match branch {
+                    AccessPlan::Probe { position, key, .. } => (*position, key, None, None),
                     AccessPlan::Range {
                         position,
+                        key,
+                        lower,
+                        upper,
+                        ..
+                    } => (*position, key, lower.as_ref(), upper.as_ref()),
+                    _ => return source.scan(table),
+                };
+                if i == 0 || fetch.is_some() {
+                    if let Some(hits) = source.index_hits(table, position, key, lower, upper)? {
+                        fetch.get_or_insert(hits.fetch);
+                        for id in hits.ids {
+                            bindings.step(1)?;
+                            merged.push(&[ordinal(id?)])?;
+                        }
+                        continue;
+                    }
+                    if fetch.is_some() {
+                        return source.scan(table);
+                    }
+                }
+                let rows = match branch {
+                    AccessPlan::Probe { columns, .. } => {
+                        source.planned_probe(Some(position), table, columns, key)?
+                    }
+                    AccessPlan::Range {
+                        columns,
+                        range_column,
+                        ..
+                    } => source.planned_range_probe(
+                        Some(position),
+                        table,
                         columns,
                         key,
                         range_column,
                         lower,
                         upper,
-                    } => match source.planned_range_probe(
-                        Some(*position),
-                        table,
-                        columns,
-                        key,
-                        range_column,
-                        lower.as_ref(),
-                        upper.as_ref(),
-                    )? {
-                        Some(rows) => rows,
-                        None => return source.scan(table),
-                    },
-                    AccessPlan::Scan => return source.scan(table),
-                    AccessPlan::Union { .. } => access_rows(source, table, branch)?,
+                    )?,
+                    _ => unreachable!(),
                 };
-                for item in rows {
-                    let (rid, row) = item?;
-                    merged.insert(rid, row);
+                let Some(rows) = rows else {
+                    return source.scan(table);
+                };
+                for row in rows {
+                    bindings.step(1)?;
+                    let (id, mut row) = row?;
+                    row.insert(0, ordinal(id));
+                    merged.push(&row)?;
                 }
             }
-            Ok(Box::new(merged.into_iter().map(Ok::<_, Error>)))
+            let by_id = |a: &Row, b: &Row| a[0].cmp(&b[0]);
+            let ids = merged.finish()?.sort_by(by_id)?.dedup_sorted_by(by_id)?;
+            Ok(Box::new(ids.iter()?.map(move |item| {
+                let mut item = item?;
+                let Some(Value::Blob(bytes)) = item.first() else {
+                    return Err(Error::new("invalid index union identity"));
+                };
+                let id = u64::from_be_bytes(
+                    bytes
+                        .as_slice()
+                        .try_into()
+                        .map_err(|_| Error::new("invalid index union identity"))?,
+                );
+                let row = if let Some(fetch) = &fetch {
+                    fetch(id)?
+                } else {
+                    item.remove(0);
+                    item
+                };
+                Ok((id, row))
+            })))
         }
     }
 }
@@ -1079,7 +1141,13 @@ fn source(
                         .covering_probe(&from.name, columns, &required, key)?
                     {
                         Some(rows) => rows,
-                        None => access_rows(context.source, &from.name, &choice.plan)?,
+                        None => access_rows(
+                            context.source,
+                            &from.name,
+                            &choice.plan,
+                            bindings,
+                            context.config,
+                        )?,
                     }
                 }
                 AccessPlan::Range {
@@ -1100,13 +1168,31 @@ fn source(
                         upper.as_ref(),
                     )? {
                         Some(rows) => rows,
-                        None => access_rows(context.source, &from.name, &choice.plan)?,
+                        None => access_rows(
+                            context.source,
+                            &from.name,
+                            &choice.plan,
+                            bindings,
+                            context.config,
+                        )?,
                     }
                 }
-                _ => access_rows(context.source, &from.name, &choice.plan)?,
+                _ => access_rows(
+                    context.source,
+                    &from.name,
+                    &choice.plan,
+                    bindings,
+                    context.config,
+                )?,
             }
         } else {
-            access_rows(context.source, &from.name, &choice.plan)?
+            access_rows(
+                context.source,
+                &from.name,
+                &choice.plan,
+                bindings,
+                context.config,
+            )?
         }
     };
     for row in candidates {

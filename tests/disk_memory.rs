@@ -325,18 +325,29 @@ fn disk_memory_child() {
             println!("full_update_rows={rows} insert_select_rows={rows} delete_rows={rows} long_unique_index_probe_id={wanted}");
         }
         "constraints" => {
+            let mut start = std::time::Instant::now();
+            let mut mark = |op: &str| {
+                println!(
+                    "constraint_op={op} elapsed_seconds={:.3}",
+                    start.elapsed().as_secs_f64()
+                );
+                start = std::time::Instant::now();
+            };
             db.execute_atomic("CREATE TABLE acceptance_parent(id INTEGER PRIMARY KEY); INSERT INTO acceptance_parent VALUES(0); CREATE TABLE constrained(id INTEGER PRIMARY KEY,payload BLOB NOT NULL UNIQUE,parent INTEGER REFERENCES acceptance_parent(id) ON DELETE CASCADE,CHECK(id>=0)); INSERT INTO constrained SELECT id,payload,0 FROM big")
                 .unwrap();
+            mark("copy");
             assert_eq!(
                 scalar(&db, "SELECT COUNT(*) FROM constrained"),
                 Value::Integer(rows as i64)
             );
+            mark("first_count");
             assert!(db
                 .execute_params(
                     "INSERT INTO constrained VALUES(?,?,0)",
                     &[Value::Integer(rows as i64), Value::Blob(payload(0, size))],
                 )
                 .is_err());
+            mark("reject_unique");
             assert!(db
                 .execute_params(
                     "INSERT INTO constrained VALUES(?,?,999)",
@@ -346,24 +357,31 @@ fn disk_memory_child() {
                     ],
                 )
                 .is_err());
+            mark("reject_fk");
             assert!(db
                 .execute_params(
                     "INSERT INTO constrained VALUES(-1,?,0)",
                     &[Value::Blob(payload(rows, size))],
                 )
                 .is_err());
+            mark("reject_check");
             assert_eq!(
                 scalar(&db, "SELECT COUNT(*) FROM constrained"),
                 Value::Integer(rows as i64)
             );
+            mark("second_count");
             affected(&mut db, "DELETE FROM acceptance_parent", 1);
+            mark("cascade");
             assert_eq!(
                 scalar(&db, "SELECT COUNT(*) FROM constrained"),
                 Value::Integer(0)
             );
+            mark("empty_count");
             db.execute_atomic("DROP TABLE constrained; DROP TABLE acceptance_parent")
                 .unwrap();
+            mark("drop");
             db.checkpoint().unwrap();
+            mark("checkpoint");
             println!("constraint_live_rows={rows} constraint_live_payload_bytes={} unique_check_fk_rejections=3 cascade_deleted_rows={rows}", rows * size);
         }
         "crash" => {

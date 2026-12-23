@@ -642,6 +642,57 @@ impl DiskRead for Snapshot {
             upper,
         )
     }
+    fn index_hits(
+        &self,
+        name: &str,
+        position: usize,
+        values: &[Value],
+        lower: Option<&(Value, bool)>,
+        upper: Option<&(Value, bool)>,
+    ) -> crate::Result<Option<disk_query::IndexHits<'_>>> {
+        if self.temp_table(name).is_some()
+            || (name.contains('.') && Catalog::main_qualified(name).is_none())
+            || self
+                .pages
+                .get(&layout_marker())
+                .map_err(sql_error)?
+                .as_deref()
+                != Some(INDEX_LAYOUT)
+        {
+            return Ok(None);
+        }
+        let catalog = &self.state.catalog;
+        let table = catalog.get_table(name)?;
+        let definitions = super::plan::index_definitions(catalog, table);
+        let Some(index) = definitions.get(position) else {
+            return Ok(None);
+        };
+        let tid = table_id(&self.state, &Self::main_name(name))?;
+        let range = lower.is_some() || upper.is_some();
+        if values.len() + usize::from(range) > index.keys.len()
+            || range
+                && (values
+                    .iter()
+                    .chain(lower.map(|p| &p.0))
+                    .chain(upper.map(|p| &p.0))
+                    .any(|v| v.encoded_len() > super::plan::INLINE_KEY_BYTES)
+                    || self
+                        .pages
+                        .get(&index_flag_key(tid, position))
+                        .map_err(sql_error)?
+                        .is_some())
+        {
+            return Ok(None);
+        }
+        let prefix = index_prefix(tid, position, values);
+        let entries = self.ordered_entries(prefix, 4 + index.keys.len(), lower, upper);
+        Ok(Some(disk_query::IndexHits {
+            ids: Box::new(entries.map(|entry| id(entry?.last().expect("index key has a row id")))),
+            fetch: Box::new(move |rid| {
+                get_row(self, tid, RowId(rid))?.ok_or_else(|| sql_error("dangling disk index"))
+            }),
+        }))
+    }
     fn probe(
         &self,
         name: &str,
@@ -4913,7 +4964,7 @@ fn mutation_rows<'a>(
         b,
     );
     let source: &dyn DiskRead = before;
-    disk_query::access_rows(source, table, &plan)
+    disk_query::access_rows(source, table, &plan, b, before.spill)
 }
 fn rebuild_indexes(
     tx: &mut Transaction,
