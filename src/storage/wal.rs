@@ -108,6 +108,62 @@ pub type IoFactory = Arc<dyn Fn(File) -> io::Result<Box<dyn IoBackend + Send>> +
 pub type Observer = Arc<dyn Fn(WalBarrier) -> io::Result<()> + Send + Sync>;
 type ReplayVisitor<'a> = dyn FnMut(u64, u64, u64, &[u8]) -> StorageResult<()> + 'a;
 
+/// One policy for both the journal and the pager. A shared reader must
+/// never create a lock file, initialize a store or repair recovery tails.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OpenMode {
+    OpenOrCreate,
+    CreateNew,
+    Existing,
+    ReadOnly,
+}
+impl OpenMode {
+    fn can_create(self) -> bool {
+        matches!(self, Self::OpenOrCreate | Self::CreateNew)
+    }
+    pub(crate) fn lock(self, path: &Path) -> StorageResult<File> {
+        let lock = private_options()
+            .read(true)
+            .write(self != Self::ReadOnly)
+            .create(self.can_create())
+            .truncate(false)
+            .open(path)?;
+        if self == Self::ReadOnly {
+            lock.try_lock_shared()
+        } else {
+            lock.try_lock()
+        }
+        .map_err(|e| {
+            StorageError::new(
+                StorageErrorKind::Busy,
+                format!("database lock unavailable: {e}"),
+            )
+        })?;
+        Ok(lock)
+    }
+    /// Return the handle and whether a header needs to be initialized.
+    pub(crate) fn file(self, path: &Path) -> StorageResult<(File, bool)> {
+        if self.can_create() {
+            match private_options()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(path)
+            {
+                Ok(file) => return Ok((file, true)),
+                Err(e)
+                    if self == Self::OpenOrCreate && e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let file = private_options()
+            .read(true)
+            .write(self != Self::ReadOnly)
+            .open(path)?;
+        Ok((file, false))
+    }
+}
+
 pub struct DurableLog {
     path: PathBuf,
     file: File,
@@ -139,7 +195,7 @@ impl Drop for DurableLog {
 
 impl DurableLog {
     pub fn open(path: &Path, max_payload_bytes: usize) -> StorageResult<(Self, Recovery)> {
-        Self::open_mode(path, max_payload_bytes, false)
+        Self::open_mode_replay(path, max_payload_bytes, OpenMode::OpenOrCreate, None, None)
     }
     /// Open with a per-instance observer that also sees recovery boundaries.
     pub fn open_with_observer(
@@ -147,7 +203,13 @@ impl DurableLog {
         max_payload_bytes: usize,
         observer: Option<Observer>,
     ) -> StorageResult<(Self, Recovery)> {
-        Self::open_mode_replay(path, max_payload_bytes, false, None, observer)
+        Self::open_mode_replay(
+            path,
+            max_payload_bytes,
+            OpenMode::OpenOrCreate,
+            None,
+            observer,
+        )
     }
     /// Replay records one at a time without retaining the log in memory. The
     /// checkpoint remains bounded by `max_payload_bytes`; disk-root journals use
@@ -155,33 +217,20 @@ impl DurableLog {
     pub(crate) fn open_replay(
         path: &Path,
         max_payload_bytes: usize,
-        replay: &mut ReplayVisitor<'_>,
-    ) -> StorageResult<(Self, Recovery)> {
-        Self::open_mode_replay(path, max_payload_bytes, false, Some(replay), None)
-    }
-    pub(crate) fn open_replay_with_observer(
-        path: &Path,
-        max_payload_bytes: usize,
+        mode: OpenMode,
         replay: &mut ReplayVisitor<'_>,
         observer: Option<Observer>,
     ) -> StorageResult<(Self, Recovery)> {
-        Self::open_mode_replay(path, max_payload_bytes, false, Some(replay), observer)
+        Self::open_mode_replay(path, max_payload_bytes, mode, Some(replay), observer)
     }
     /// Create under the ownership lock without ever adopting an existing file.
     pub fn create_new(path: &Path, max_payload_bytes: usize) -> StorageResult<(Self, Recovery)> {
-        Self::open_mode(path, max_payload_bytes, true)
-    }
-    fn open_mode(
-        path: &Path,
-        max_payload_bytes: usize,
-        exclusive: bool,
-    ) -> StorageResult<(Self, Recovery)> {
-        Self::open_mode_replay(path, max_payload_bytes, exclusive, None, None)
+        Self::open_mode_replay(path, max_payload_bytes, OpenMode::CreateNew, None, None)
     }
     fn open_mode_replay(
         path: &Path,
         max_payload_bytes: usize,
-        exclusive: bool,
+        mode: OpenMode,
         mut replay: Option<&mut ReplayVisitor<'_>>,
         observer: Option<Observer>,
     ) -> StorageResult<(Self, Recovery)> {
@@ -203,50 +252,28 @@ impl DurableLog {
         reject_symlink(&path)?;
         let lock_path = sidecar(&path, ".lock");
         reject_symlink(&lock_path)?;
-        let lock = private_options()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(lock_path)?;
-        lock.try_lock().map_err(|e| {
-            StorageError::new(
-                StorageErrorKind::Busy,
-                format!("database lock unavailable: {e}"),
-            )
-        })?;
+        let lock = mode.lock(&lock_path)?;
         let result = (|| {
-            if exclusive && sidecar(&path, ".checkpoint").try_exists()? {
+            if mode == OpenMode::CreateNew && sidecar(&path, ".checkpoint").try_exists()? {
                 return Err(StorageError::new(
                     StorageErrorKind::NotCommitted,
                     "checkpoint destination already exists",
                 ));
             }
-            let mut file = match private_options()
-                .read(true)
-                .write(true)
-                .create_new(true)
-                .open(&path)
-            {
-                Ok(mut f) => {
-                    let now = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map_err(|e| StorageError::new(StorageErrorKind::Io, e.to_string()))?
-                        .as_nanos();
-                    let id = (now
-                        ^ ((std::process::id() as u128) << 64)
-                        ^ TEMP_ID.fetch_add(1, Ordering::Relaxed) as u128)
-                        .to_le_bytes();
-                    f.write_all(&header(id, 0, HEADER as u64))?;
-                    f.sync_all()?;
-                    sync_directory(&parent)?;
-                    f
-                }
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists && !exclusive => {
-                    private_options().read(true).write(true).open(&path)?
-                }
-                Err(e) => return Err(e.into()),
-            };
+            let (mut file, fresh) = mode.file(&path)?;
+            if fresh {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_err(|e| StorageError::new(StorageErrorKind::Io, e.to_string()))?
+                    .as_nanos();
+                let id = (now
+                    ^ ((std::process::id() as u128) << 64)
+                    ^ TEMP_ID.fetch_add(1, Ordering::Relaxed) as u128)
+                    .to_le_bytes();
+                file.write_all(&header(id, 0, HEADER as u64))?;
+                file.sync_all()?;
+                sync_directory(&parent)?;
+            }
             reject_file_alias(&file)?;
             if !file.metadata()?.is_file() {
                 return Err(corrupt("database must be a regular file"));
@@ -342,7 +369,7 @@ impl DurableLog {
             if seq < recovery.checkpoint_seq {
                 return Err(corrupt("incomplete WAL before checkpoint frontier"));
             }
-            if offset < length {
+            if offset < length && mode != OpenMode::ReadOnly {
                 observe_recovery(observer.as_ref(), WalBarrier::RecoveryBeforeTruncate)?;
                 file.set_len(offset)?;
                 observe_recovery(observer.as_ref(), WalBarrier::RecoveryAfterTruncate)?;

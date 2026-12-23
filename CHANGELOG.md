@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add shared, file-level read-only disk snapshots and writable existing-only opens. Readers leave recovery tails and manifests untouched.
+
 - Read persistent inputs for temporary tables from the disk statement snapshot. Preserve CTE visibility and table shadowing without copying the database into memory.
 
 - Bound memory for persistent `CREATE TABLE AS SELECT` when output types need inference. Reuse the completed result for batched writes and leave unrelated physical indexes untouched.

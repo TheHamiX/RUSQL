@@ -153,6 +153,23 @@ entry counts, and checks local constraints including uniqueness. Both run
 against the requesting snapshot and report failures as errors. These checks
 exclude free pages, unreachable generations and cross-table foreign keys.
 
+## Shared read-only access
+
+`Database::open_read_only(path)` returns an immutable `v2::Snapshot`.
+`Database::open_read_only_with_options(path, options)` also accepts query and
+execution budgets. Both use shared OS locks on the existing `.lock` and
+`.pages.lock` sidecars. Readers can coexist across processes. Close all readers
+before starting a writer. To serve readers alongside an existing writer in one
+process, share `db.snapshot()?` from that writer instead.
+
+A shared open reads the checkpoint and complete journal frames, skips a torn
+trailing frame or partial page and leaves the files as found. It never creates
+a database, truncates recovery tails or refreshes the redundant manifest.
+The next writable open handles those repairs. Disk queries can still use
+scratch storage, so configure `RUSQL_TEMP_DIR` outside a read-only directory.
+`Database::open_existing` and `open_existing_with_options` require the existing
+journal, pages and lock files and allow writes and normal recovery.
+
 ## Files and durable publication
 
 The path is a small root journal. `.pages` contains immutable COW pages;

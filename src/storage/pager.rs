@@ -5,12 +5,12 @@
 //! and only then replace a checksummed root manifest. Deletes are tombstones.
 use super::io::{read_exact_at, write_all_at, FileIo, IoBackend};
 use super::wal::{
-    atomic_replace_with, checksum, reject_file_alias, sidecar, sync_directory, IoFactory,
+    atomic_replace_with, checksum, reject_file_alias, sidecar, sync_directory, IoFactory, OpenMode,
     ReplaceBarrier, StorageError, StorageErrorKind, StorageResult,
 };
 use crate::Value;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::ops::Bound as RangeBound;
 use std::path::{Path, PathBuf};
@@ -207,7 +207,7 @@ fn observe_recovery(observer: Option<&PagerObserver>, barrier: PagerBarrier) -> 
 }
 impl PagedMap {
     pub fn open(path: &Path, options: PagerOptions) -> StorageResult<Self> {
-        Self::open_mode(path, options, false)
+        Self::open_mode_root(path, options, OpenMode::OpenOrCreate, false, None, None)
     }
     /// Open with a per-instance observer that also sees recovery boundaries.
     pub fn open_with_observer(
@@ -215,36 +215,25 @@ impl PagedMap {
         options: PagerOptions,
         observer: Option<PagerObserver>,
     ) -> StorageResult<Self> {
-        Self::open_mode_root(path, options, false, false, None, observer)
+        Self::open_mode_root(path, options, OpenMode::OpenOrCreate, false, None, observer)
     }
     /// Exclusively create a store while holding the destination owner lock.
     pub fn create_new(path: &Path, options: PagerOptions) -> StorageResult<Self> {
-        Self::open_mode(path, options, true)
-    }
-    fn open_mode(path: &Path, options: PagerOptions, exclusive: bool) -> StorageResult<Self> {
-        Self::open_mode_root(path, options, exclusive, false, None, None)
+        Self::open_mode_root(path, options, OpenMode::CreateNew, false, None, None)
     }
     pub(crate) fn open_shadow(
         path: &Path,
         options: PagerOptions,
-        exclusive: bool,
-        root: Option<PagerRoot>,
-    ) -> StorageResult<Self> {
-        Self::open_mode_root(path, options, exclusive, true, root, None)
-    }
-    pub(crate) fn open_shadow_with_observer(
-        path: &Path,
-        options: PagerOptions,
-        exclusive: bool,
+        mode: OpenMode,
         root: Option<PagerRoot>,
         observer: Option<PagerObserver>,
     ) -> StorageResult<Self> {
-        Self::open_mode_root(path, options, exclusive, true, root, observer)
+        Self::open_mode_root(path, options, mode, true, root, observer)
     }
     fn open_mode_root(
         path: &Path,
         options: PagerOptions,
-        exclusive: bool,
+        mode: OpenMode,
         shadow: bool,
         authoritative: Option<PagerRoot>,
         observer: Option<PagerObserver>,
@@ -270,52 +259,34 @@ impl PagedMap {
                 return Err(corrupt("pager symlinks are not supported"));
             }
         }
-        let lock = private()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(sidecar(&path, ".lock"))?;
-        lock.try_lock()
-            .map_err(|e| err(StorageErrorKind::Busy, e.to_string()))?;
+        let lock = mode.lock(&sidecar(&path, ".lock"))?;
         let result = (|| {
             if shadow && authoritative.is_some() && !path.try_exists()? {
                 return Err(corrupt("journal references a missing page file"));
             }
-            if exclusive && sidecar(&path, ".root").try_exists()? {
+            if mode == OpenMode::CreateNew && sidecar(&path, ".root").try_exists()? {
                 return Err(err(
                     StorageErrorKind::NotCommitted,
                     "root destination already exists",
                 ));
             }
-            let mut file = match private()
-                .read(true)
-                .write(true)
-                .create_new(true)
-                .open(&path)
-            {
-                Ok(mut file) => {
-                    let mut h = [0u8; PAGE];
-                    h[..8].copy_from_slice(b"RUSQLPG2");
-                    h[8..12].copy_from_slice(&1u32.to_le_bytes());
-                    h[12..16].copy_from_slice(&(PAGE as u32).to_le_bytes());
-                    let now = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map_err(|e| corrupt(&e.to_string()))?
-                        .as_nanos();
-                    h[16..32].copy_from_slice(&now.to_le_bytes());
-                    let crc = checksum(&h[..32]);
-                    h[32..36].copy_from_slice(&crc.to_le_bytes());
-                    file.write_all(&h)?;
-                    file.sync_all()?;
-                    sync_directory(&parent)?;
-                    file
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && !exclusive => {
-                    private().read(true).write(true).open(&path)?
-                }
-                Err(e) => return Err(e.into()),
-            };
+            let (mut file, fresh) = mode.file(&path)?;
+            if fresh {
+                let mut h = [0u8; PAGE];
+                h[..8].copy_from_slice(b"RUSQLPG2");
+                h[8..12].copy_from_slice(&1u32.to_le_bytes());
+                h[12..16].copy_from_slice(&(PAGE as u32).to_le_bytes());
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_err(|e| corrupt(&e.to_string()))?
+                    .as_nanos();
+                h[16..32].copy_from_slice(&now.to_le_bytes());
+                let crc = checksum(&h[..32]);
+                h[32..36].copy_from_slice(&crc.to_le_bytes());
+                file.write_all(&h)?;
+                file.sync_all()?;
+                sync_directory(&parent)?;
+            }
             reject_file_alias(&file)?;
             let length = file.metadata()?.len();
             if length < PAGE as u64 {
@@ -384,7 +355,7 @@ impl PagedMap {
             {
                 return Err(corrupt("root page outside file"));
             }
-            if length % PAGE as u64 != 0 {
+            if length % PAGE as u64 != 0 && mode != OpenMode::ReadOnly {
                 observe_recovery(observer.as_ref(), PagerBarrier::RecoveryBeforeTruncate)?;
                 file.set_len(length / PAGE as u64 * PAGE as u64)?;
                 observe_recovery(observer.as_ref(), PagerBarrier::RecoveryAfterTruncate)?;
@@ -1674,20 +1645,6 @@ fn u32at(b: &[u8], i: usize) -> u32 {
 fn u64at(b: &[u8], i: usize) -> u64 {
     u64::from_le_bytes(b[i..i + 8].try_into().expect("checked page layout"))
 }
-fn private() -> OpenOptions {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut o = OpenOptions::new();
-        o.mode(0o600);
-        o
-    }
-    #[cfg(not(unix))]
-    {
-        OpenOptions::new()
-    }
-}
-
 fn manifest_bytes(id: [u8; 16], root: u64, seq: u64, lsn: u64) -> Vec<u8> {
     let mut b = b"RUSQLP2\0".to_vec();
     b.extend_from_slice(&id);

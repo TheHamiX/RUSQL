@@ -1036,6 +1036,41 @@ impl Database {
     pub fn open_with_options(path: impl AsRef<Path>, options: Options) -> Result<Self> {
         migration::ensure_complete(path.as_ref())?;
         let store = DiskStore::open(path.as_ref(), options.pager_options)?;
+        Self::from_store(store, options)
+    }
+    /// Open a writable database without creating it if the path is missing.
+    pub fn open_existing(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_existing_with_options(path, Self::default_options())
+    }
+    /// Like [`Self::open_existing`], with explicit per-connection limits.
+    pub fn open_existing_with_options(path: impl AsRef<Path>, options: Options) -> Result<Self> {
+        migration::ensure_complete(path.as_ref())?;
+        let store = DiskStore::open_existing(path.as_ref(), options.pager_options)?;
+        Self::from_store(store, options)
+    }
+    /// Get an immutable snapshot of an existing database with shared file locks.
+    /// No database files are created, rewritten or repaired. Queries can still
+    /// use temporary scratch files. Drop the last clone before opening a writer.
+    pub fn open_read_only(path: impl AsRef<Path>) -> Result<Snapshot> {
+        Self::open_read_only_with_options(path, Self::default_options())
+    }
+    /// Like [`Self::open_read_only`], with explicit per-snapshot limits.
+    pub fn open_read_only_with_options(
+        path: impl AsRef<Path>,
+        options: Options,
+    ) -> Result<Snapshot> {
+        migration::ensure_complete(path.as_ref())?;
+        let pages = DiskStore::open_read_only(path.as_ref(), options.pager_options)?;
+        Ok(Snapshot {
+            state: Arc::new(Self::decode_catalog(&pages, &options)?),
+            layout: Arc::default(),
+            pages,
+            options,
+            spill: Config::default(),
+            pragmas: Default::default(),
+        })
+    }
+    fn from_store(store: DiskStore, options: Options) -> Result<Self> {
         let db = Self {
             shared: Arc::new(Mutex::new(Shared {
                 store,

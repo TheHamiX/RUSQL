@@ -9,7 +9,8 @@ use crate::storage::{
         PagerWrite, RangeCursor,
     },
     wal::{
-        sidecar, CommitReceipt, DurableLog, Observer, StorageError, StorageErrorKind, StorageResult,
+        sidecar, CommitReceipt, DurableLog, Observer, OpenMode, StorageError, StorageErrorKind,
+        StorageResult,
     },
 };
 use crate::Value;
@@ -60,6 +61,9 @@ pub struct DiskStore {
 pub struct DiskSnapshot {
     path: Arc<PathBuf>,
     pages: PagedSnapshot,
+    // A standalone read snapshot outlives its opener. Pin the shared WAL
+    // lock too, so a writer cannot start recovery while readers are active.
+    _read_lease: Option<Arc<Mutex<DurableLog>>>,
     durable_lsn: u64,
 }
 
@@ -76,7 +80,7 @@ pub struct DiskSavepoint(PagerSavepoint);
 
 impl DiskStore {
     pub fn open(path: &Path, options: PagerOptions) -> StorageResult<Self> {
-        Self::open_mode(path, options, false, None, None)
+        Self::open_mode(path, options, OpenMode::OpenOrCreate, None, None)
     }
     /// Open with per-instance observers that also see recovery boundaries.
     pub fn open_with_observers(
@@ -85,15 +89,33 @@ impl DiskStore {
         wal_observer: Option<Observer>,
         page_observer: Option<PagerObserver>,
     ) -> StorageResult<Self> {
-        Self::open_mode(path, options, false, wal_observer, page_observer)
+        Self::open_mode(
+            path,
+            options,
+            OpenMode::OpenOrCreate,
+            wal_observer,
+            page_observer,
+        )
     }
     pub fn create_new(path: &Path, options: PagerOptions) -> StorageResult<Self> {
-        Self::open_mode(path, options, true, None, None)
+        Self::open_mode(path, options, OpenMode::CreateNew, None, None)
+    }
+    pub(crate) fn open_existing(path: &Path, options: PagerOptions) -> StorageResult<Self> {
+        Self::open_mode(path, options, OpenMode::Existing, None, None)
+    }
+    pub(crate) fn open_read_only(
+        path: &Path,
+        options: PagerOptions,
+    ) -> StorageResult<DiskSnapshot> {
+        let store = Self::open_mode(path, options, OpenMode::ReadOnly, None, None)?;
+        let mut snapshot = store.snapshot();
+        snapshot._read_lease = Some(Arc::new(Mutex::new(store.log)));
+        Ok(snapshot)
     }
     fn open_mode(
         path: &Path,
         options: PagerOptions,
-        exclusive: bool,
+        mode: OpenMode,
         wal_observer: Option<Observer>,
         page_observer: Option<PagerObserver>,
     ) -> StorageResult<Self> {
@@ -117,13 +139,8 @@ impl DiskStore {
             latest = Some(root);
             Ok(())
         };
-        let (log, recovery) = if exclusive {
-            DurableLog::create_new(path, RECORD_BYTES)?
-        } else if wal_observer.is_some() {
-            DurableLog::open_replay_with_observer(path, RECORD_BYTES, &mut replay, wal_observer)?
-        } else {
-            DurableLog::open_replay(path, RECORD_BYTES, &mut replay)?
-        };
+        let (log, recovery) =
+            DurableLog::open_replay(path, RECORD_BYTES, mode, &mut replay, wal_observer)?;
         let checkpoint = recovery
             .checkpoint
             .map(|bytes| {
@@ -147,17 +164,7 @@ impl DiskStore {
         }
         let root = latest.or(checkpoint);
         let page_path = sidecar(path, ".pages");
-        let mut pages = if page_observer.is_some() {
-            PagedMap::open_shadow_with_observer(
-                &page_path,
-                options,
-                exclusive,
-                root,
-                page_observer,
-            )?
-        } else {
-            PagedMap::open_shadow(&page_path, options, exclusive, root)?
-        };
+        let mut pages = PagedMap::open_shadow(&page_path, options, mode, root, page_observer)?;
         let root = root.unwrap_or(pages.root_descriptor()?);
         if let Some(checkpoint) = checkpoint {
             pages.validate_root_page(checkpoint)?;
@@ -172,7 +179,9 @@ impl DiskStore {
         // before replacing the page manifest. This only repins a root; no rows
         // or indexes are reconstructed at open.
         pages.snapshot_at(root)?;
-        pages.install_shadow(root)?;
+        if mode != OpenMode::ReadOnly {
+            pages.install_shadow(root)?;
+        }
         Ok(Self {
             path: Arc::new(std::fs::canonicalize(path)?),
             pages,
@@ -182,6 +191,7 @@ impl DiskStore {
     }
     pub fn snapshot(&self) -> DiskSnapshot {
         DiskSnapshot {
+            _read_lease: None,
             path: self.path.clone(),
             pages: self.pages.snapshot(),
             durable_lsn: self.log.durable_lsn(),
@@ -369,6 +379,7 @@ impl DiskTxn {
     }
     pub fn snapshot(&self) -> DiskSnapshot {
         DiskSnapshot {
+            _read_lease: None,
             path: self.path.clone(),
             pages: self.writer().snapshot(),
             durable_lsn: self.durable_lsn,
