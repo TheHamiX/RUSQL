@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Bound memory for persistent `CREATE TABLE AS SELECT` when output types need inference. Reuse the completed result for batched writes and leave unrelated physical indexes untouched.
+
 - Fix CSV and bulk imports into a temporary table that shadows a persistent table. Apply AUTOINCREMENT to streamed rows and preserve its counter across savepoint rollback. Release the implicit writer after a failed page write.
 
 - Add `json_each`, `json_tree`, `jsonb_each` and `jsonb_tree` in FROM and JOIN clauses, including correlated arguments, optional paths, views and prepared statements. Rust callers building `ast::TableRef` or `ast::Join` literals must supply the new `arguments` field. Use `arguments: None` for a named table.

@@ -361,6 +361,12 @@ still exceed its configured record bound and fail. This is independent of
 aggregate database size. Schema and metadata must fit their explicit bound;
 unlimited schema size and streaming within a single value are not supported.
 
+For a persistent `CREATE TABLE AS SELECT`, the disk engine inspects column
+values when the types cannot be determined statically. It retains one type
+per column and replays the completed relation for batched writes. This avoids
+re-evaluating the SELECT and keeps wide result sets out of a single vector.
+Output row and byte limits still apply to the source result.
+
 Set `RUSQL_TEMP_DIR` to an existing trusted directory on a disk filesystem when
 the host default temporary directory is tmpfs. The same location is used by
 blocking operators, cascade demand stores and atomic CLI output. File and

@@ -3507,47 +3507,38 @@ fn create_table_as_disk(
         }
         names.push(lower);
     }
-    let static_types =
-        crate::exec::ctas_static_types(&before.state.catalog, query, b, columns.len());
-    let complete = static_types
-        .as_ref()
-        .is_some_and(|types| types.len() == columns.len() && types.iter().all(|ty| ty.is_some()));
-    let mut collected: Option<Vec<Row>> = None;
-    let mut types = Vec::with_capacity(columns.len());
-    if complete {
-        for ty in static_types.expect("complete types") {
-            types.push(ty.expect("static type"));
-        }
-    } else {
-        let mut rows = Vec::new();
-        let mut bytes = 0usize;
-        for item in relation_rows.iter()? {
-            b.step(1)?;
+    let mut types = crate::exec::ctas_static_types(&before.state.catalog, query, b, columns.len())
+        .unwrap_or_else(|| vec![None; columns.len()]);
+    let infer = types.iter().any(Option::is_none);
+    let mut bytes = 0usize;
+    let mut charge = |count: usize, row: &Row| -> crate::Result<()> {
+        b.step(1)?;
+        b.execution_limits()
+            .check_rows(count.saturating_add(1), "output")?;
+        b.execution_limits()
+            .charge_bytes(&mut bytes, crate::query::batch::row_bytes(row), "output")
+    };
+    if infer {
+        // Replay the completed result, never the SQL. This also preserves
+        // volatile expression values and keeps only one type per column.
+        let mut inferred = vec![crate::exec::InferredType::default(); columns.len()];
+        for (count, item) in relation_rows.iter()?.enumerate() {
             let row = item?;
-            b.execution_limits()
-                .check_rows(rows.len().saturating_add(1), "output")?;
-            b.execution_limits().charge_bytes(
-                &mut bytes,
-                crate::query::batch::row_bytes(&row),
-                "output",
-            )?;
-            rows.push(row);
-        }
-        for index in 0..columns.len() {
-            let ty = static_types
-                .as_ref()
-                .and_then(|types| types.get(index).copied().flatten())
-                .or_else(|| crate::exec::ctas_row_type(&rows, index))
-                .unwrap_or(crate::value::DataType::Text);
-            types.push(ty);
-        }
-        for row in &mut rows {
-            for (index, value) in row.iter_mut().enumerate() {
-                *value = value.coerce_to(types[index])?;
+            charge(count, &row)?;
+            for (state, value) in inferred.iter_mut().zip(&row) {
+                state.observe(value);
             }
         }
-        collected = Some(rows);
+        for (ty, state) in types.iter_mut().zip(inferred) {
+            if ty.is_none() {
+                *ty = state.finish();
+            }
+        }
     }
+    let types = types
+        .into_iter()
+        .map(|ty| ty.unwrap_or(crate::value::DataType::Text))
+        .collect::<Vec<_>>();
     let defs: Vec<ColumnDef> = names
         .iter()
         .zip(types.iter())
@@ -3583,30 +3574,29 @@ fn create_table_as_disk(
             rows: Vec::new(),
         },
     );
-    if let Some(rows) = collected {
-        for row in rows {
-            let rid = RowId(next(&mut tx.state.next_row)?);
-            put_row(tx, tid, rid, &row, options)?;
+    // A fresh CTAS table has no indexes. All existing index numbers and
+    // keys are unchanged, so only the new table's DATA range needs writes.
+    let mut batch = PageBatch::default();
+    for (count, item) in relation_rows.iter()?.enumerate() {
+        let mut row = item?;
+        if !infer {
+            charge(count, &row)?;
+        } else {
+            b.step(0)?;
         }
-    } else {
-        let mut bytes = 0usize;
-        for (count, item) in relation_rows.iter()?.enumerate() {
-            b.step(1)?;
-            let mut row = item?;
-            b.execution_limits()
-                .check_rows(count.saturating_add(1), "output")?;
-            b.execution_limits().charge_bytes(
-                &mut bytes,
-                crate::query::batch::row_bytes(&row),
-                "output",
-            )?;
-            for (index, value) in row.iter_mut().enumerate() {
-                *value = value.coerce_to(types[index])?;
-            }
-            let rid = RowId(next(&mut tx.state.next_row)?);
-            put_row(tx, tid, rid, &row, options)?;
+        for (value, ty) in row.iter_mut().zip(&types) {
+            *value = value.coerce_to(*ty)?;
         }
+        let rid = RowId(next(&mut tx.state.next_row)?);
+        batch
+            .put(
+                &mut tx.rows,
+                row_key(tid, rid),
+                encode_row(&row, options.pager_options.max_value_bytes)?,
+            )
+            .map_err(sql_error)?;
     }
+    batch.flush(&mut tx.rows).map_err(sql_error)?;
     tx.state.schema_version = tx
         .state
         .schema_version
@@ -3617,9 +3607,7 @@ fn create_table_as_disk(
         .map_err(sql_error)?;
     super::write_batch::sync_attached(&tx.state.catalog, &mut tx.state.metadata)
         .map_err(sql_error)?;
-    rebuild_indexes(tx, options, spill, b)?;
-    let after = view(tx, options, spill);
-    validate(&after, b, spill, false).map_err(sql_error)?;
+    // execute_bound validates the new schema and rows before publication.
     Ok(QueryResult::command("CREATE TABLE"))
 }
 

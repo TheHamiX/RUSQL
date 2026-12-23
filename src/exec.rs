@@ -689,28 +689,45 @@ fn value_data_type(value: &Value) -> Option<crate::value::DataType> {
     })
 }
 
-pub(crate) fn ctas_row_type(rows: &[Row], index: usize) -> Option<crate::value::DataType> {
-    let mut found: Option<crate::value::DataType> = None;
-    for row in rows {
-        let Some(value) = row.get(index) else {
-            continue;
-        };
+/// Per-column runtime inference for CREATE TABLE AS. Once incompatible
+/// types have been observed, later values cannot undo that decision.
+#[derive(Clone, Copy, Default)]
+pub(crate) enum InferredType {
+    #[default]
+    Empty,
+    Known(crate::value::DataType),
+    Mixed,
+}
+impl InferredType {
+    pub(crate) fn observe(&mut self, value: &Value) {
+        use crate::value::DataType::{Integer, Real};
         let Some(ty) = value_data_type(value) else {
-            continue;
+            return;
         };
-        found = Some(match found {
-            None => ty,
-            Some(old) if old == ty => old,
-            Some(crate::value::DataType::Integer) if ty == crate::value::DataType::Real => {
-                crate::value::DataType::Real
-            }
-            Some(crate::value::DataType::Real) if ty == crate::value::DataType::Integer => {
-                crate::value::DataType::Real
-            }
-            Some(_) => return None,
-        });
+        *self = match (*self, ty) {
+            (Self::Empty, _) => Self::Known(ty),
+            (Self::Known(old), _) if old == ty => *self,
+            (Self::Known(Integer), Real) | (Self::Known(Real), Integer) => Self::Known(Real),
+            _ => Self::Mixed,
+        };
     }
-    found
+    pub(crate) fn finish(self) -> Option<crate::value::DataType> {
+        match self {
+            Self::Known(ty) => Some(ty),
+            Self::Empty | Self::Mixed => None,
+        }
+    }
+}
+
+fn ctas_row_type(rows: &[Row], index: usize) -> Option<crate::value::DataType> {
+    let mut found = InferredType::default();
+    for value in rows.iter().filter_map(|row| row.get(index)) {
+        found.observe(value);
+        if matches!(found, InferredType::Mixed) {
+            break;
+        }
+    }
+    found.finish()
 }
 
 pub(crate) fn ctas_static_types(

@@ -301,6 +301,22 @@ fn disk_memory_child() {
             }
             assert_eq!(count, rows);
         }
+        "create_as" => {
+            // The CTE forces runtime type inference, including a BLOB column
+            // whose aggregate size alone exceeds the address-space ceiling.
+            db.begin().unwrap();
+            db.execute_batch("CREATE TABLE inferred AS WITH src AS (SELECT id,payload FROM big) SELECT id,payload FROM src").unwrap();
+            verify_wide_query(
+                &db,
+                "SELECT id,payload FROM inferred ORDER BY id",
+                rows,
+                size,
+                false,
+            );
+            db.rollback().unwrap();
+            assert!(db.snapshot().unwrap().table_id("inferred").is_err());
+            println!("inferred_create_as_rollback_rows={rows}");
+        }
         "full_writes" => {
             db.begin().unwrap();
             // This writes every wide row to a private root before rollback.
@@ -526,6 +542,7 @@ fn run_phases(rows: usize, size: usize, large: bool) {
         "read",
         "operators",
         "windows",
+        "create_as",
         "full_writes",
         "constraints",
         "crash",
@@ -582,7 +599,12 @@ fn run_phases(rows: usize, size: usize, large: bool) {
             status.success()
         };
         assert!(expected, "phase failed; logs: {}", log_root.display());
-        if large && matches!(phase, "read" | "operators" | "full_writes" | "constraints") {
+        if large
+            && matches!(
+                phase,
+                "read" | "operators" | "create_as" | "full_writes" | "constraints"
+            )
+        {
             assert!(
                 peak_spill_bytes > MEMORY_BYTES,
                 "large work set never observed on disk: {phase} {peak_spill_bytes}"
