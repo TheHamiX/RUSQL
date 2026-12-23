@@ -228,6 +228,12 @@ pub(crate) fn schema(name: &str, arg: Option<&Value>) -> Result<Vec<String>> {
             index_argument(name, arg)?;
             &["seqno", "cid", "name"]
         }
+        "foreign_key_check" => {
+            if arg.is_some() {
+                table_argument(name, arg)?;
+            }
+            &["table", "rowid", "parent", "fkid"]
+        }
         "foreign_key_list" => {
             table_argument(name, arg)?;
             &[
@@ -440,7 +446,7 @@ pub(crate) fn rows(
             let mut rows = Vec::new();
             if let Some(constraints) = cat.constraints_for(table) {
                 let mut id = 0i64;
-                for raw in constraints {
+                for raw in constraints.iter().rev() {
                     let TableConstraint::ForeignKey {
                         columns,
                         referenced_table,
@@ -452,21 +458,17 @@ pub(crate) fn rows(
                         continue;
                     };
                     for (seq, column) in columns.iter().enumerate() {
-                        let target = referenced_columns.get(seq).cloned().or_else(|| {
-                            cat.get_table(referenced_table).ok().and_then(|table| {
-                                table
-                                    .columns
-                                    .iter()
-                                    .find(|column| column.primary_key)
-                                    .map(|column| column.name.clone())
-                            })
-                        });
+                        let target = referenced_columns
+                            .get(seq)
+                            .cloned()
+                            .map(Value::Text)
+                            .unwrap_or(Value::Null);
                         rows.push(vec![
                             Value::Integer(id),
                             Value::Integer(seq as i64),
                             Value::Text(referenced_table.clone()),
                             Value::Text(column.clone()),
-                            Value::Text(target.unwrap_or_default()),
+                            target,
                             Value::Text(action_name(*on_update).into()),
                             Value::Text(action_name(*on_delete).into()),
                             Value::Text("NONE".into()),

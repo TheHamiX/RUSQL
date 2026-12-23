@@ -215,7 +215,7 @@ SELECT u.name,COUNT(n.id) FROM users u LEFT JOIN notes n ON u.id=n.user_id GROUP
 | Composition | UNION / UNION ALL / INTERSECT / INTERSECT ALL / EXCEPT / EXCEPT ALL (left-to-right fold), recursive and nonrecursive CTEs, nonlateral derived sources (including `(VALUES ...) AS v`), views in FROM/JOIN/subqueries/DML, scalar / EXISTS / IN subqueries with correlation |
 | Views | CREATE/DROP VIEW (IF [NOT] EXISTS, optional column list); views in FROM/JOIN/subqueries/CTEs/DML predicates; view DML through matching `INSTEAD OF` triggers (`INSERT [column list or SELECT]`, `UPDATE`, `DELETE`, `RETURNING` view rows, ORDER BY/LIMIT/OFFSET); no view defaults, constraints or value coercion; `UPDATE ... FROM` and conflict clauses rejected on views |
 | Triggers | `CREATE TRIGGER [IF NOT EXISTS] name [BEFORE\|AFTER\|INSTEAD OF] {INSERT\|UPDATE [OF cols]\|DELETE} ON table_or_view [FOR EACH ROW] [WHEN expr] BEGIN <DML>; ... END`, `DROP TRIGGER [IF EXISTS]`; BEFORE/AFTER on tables, INSTEAD OF on views; `OLD.col`/`NEW.col` scope; nesting and 64-level depth limit; persistent in catalog/WAL and included in schema and dumps |
-| Pragmas | read-only introspection `PRAGMA table_info(t)`, `table_xinfo(t)`, `table_list`, `index_list(t)`, `index_info(i)`, `foreign_key_list(t)`, `integrity_check`, `quick_check`, `database_list`, `encoding`, `page_size`, `collation_list`; connection setters `foreign_keys`, `case_sensitive_like`, `busy_timeout`, `journal_mode`; transactional persisted `user_version` |
+| Pragmas | read-only introspection `PRAGMA table_info(t)`, `table_xinfo(t)`, `table_list`, `index_list(t)`, `index_info(i)`, `foreign_key_list(t)`, `foreign_key_check`, `integrity_check`, `quick_check`, `database_list`, `encoding`, `page_size`, `collation_list`; connection setters `foreign_keys`, `case_sensitive_like`, `busy_timeout`, `journal_mode`; transactional persisted `user_version` |
 | Attach | `ATTACH [DATABASE] 'file' AS name`, `DETACH [DATABASE] name`; `name.table`, `name.table.col` and `name.table.*` references |
 | Expressions | arithmetic, bitwise `&` `\|` `<<` `>>` `~`, comparison, three-valued AND/OR/NOT, concatenation, IS [NOT] NULL, IS / IS NOT, BETWEEN/IN/LIKE/GLOB, CASE, CAST, postfix `COLLATE BINARY\|NOCASE\|RTRIM` |
 | Aggregates | COUNT, SUM, AVG, TOTAL, MIN, MAX, GROUP_CONCAT, STRING_AGG, JSON_GROUP_ARRAY, JSON_GROUP_OBJECT and their JSONB counterparts. Single-argument DISTINCT, FILTER and COUNT(*) are available. |
@@ -229,6 +229,15 @@ SELECT u.name,COUNT(n.id) FROM users u LEFT JOIN notes n ON u.id=n.user_id GROUP
 ### Constraints and foreign keys
 
 Foreign-key actions support NO ACTION, RESTRICT, CASCADE, SET NULL and SET DEFAULT. Cascades are bounded to 64 rounds. Atomic batches defer NO ACTION checking to the final batch state; RESTRICT stays immediate. Statement failures restore their private savepoint. Renames preserve constraint references and stable identities. Cyclic references roundtrip through SQL dump/restore. `PRAGMA foreign_keys` is a connection-local switch (default `ON`): `OFF` skips foreign-key checks and cascades for that connection without rescanning existing rows; re-enabling affects later mutations and commits. Local keys, CHECK constraints and index uniqueness remain enforced.
+
+Run `PRAGMA foreign_key_check` to list missing references, including rows
+loaded with enforcement disabled. Use `PRAGMA foreign_key_check(child)` to
+inspect one child table. Each row identifies the child table, row ID, parent
+table and the matching `id` from `PRAGMA foreign_key_list(child)`. A single
+INTEGER PRIMARY KEY supplies the row ID. Other tables use their internal disk
+identity or the one-based row position in the memory engines. A key with any
+NULL component needs no parent. Comparisons use the parent column collations.
+A partial or expression index alone cannot qualify a referenced key.
 
 ### Compound queries, CTEs and windows
 
@@ -290,7 +299,7 @@ Triggers run per row in the memory, v2 and disk engines. `CREATE TRIGGER [IF NOT
 
 ### Pragmas
 
-Read-only introspection statements return rows: `PRAGMA table_info(table)` (cid, name, type, notnull, dflt_value, pk), `table_xinfo(table)`, `table_list`, `index_list(table)`, `index_info(index)`, `foreign_key_list(table)`, `integrity_check`, `quick_check`, `database_list`, `encoding`, `page_size` and `collation_list`. Unknown pragmas and missing/extra arguments are rejected.
+Read-only introspection statements return rows: `PRAGMA table_info(table)` (cid, name, type, notnull, dflt_value, pk), `table_xinfo(table)`, `table_list`, `index_list(table)`, `index_info(index)`, `foreign_key_list(table)`, `foreign_key_check`, `integrity_check`, `quick_check`, `database_list`, `encoding`, `page_size` and `collation_list`. Unknown pragmas and missing/extra arguments are rejected.
 
 Setters accept both `PRAGMA name = value` and `PRAGMA name(value)` forms in the memory, v2 and disk engines and the CLI; omitting the argument queries the current value of `foreign_keys`, `case_sensitive_like`, `busy_timeout`, `user_version` or `journal_mode`:
 

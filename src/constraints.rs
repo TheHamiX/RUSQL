@@ -10,6 +10,9 @@ use crate::params::Bindings;
 use crate::{Error, Result, Row, Value};
 use std::collections::{BTreeMap, HashSet};
 
+#[path = "foreign_key.rs"]
+pub(crate) mod foreign;
+
 fn inner(mut constraint: &TableConstraint) -> &TableConstraint {
     while let TableConstraint::Named {
         constraint: nested, ..
@@ -46,31 +49,6 @@ fn normalized_key(table: &Table, row: &Row, positions: &[usize]) -> Vec<Value> {
 fn has_null(values: &[Value]) -> bool {
     values.iter().any(Value::is_null)
 }
-fn keys(cat: &Catalog, table: &Table) -> Vec<Vec<String>> {
-    table
-        .columns
-        .iter()
-        .filter(|c| c.primary_key || c.unique)
-        .map(|c| vec![c.name.clone()])
-        .chain(
-            table
-                .indexes
-                .values()
-                .filter(|i| i.unique)
-                .map(|i| i.columns.clone()),
-        )
-        .chain(
-            cat.constraints_for_table(table)
-                .into_iter()
-                .flatten()
-                .filter_map(|c| match inner(c) {
-                    TableConstraint::PrimaryKey { columns }
-                    | TableConstraint::Unique { columns } => Some(columns.clone()),
-                    _ => None,
-                }),
-        )
-        .collect()
-}
 fn parent_columns(cat: &Catalog, parent: &Table, requested: &[String]) -> Result<Vec<String>> {
     let columns = if requested.is_empty() {
         let column_pk = parent
@@ -95,9 +73,15 @@ fn parent_columns(cat: &Catalog, parent: &Table, requested: &[String]) -> Result
         requested.to_vec()
     };
     let wanted = positions(parent, &columns)?;
-    if !keys(cat, parent)
+    if !crate::conflict::unique_keys(cat, parent)?
         .iter()
-        .any(|candidate| positions(parent, candidate).is_ok_and(|p| p == wanted))
+        .any(|key| {
+            key.index.is_none()
+                && key.positions == wanted
+                && key.collations.iter().zip(&wanted).all(|(collation, &i)| {
+                    *collation == parent.columns[i].collation.unwrap_or_default()
+                })
+        })
     {
         return Err(Error::new(
             "foreign key target must match a PRIMARY KEY or UNIQUE key",
@@ -228,45 +212,15 @@ pub(crate) fn validate_catalog_bound(cat: &Catalog, bindings: &Bindings<'_>) -> 
     if !bindings.foreign_keys() {
         return Ok(());
     }
-    for (name, _, table, constraints) in cat.constraint_entries()? {
-        for constraint in constraints {
-            if let TableConstraint::ForeignKey {
-                columns,
-                referenced_table,
-                referenced_columns,
-                ..
-            } = inner(constraint)
-            {
-                let child = positions(table, columns)?;
-                let mut needed = Vec::new();
-                for row in &table.rows {
-                    bindings.step(1)?;
-                    let key = key(row, &child);
-                    if !has_null(&key) {
-                        needed.push(key);
-                    }
-                }
-                let parent = match cat.get_table(referenced_table) {
-                    Ok(parent) => parent,
-                    Err(_) if needed.is_empty() => continue,
-                    Err(_) => {
-                        return Err(Error::new(format!(
-                            "foreign key references missing table '{referenced_table}'"
-                        )))
-                    }
-                };
-                let parent_positions =
-                    positions(parent, &parent_columns(cat, parent, referenced_columns)?)?;
-                let mut available = HashSet::new();
-                for row in &parent.rows {
-                    bindings.step(1)?;
-                    available.insert(key(row, &parent_positions));
-                }
-                if needed.iter().any(|k| !available.contains(k)) {
-                    return Err(Error::new(format!(
-                        "foreign key constraint failed on table '{name}'"
-                    )));
-                }
+    for (name, temporary, table, _) in cat.constraint_entries()? {
+        if table.rows.is_empty() {
+            continue;
+        }
+        let mut checks = foreign::references(cat, table, temporary, false)?;
+        for check in &mut checks {
+            for row in &table.rows {
+                bindings.step(1)?;
+                check.enforce(&name, row, None, bindings)?;
             }
         }
     }
@@ -415,12 +369,14 @@ pub(crate) fn apply_references_bound(
                         parent,
                         &parent_columns(&snapshot, parent, referenced_columns)?,
                     )?;
-                    let old_key = key(&change.old, &parent_positions);
+                    let old_key = normalized_key(parent, &change.old, &parent_positions);
                     if has_null(&old_key) {
                         continue;
                     }
                     let new_key = change.new.as_ref().map(|row| key(row, &parent_positions));
-                    if new_key.as_ref() == Some(&old_key) {
+                    if new_key.as_ref().is_some_and(|k| {
+                        foreign::normalized(parent, &parent_positions, k.clone()) == old_key
+                    }) {
                         continue;
                     }
                     let action = if change.new.is_some() {
@@ -441,7 +397,10 @@ pub(crate) fn apply_references_bound(
                         let origin = origins[child_name][index];
                         let original = &before.get_table(child_name)?.rows[origin];
                         let child_key = key(original, &child_positions);
-                        if has_null(&child_key) || child_key != old_key {
+                        if has_null(&child_key)
+                            || foreign::normalized(parent, &parent_positions, child_key.clone())
+                                != old_key
+                        {
                             continue;
                         }
                         // An explicit child-key reassignment has already

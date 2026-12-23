@@ -138,6 +138,28 @@ def binary_json(binary, path, sqlite, rng):
     print(f"SQLite {sqlite3.sqlite_version}, {len(cases)} JSONB values matched in both directions")
 
 
+def foreign_keys(binary, folder):
+    path = folder / "foreign.db"
+    sqlite = sqlite3.connect(":memory:")
+    setup = """
+    PRAGMA foreign_keys=OFF;
+    CREATE TABLE p(a TEXT COLLATE NOCASE, b INTEGER, PRIMARY KEY(a,b));
+    CREATE TABLE q(id INTEGER PRIMARY KEY);
+    CREATE TABLE child(id INTEGER PRIMARY KEY,x TEXT, y INTEGER,z INTEGER REFERENCES q(id),
+        FOREIGN KEY(x,y) REFERENCES p ON UPDATE CASCADE ON DELETE CASCADE);
+    INSERT INTO p VALUES ('Abc',12);
+    INSERT INTO q VALUES(3);
+    INSERT INTO child VALUES(1,'abc',12,3),(2,'ABC',NULL,NULL),(5,'missing',12,5),(99,'abc',13,NULL);
+    """
+    sqlite.executescript(setup)
+    run(binary, path, setup)
+    verify(binary, path, sqlite, [
+        "PRAGMA foreign_key_list(child)", "PRAGMA foreign_key_check",
+        "PRAGMA foreign_key_check('child')", "PRAGMA foreign_key_check(p)",
+    ])
+    sqlite.close()
+
+
 def import_sqlite(binary, folder):
     # With 512-byte pages many rows are on interior pages and many payloads
     # cross the index b-tree's much smaller overflow threshold.
@@ -220,6 +242,7 @@ def main():
         verify(args.binary, path, sqlite, aggregates())
         binary_json(args.binary, path, sqlite, rng)
         import_sqlite(args.binary, pathlib.Path(temp))
+        foreign_keys(args.binary, pathlib.Path(temp))
     sqlite.close()
 
 

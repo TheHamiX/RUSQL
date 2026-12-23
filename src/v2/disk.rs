@@ -102,18 +102,6 @@ fn decode_row(b: &[u8]) -> crate::Result<Row> {
     }
     Ok(x.puts.remove(0).2)
 }
-fn integer_primary_key(definition: &Table) -> Option<usize> {
-    let mut keys = definition
-        .columns
-        .iter()
-        .enumerate()
-        .filter(|(_, column)| column.primary_key);
-    let (index, column) = keys.next()?;
-    if keys.next().is_some() || column.data_type != crate::value::DataType::Integer {
-        return None;
-    }
-    Some(index)
-}
 /// SQLite-style rowid of the row just inserted. Tables with a single INTEGER
 /// primary key expose that key; other tables fall back to the internal row
 /// identifier.
@@ -125,7 +113,7 @@ fn inserted_rowid(tx: &Transaction, table: &str, internal: u64) -> i64 {
     let Some(definition) = tx.state.catalog.get_table(&table).ok() else {
         return internal as i64;
     };
-    let Some(index) = integer_primary_key(definition) else {
+    let Some(index) = definition.integer_primary_key() else {
         return internal as i64;
     };
     tx.rows
@@ -636,6 +624,29 @@ fn selected_index(
 }
 
 impl DiskRead for Snapshot {
+    fn index_contains(
+        &self,
+        name: &str,
+        position: usize,
+        values: &[Value],
+    ) -> crate::Result<Option<bool>> {
+        if self.temp_table(name).is_some()
+            || (name.contains('.') && Catalog::main_qualified(name).is_none())
+            || self.index_layout()? != IndexLayout::Current
+            || !exact_components(values)
+        {
+            return Ok(None);
+        }
+        let tid = table_id(&self.state, &Self::main_name(name))?;
+        let prefix = index_prefix(tid, position, values);
+        let width = prefix.len() + 1;
+        Ok(Some(
+            self.ordered_entries(prefix, width, None, None)
+                .next()
+                .transpose()?
+                .is_some(),
+        ))
+    }
     fn check_integrity(&self, inspection: &disk_query::Inspection<'_>) -> crate::Result<()> {
         self.verify_storage(inspection.bindings, inspection.quick)
     }
@@ -956,6 +967,9 @@ struct Transaction {
     // A partial FAIL statement can leave changes pending even after an error.
     // Conservatively recheck at every boundary for the rest of this transaction.
     recheck: bool,
+    // Set only after the private root passes full FK validation. Plain
+    // inserts can then check only their new references until the next change.
+    references_checked: bool,
 }
 impl Transaction {
     /// Each of these savepoints was taken with an empty insert buffer. A
@@ -963,6 +977,7 @@ impl Transaction {
     fn restore(&mut self, save: &super::disk_store::DiskSavepoint, state: State) -> Result<()> {
         self.rows.restore(save)?;
         self.inserts = Mutex::default();
+        self.references_checked = false;
         self.state = state;
         Ok(())
     }
@@ -1300,6 +1315,7 @@ impl Database {
             }
             batch.flush(&mut tx.rows)?;
             validate(&view(tx, &self.options, self.spill), &b, self.spill, true)?;
+            tx.references_checked = b.foreign_keys();
             Ok(count)
         })();
         match result {
@@ -1447,6 +1463,7 @@ impl Database {
             inserts: Mutex::default(),
             savepoints: Vec::new(),
             recheck: false,
+            references_checked: false,
         });
         Ok(())
     }
@@ -1519,7 +1536,11 @@ impl Database {
     }
     fn validate_boundary(&self, view: &Snapshot, bindings: &Bindings<'_>) -> Result<()> {
         bindings.step(0)?;
-        if self.tx.as_ref().is_some_and(|tx| tx.recheck) || !local_writes(&view.state.catalog) {
+        let cat = &view.state.catalog;
+        let checked = self.tx.as_ref().is_some_and(|tx| tx.references_checked);
+        if self.tx.as_ref().is_some_and(|tx| tx.recheck)
+            || !(isolated_writes(cat) && (checked || !definitions_have_foreign_keys(cat)))
+        {
             validate(view, bindings, self.spill, true)?;
         }
         Ok(())
@@ -1828,6 +1849,7 @@ impl Database {
         }
         let before = self.snapshot()?;
         let tx = self.tx.as_mut().unwrap();
+        tx.references_checked = false;
         let save = tx.rows.statement_savepoint();
         let old = tx.state.clone();
         let spill = self.spill;
@@ -1861,6 +1883,8 @@ impl Database {
                 let after = self.snapshot()?;
                 validate(&after, &bindings, spill, !defer)?;
                 after.state.catalog.save_attached().map_err(Error::from)?;
+                self.tx.as_mut().expect("active write").references_checked =
+                    !defer && bindings.foreign_keys();
             }
             Ok(r)
         });
@@ -4566,6 +4590,11 @@ fn validate(source: &Snapshot, b: &Bindings<'_>, spill: Config, foreign: bool) -
             .get(name)
             .cloned()
             .unwrap_or_default();
+        let mut references = if foreign && b.foreign_keys() {
+            crate::constraints::foreign::references(&source.state.catalog, table, false, true)?
+        } else {
+            Vec::new()
+        };
         let primary_positions = constraints
             .iter()
             .filter_map(|constraint| {
@@ -4607,54 +4636,19 @@ fn validate(source: &Snapshot, b: &Bindings<'_>, spill: Config, foreign: bool) -
             }
             let mut check_scope = None;
             for c in &constraints {
-                match inner(c) {
-                    TableConstraint::Check { expr } => {
-                        let row_scope = check_scope.get_or_insert_with(|| scope(table, &row));
-                        let v = eval_expr_bound(expr, row_scope, None, b)?;
-                        if !v.is_null() && !sql_truthy(&v)? {
-                            return Err(sql_error(format!(
-                                "CHECK constraint failed on table '{name}'"
-                            ))
-                            .into());
-                        }
+                if let TableConstraint::Check { expr } = inner(c) {
+                    let row_scope = check_scope.get_or_insert_with(|| scope(table, &row));
+                    let v = eval_expr_bound(expr, row_scope, None, b)?;
+                    if !v.is_null() && !sql_truthy(&v)? {
+                        return Err(sql_error(format!(
+                            "CHECK constraint failed on table '{name}'"
+                        ))
+                        .into());
                     }
-                    TableConstraint::ForeignKey {
-                        columns,
-                        referenced_table,
-                        referenced_columns,
-                        ..
-                    } if foreign && b.foreign_keys() => {
-                        let child = key(&row, &resolve_columns(&table.columns, columns)?);
-                        if child.iter().any(Value::is_null) {
-                            continue;
-                        }
-                        let parent = parent_positions(
-                            &source.state.catalog,
-                            referenced_table,
-                            referenced_columns,
-                        )?;
-                        let mut found = false;
-                        let parent_table = source.state.catalog.get_table(referenced_table)?;
-                        let names = parent
-                            .iter()
-                            .map(|&p| parent_table.columns[p].name.clone())
-                            .collect::<Vec<_>>();
-                        for other in source.foreign_candidates(referenced_table, &names, &child)? {
-                            b.step(1)?;
-                            if key(&other?.1, &parent) == child {
-                                found = true;
-                                break;
-                            }
-                        }
-                        if !found {
-                            return Err(sql_error(format!(
-                                "foreign key constraint failed on '{name}'"
-                            ))
-                            .into());
-                        }
-                    }
-                    _ => {}
                 }
+            }
+            for check in &mut references {
+                check.enforce(name, &row, Some(source), b)?;
             }
         }
         for (index, builder) in unique.iter().zip(builders) {
@@ -4711,14 +4705,30 @@ fn cascade(
                 }
                 let parent_positions =
                     parent_positions(&before.state.catalog, referenced_table, referenced_columns)?;
+                let parent_table = before.state.catalog.get_table(referenced_table)?;
+                let normalized = |values| {
+                    crate::constraints::foreign::normalized(parent_table, &parent_positions, values)
+                };
+                let binary = parent_positions.iter().all(|&i| {
+                    parent_table.columns[i]
+                        .collation
+                        .unwrap_or_default()
+                        .is_binary()
+                });
                 let parent_tid = table_id(&before.state, referenced_table)?;
                 for parent in before.scan_main(referenced_table)? {
                     b.step(1)?;
                     let (parent_id, old_parent) = parent?;
-                    let old_key = key(&old_parent, &parent_positions);
+                    let old_key = normalized(key(&old_parent, &parent_positions));
+                    if old_key.iter().any(Value::is_null) {
+                        continue;
+                    }
                     let new_parent = get_row(&current, parent_tid, RowId(parent_id))?;
                     let new_key = new_parent.as_ref().map(|r| key(r, &parent_positions));
-                    if new_key.as_ref() == Some(&old_key) {
+                    if new_key
+                        .as_ref()
+                        .is_some_and(|k| normalized(k.clone()) == old_key)
+                    {
                         continue;
                     }
                     let action = if new_parent.is_none() {
@@ -4726,11 +4736,21 @@ fn cascade(
                     } else {
                         on_update
                     };
-                    for child in before.foreign_candidates(child_name, columns, &old_key)? {
+                    if *action == ForeignKeyAction::NoAction {
+                        continue;
+                    }
+                    let candidates = if binary {
+                        before.foreign_candidates(child_name, columns, &old_key)?
+                    } else {
+                        before.scan_main(child_name)?
+                    };
+                    for child in candidates {
                         b.step(1)?;
                         let (child_id, old_child) = child?;
                         let old_child_key = key(&old_child, &child_positions);
-                        if old_child_key.iter().any(Value::is_null) || old_child_key != old_key {
+                        if old_child_key.iter().any(Value::is_null)
+                            || normalized(old_child_key.clone()) != old_key
+                        {
                             continue;
                         }
                         let Some(direct_child) = get_row(&direct, child_tid, RowId(child_id))?
@@ -4878,11 +4898,11 @@ fn temporary_path() -> crate::Result<std::path::PathBuf> {
     Ok(path)
 }
 
+fn isolated_writes(cat: &Catalog) -> bool {
+    cat.triggers.is_empty() && cat.attached.is_empty() && cat.temp.is_empty()
+}
 fn local_writes(cat: &Catalog) -> bool {
-    cat.triggers.is_empty()
-        && cat.attached.is_empty()
-        && cat.temp.is_empty()
-        && !definitions_have_foreign_keys(cat)
+    isolated_writes(cat) && !definitions_have_foreign_keys(cat)
 }
 
 fn definitions_have_foreign_keys(cat: &Catalog) -> bool {
@@ -4926,6 +4946,15 @@ fn hash_bytes(bytes: &[u8]) -> u64 {
 /// larger than the inline limit become fixed-size digests so a page key always
 /// fits; the executor rechecks full predicates, so digest collisions only add
 /// candidates. The boolean reports whether any component was digested.
+/// Long components are replaced by a tagged 11-byte BLOB. An ordinary
+/// inline BLOB with that tag can collide too, so both require a row recheck.
+fn exact_components(values: &[Value]) -> bool {
+    values.iter().all(|v| {
+        v.encoded_len() <= super::plan::INLINE_KEY_BYTES
+            && !matches!(v,Value::Blob(bytes) if bytes.len()==11 && bytes.starts_with(&DIGEST_TAG))
+    })
+}
+const DIGEST_TAG: [u8; 3] = [0xff, 0xff, 0x01];
 fn index_components(key: &[Value]) -> (Vec<Value>, bool) {
     let mut out = Vec::with_capacity(key.len());
     let mut digested = false;
@@ -4934,7 +4963,7 @@ fn index_components(key: &[Value]) -> (Vec<Value>, bool) {
             out.push(value.clone());
         } else {
             digested = true;
-            let mut bytes = vec![0xff, 0xff, 0x01];
+            let mut bytes = DIGEST_TAG.to_vec();
             bytes.extend_from_slice(&hash_bytes(value.encode().as_bytes()).to_be_bytes());
             out.push(Value::Blob(bytes));
         }

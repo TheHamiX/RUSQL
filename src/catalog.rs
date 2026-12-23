@@ -190,6 +190,18 @@ fn decode_flag(flag: &str) -> Result<bool> {
 }
 
 impl Table {
+    pub(crate) fn integer_primary_key(&self) -> Option<usize> {
+        let mut keys = self
+            .columns
+            .iter()
+            .enumerate()
+            .filter(|(_, column)| column.primary_key);
+        let (index, column) = keys.next()?;
+        if keys.next().is_some() || column.data_type != crate::value::DataType::Integer {
+            return None;
+        }
+        Some(index)
+    }
     pub(crate) fn validate_schema(&self) -> Result<()> {
         if self.name.is_empty() || self.columns.is_empty() {
             return Err(Error::new("table needs a name and at least one column"));

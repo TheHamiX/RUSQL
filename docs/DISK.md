@@ -99,12 +99,24 @@ write buffer targets 1 MiB plus an individual large record. Single-row inserts
 of literals or bound values can share a private batch inside transactions,
 atomic scripts and SQL restores. The writer checks unique keys, partial and
 expression indexes, CHECK constraints and AUTOINCREMENT before acknowledging
-each row. Triggers, foreign keys, conflict clauses and RETURNING use the
-general statement path. A snapshot, read, savepoint, other DML or commit
+each row. For immediate foreign keys, the first write validates the transaction
+and later plain inserts check their own references using the current index
+and staged entries. Lossy keys still require full-value comparison. A rollback,
+a deferred write or a write with foreign keys disabled invalidates that earlier
+validation. Triggers, conflict clauses and RETURNING use the general statement
+path. A snapshot, read, savepoint, other DML or commit
 first makes staged rows visible to the writer. Rolling back a script or
 savepoint discards both staged entries and later pages. Peer connections
 keep reading the committed root. A failed physical flush requires rollback. Small internal relations stay in RAM up to the lesser
 of 128 KiB and the sort run budget, then switch to checksummed scratch files.
+
+`PRAGMA foreign_key_check` reports unmatched references independently of
+`foreign_keys`. It checks a pinned snapshot, including the writer's private
+rows. The check honors work, cancellation and output limits and spills larger
+reports to temporary storage. An optional table argument restricts the scan
+to a single child. The `fkid` column matches `PRAGMA foreign_key_list`, which
+numbers constraints in reverse declaration order. An omitted target column
+list is shown as NULL and resolves to the full primary key during checks.
 
 Disk windows sort normalized partition and ordering keys in bounded runs.
 An original ordinal restores input order after evaluation. Frame rows and

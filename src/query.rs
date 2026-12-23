@@ -745,6 +745,21 @@ fn run(statement: &Statement, bindings: &Bindings<'_>) -> Result<QueryResult> {
                     crate::constraints::validate_local_bound(context.catalog, bindings)?;
                 }
             }
+            if name == "foreign_key_check" {
+                let columns = crate::pragma::schema(name, argument.as_ref())?;
+                let mut rows = Vec::new();
+                crate::constraints::foreign::check(
+                    context.catalog,
+                    argument.as_ref(),
+                    None,
+                    bindings,
+                    |row| {
+                        rows.push(row);
+                        Ok(())
+                    },
+                )?;
+                return Ok(QueryResult::Select { columns, rows });
+            }
             let (columns, rows) = crate::pragma::rows(
                 context.catalog,
                 name,

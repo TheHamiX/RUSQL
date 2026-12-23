@@ -60,6 +60,17 @@ pub trait DiskRead {
         }
         Ok(())
     }
+    /// Exact membership in an unconditional index at a known ordinal.
+    /// The key is normalized using the indexed collations. Return None if
+    /// the key is lossy or if the source cannot prove membership directly.
+    fn index_contains(
+        &self,
+        _table: &str,
+        _position: usize,
+        _key: &[Value],
+    ) -> Result<Option<bool>> {
+        Ok(None)
+    }
     /// Optional equality candidate scan on a leading column prefix of an
     /// index, in stable source order. Implementations must return a superset
     /// of matches under Value's SQL equality; predicates are rechecked by the
@@ -897,6 +908,21 @@ fn run(context: &Context<'_>, statement: &Statement, bindings: &Bindings<'_>) ->
                     bindings,
                     quick: name == "quick_check",
                 })?;
+            }
+            if name == "foreign_key_check" {
+                let columns = crate::pragma::schema(name, argument.as_ref())?;
+                let mut out = builder(context.config, bindings)?;
+                crate::constraints::foreign::check(
+                    context.source.catalog(),
+                    argument.as_ref(),
+                    Some(context.source),
+                    bindings,
+                    |row| out.push(&row),
+                )?;
+                return Ok(Output {
+                    columns,
+                    rows: out.finish()?,
+                });
             }
             let (columns, rows) = crate::pragma::rows(
                 context.source.catalog(),

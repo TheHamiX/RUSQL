@@ -59,11 +59,17 @@ impl Transaction {
         if self.recheck
             || !returning.is_empty()
             || table.contains('.')
-            || !local_writes(catalog)
+            || !isolated_writes(catalog)
             || !exprs
                 .iter()
                 .all(|e| matches!(e, Expr::Parameter(_) | Expr::Literal(_)))
         {
+            return Ok(None);
+        }
+        let enforce = b.foreign_keys() && !b.defer_constraints();
+        // Do not assume a catalog loaded from another connection (or one
+        // that disabled enforcement) has no prior violations.
+        if enforce && !self.references_checked && definitions_have_foreign_keys(catalog) {
             return Ok(None);
         }
         let name = table.to_ascii_lowercase();
@@ -87,7 +93,7 @@ impl Transaction {
             *plan = Some(InsertPlan {
                 positions: insert_positions(definition, columns)?,
                 tid: table_id(&self.state, &name)?,
-                rowid: integer_primary_key(definition),
+                rowid: definition.integer_primary_key(),
                 auto: definition.columns.iter().position(|c| c.autoincrement),
                 indexes: super::super::plan::index_definitions(catalog, definition),
                 key_indexes: conflict_index_numbers(catalog, definition, &unique)?,
@@ -127,6 +133,41 @@ impl Transaction {
                 return Err(crate::conflict::unique_error(&plan.unique[*i]).into());
             }
         }
+        if enforce {
+            for check in crate::constraints::foreign::references(catalog, definition, false, true)?
+            {
+                let present = check.staged(&row, definition, |parent, index, key| {
+                    if !exact_components(key) {
+                        return Ok(None);
+                    }
+                    b.step(1)?;
+                    let prefix = index_prefix(table_id(&self.state, parent)?, index, key);
+                    if batch.contains_prefix(&prefix) {
+                        return Ok(Some(true));
+                    }
+                    let mut end = prefix.clone();
+                    end.extend([number(u64::MAX), Value::Null]);
+                    Ok(Some(
+                        self.rows
+                            .scan(Some(prefix), Some(end))
+                            .next()
+                            .transpose()
+                            .map_err(sql_error)?
+                            .is_some(),
+                    ))
+                })?;
+                match present {
+                    None => return Ok(None),
+                    Some(false) => {
+                        return Err(sql_error(format!(
+                            "foreign key constraint failed on table '{table}'"
+                        ))
+                        .into())
+                    }
+                    Some(true) => {}
+                }
+            }
+        }
         let mut next_row = self.state.next_row;
         let rid = RowId(next(&mut next_row)?);
         let rowid = match plan.rowid.and_then(|i| row.get(i)) {
@@ -163,6 +204,7 @@ impl Transaction {
         let auto = plan.auto;
         drop(buffer);
         self.state.next_row = next_row;
+        self.references_checked &= enforce;
         if auto.is_some() {
             commit_autoincrement(&row, auto, &mut auto_base);
             store_autoincrement(self, table, auto_base);
