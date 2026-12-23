@@ -613,7 +613,10 @@ pub(crate) fn create_table_as(
     if !crate::query::is_read(query) {
         return Err(Error::new("CREATE TABLE AS requires a read query"));
     }
-    let result = crate::query::execute(cat, query, bindings, query_limits)?;
+    let result = match bindings.disk_context() {
+        Some(context) => context.select_into_temp(query, bindings)?,
+        None => crate::query::execute(cat, query, bindings, query_limits)?,
+    };
     let QueryResult::Select { columns, mut rows } = result else {
         return Err(Error::new("CREATE TABLE AS requires a read query"));
     };
@@ -2460,16 +2463,22 @@ fn update_rows(
             for (_, expr) in &resolved {
                 validate::expression(expr, &validation, false, bindings)?;
             }
-            let mut budget = QueryBudget::new(query_limits);
-            let (scopes, _layout) =
-                build_source(cat, &Some(from.clone()), None, bindings, &mut budget)?;
+            let disk = bindings
+                .disk_context()
+                .map(|context| context.temp_update_source(from, bindings))
+                .transpose()?;
+            let scopes = if disk.is_none() {
+                let mut budget = QueryBudget::new(query_limits);
+                build_source(cat, &Some(from.clone()), None, bindings, &mut budget)?.0
+            } else {
+                Vec::new()
+            };
             let mut matched: Vec<(usize, Vec<Value>, Row)> = Vec::new();
             for ri in 0..t.rows.len() {
                 bindings.step(1)?;
                 let old = &t.rows[ri];
                 let target_scope = scope_from_row(&names, old);
-                let mut chosen = None;
-                for source in &scopes {
+                let candidate = |source: &Scope| -> Result<Option<Scope>> {
                     let mut combined = target_scope.clone();
                     combined.entries.extend(source.entries.iter().cloned());
                     let keep = match where_clause {
@@ -2478,11 +2487,18 @@ fn update_rows(
                         }
                         None => true,
                     };
-                    if keep {
-                        chosen = Some(combined);
-                        break;
-                    }
-                }
+                    Ok(keep.then_some(combined))
+                };
+                let chosen = if let Some(disk) = &disk {
+                    disk.scopes()?
+                        .find_map(|source| source.and_then(|scope| candidate(&scope)).transpose())
+                        .transpose()?
+                } else {
+                    scopes
+                        .iter()
+                        .find_map(|source| candidate(source).transpose())
+                        .transpose()?
+                };
                 let Some(scope) = chosen else {
                     continue;
                 };

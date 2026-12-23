@@ -4,8 +4,12 @@ Use `rusql::Database` (also `DiskDatabase` / `v2::Database`) and the default `ru
 for persistent databases larger than process memory. Rows, row identities,
 secondary index entries, transaction changes and blocking query results stay in
 page or scratch files. RAM holds schema/metadata, the configured page cache,
-bounded sort runs/merge readers and individual decoded records. No SQL operation
-reconstructs a row-bearing Catalog or falls back to the resident reference engine.
+bounded sort runs/merge readers and individual decoded records. Persistent base
+tables stay on disk when a statement writes to a temporary table. Temporary
+destinations live in the connection's catalog. `INSERT … SELECT` and
+`CREATE TEMP TABLE … AS SELECT` materialize the selected output for that
+destination. `UPDATE … FROM` can replay its source from disk. Keep temporary
+results within process memory.
 
 ```sh
 cargo run --release -- app.disk --atomic -f examples/embedded.sql

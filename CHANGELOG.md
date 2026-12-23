@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Read persistent inputs for temporary tables from the disk statement snapshot. Preserve CTE visibility and table shadowing without copying the database into memory.
+
 - Bound memory for persistent `CREATE TABLE AS SELECT` when output types need inference. Reuse the completed result for batched writes and leave unrelated physical indexes untouched.
 
 - Fix CSV and bulk imports into a temporary table that shadows a persistent table. Apply AUTOINCREMENT to streamed rows and preserve its counter across savepoint rollback. Release the implicit writer after a failed page write.

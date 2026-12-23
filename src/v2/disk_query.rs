@@ -371,6 +371,25 @@ impl<'a> Context<'a> {
             None => self.table(name),
         }
     }
+    pub(crate) fn select_into_temp(
+        &self,
+        query: &Statement,
+        b: &Bindings<'_>,
+    ) -> Result<QueryResult> {
+        execute(self.source, query, b, self.limits, self.config)
+    }
+    pub(crate) fn temp_update_source(
+        &self,
+        from: &crate::ast::TableRef,
+        b: &Bindings<'_>,
+    ) -> Result<UpdateSource> {
+        let (layout, rows) = from_rows(self.source, from, b, self.limits, self.config)?;
+        let names = layout
+            .into_iter()
+            .map(|(table, column, collation)| (Rc::from(table), Rc::from(column), collation))
+            .collect();
+        Ok(UpdateSource { names, rows })
+    }
     pub(crate) fn local_table(&self, name: &str) -> Result<Option<&Table>> {
         Ok(self.local(name)?.map(|local| &local.table))
     }
@@ -523,6 +542,20 @@ pub(crate) fn execute(
         columns: output.columns,
         rows,
     })
+}
+
+/// Restart the source for each target row without retaining it in RAM.
+pub(crate) struct UpdateSource {
+    names: Names,
+    rows: Relation,
+}
+impl UpdateSource {
+    pub(crate) fn scopes(&self) -> Result<impl Iterator<Item = Result<Scope>> + '_> {
+        Ok(self
+            .rows
+            .iter()?
+            .map(|item| Ok(crate::exec::scope_from_row(&self.names, &item?))))
+    }
 }
 
 /// Source column labels (table, column, collation) and the spilled relation.

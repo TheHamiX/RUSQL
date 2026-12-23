@@ -2667,7 +2667,7 @@ fn mutate(
         }
     }
     if statement_is_temporary(&tx.state.catalog, s) {
-        return execute_temporary(tx, before, s, b, options);
+        return execute_temporary(tx, s, b, options);
     }
     if let Some(table) = target {
         if let Some(view) = tx.state.catalog.dml_view(table).cloned() {
@@ -3677,26 +3677,15 @@ fn statement_is_temporary(catalog: &Catalog, statement: &Statement) -> bool {
 
 fn execute_temporary(
     tx: &mut Transaction,
-    before: &Snapshot,
     statement: &Statement,
     b: &Bindings<'_>,
     options: &Options,
 ) -> crate::Result<QueryResult> {
+    // Only the connection-local destination is resident. Read SELECTs,
+    // UPDATE sources and subqueries through the original disk bindings,
+    // which also preserve lexical CTEs and statement-start visibility.
     let mut working = tx.state.catalog.clone();
-    for (name, table) in working.tables.iter_mut() {
-        let mut rows = Vec::new();
-        for item in before.scan_main(name)? {
-            let (_, row) = item?;
-            rows.push(row);
-        }
-        table.rows = rows;
-        table.rebuild_indexes()?;
-    }
-    let snapshot = working.clone();
-    let resident = Bindings::Resident { bindings: b };
-    let result = crate::query::with_catalog(&snapshot, &resident, options.query_limits, |bound| {
-        crate::exec::execute_stmt_bound(&mut working, statement, bound, options.query_limits)
-    });
+    let result = crate::exec::execute_stmt_bound(&mut working, statement, b, options.query_limits);
     if result.is_ok() || b.partial_statement() {
         tx.state.catalog.temp = working.temp;
     }

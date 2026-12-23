@@ -301,6 +301,34 @@ fn disk_memory_child() {
             }
             assert_eq!(count, rows);
         }
+        "temporary" => {
+            // The temporary result fits in a few bytes. None of these writes
+            // should reconstruct the wide persistent table in memory.
+            db.begin().unwrap();
+            db.execute_batch(
+                "CREATE TEMP TABLE local(id INTEGER PRIMARY KEY, n INT);
+                INSERT INTO local SELECT id, length(payload) FROM big WHERE id=0;
+                CREATE TEMP TABLE highest AS SELECT max(id) AS id FROM big;
+                UPDATE local SET n=b.id FROM big AS b WHERE b.id=1;
+                INSERT INTO local VALUES(2,(SELECT count(*) FROM big));",
+            )
+            .unwrap();
+            assert_eq!(
+                scalar(&db, "SELECT id FROM highest"),
+                Value::Integer(rows as i64 - 1)
+            );
+            assert_eq!(
+                scalar(&db, "SELECT n FROM local WHERE id=0"),
+                Value::Integer(1)
+            );
+            assert_eq!(
+                scalar(&db, "SELECT n FROM local WHERE id=2"),
+                Value::Integer(rows as i64)
+            );
+            db.rollback().unwrap();
+            assert!(db.query("SELECT * FROM local").is_err());
+            println!("temp_input_rows={rows}");
+        }
         "create_as" => {
             // The CTE forces runtime type inference, including a BLOB column
             // whose aggregate size alone exceeds the address-space ceiling.
@@ -542,6 +570,7 @@ fn run_phases(rows: usize, size: usize, large: bool) {
         "read",
         "operators",
         "windows",
+        "temporary",
         "create_as",
         "full_writes",
         "constraints",

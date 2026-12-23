@@ -670,7 +670,11 @@ pub(crate) fn insert_source_rows(
                 "INSERT query width does not match target columns",
             ));
         }
-        let QueryResult::Select { rows, .. } = run(query, bound)? else {
+        let selected = match bound.disk_context() {
+            Some(context) => context.select_into_temp(query, bound)?,
+            None => run(query, bound)?,
+        };
+        let QueryResult::Select { rows, .. } = selected else {
             return Err(Error::new("INSERT source requires a read query"));
         };
         Ok(rows)

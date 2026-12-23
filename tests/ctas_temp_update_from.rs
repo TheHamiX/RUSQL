@@ -1117,3 +1117,37 @@ fn schema_text_and_dump_include_ctas_but_exclude_temp_tables() {
     );
     assert!(restored.execute_sql("SELECT * FROM local_secret").is_err());
 }
+
+#[test]
+fn temp_mutations_read_statement_snapshot_including_ctes_and_main_under_shadowing() {
+    for (engine, mut db) in engines() {
+        db.execute_sql("CREATE TABLE t(id INTEGER PRIMARY KEY, v INT);
+            INSERT INTO t VALUES(1,10),(2,20),(3,30);
+            CREATE TEMP TABLE t(id INTEGER PRIMARY KEY, v INT);
+            WITH src AS (SELECT * FROM main.t WHERE id<3) INSERT INTO temp.t SELECT id,v FROM src;
+            CREATE TEMP TABLE summary AS SELECT max(v) AS maxval FROM main.t;
+            WITH src AS (SELECT id,v FROM main.t) UPDATE temp.t SET v=src.v+1 FROM src WHERE t.id=src.id;
+            UPDATE temp.t SET v = (SELECT max(v) FROM temp.t) + (SELECT maxval FROM summary);
+            INSERT INTO temp.t SELECT 3, (SELECT sum(v) FROM temp.t);
+            DELETE FROM temp.t WHERE id IN (SELECT id FROM main.t WHERE v=20)")
+            .unwrap_or_else(|e|panic!("{engine}: {e}"));
+        assert_eq!(
+            db.rows("SELECT id,v FROM temp.t ORDER BY id"),
+            vec![vec![i(1), i(51)], vec![i(3), i(102)]],
+            "{engine}"
+        );
+        assert_eq!(
+            db.rows("SELECT sum(v) FROM main.t"),
+            vec![vec![i(60)]],
+            "{engine}"
+        );
+        assert!(db
+            .execute_sql("INSERT INTO temp.t SELECT * FROM main.t")
+            .is_err());
+        assert_eq!(
+            db.rows("SELECT count(*) FROM temp.t"),
+            vec![vec![i(2)]],
+            "{engine}"
+        );
+    }
+}
