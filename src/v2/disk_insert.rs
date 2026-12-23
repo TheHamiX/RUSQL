@@ -3,12 +3,35 @@
 //! boundary, so snapshots never share mutable state with a later statement.
 use super::*;
 
+/// The plan is local to a run of inserts. A schema change, savepoint, or
+/// other statement first takes a snapshot and invalidates it, even when a
+/// capacity flush has already emptied the batch.
+#[derive(Default)]
+pub(super) struct InsertBuffer {
+    batch: PageBatch,
+    plan: Option<InsertPlan>,
+}
+
+struct InsertPlan {
+    name: String,
+    columns: Vec<String>,
+    positions: Vec<usize>,
+    tid: TableId,
+    rowid: Option<usize>,
+    auto: Option<usize>,
+    indexes: Vec<super::super::plan::IndexInfo>,
+    unique: Vec<crate::conflict::UniqueKey>,
+    key_indexes: Vec<usize>,
+}
+
 impl Transaction {
     pub(super) fn flush_inserts(&self) -> Result<()> {
-        self.inserts
+        let mut buffer = self
+            .inserts
             .lock()
-            .map_err(|_| Error::new(ErrorKind::NotCommitted, "insert buffer poisoned"))?
-            .flush_shared(&self.rows)?;
+            .map_err(|_| Error::new(ErrorKind::NotCommitted, "insert buffer poisoned"))?;
+        buffer.plan = None;
+        buffer.batch.flush_shared(&self.rows)?;
         Ok(())
     }
 
@@ -34,7 +57,6 @@ impl Transaction {
         };
         let catalog = &self.state.catalog;
         if self.recheck
-            || !self.savepoints.is_empty()
             || !returning.is_empty()
             || table.contains('.')
             || !local_writes(catalog)
@@ -48,83 +70,104 @@ impl Transaction {
         let Some(definition) = catalog.tables.get(&name) else {
             return Ok(None);
         };
-        // One exact, binary integer key has no lossy or nullable components.
-        // Expression, partial and composite indexes use the general writer.
-        if definition.indexes.len() != 1
-            || catalog
-                .constraints
-                .get(&name)
-                .is_some_and(|v| !v.is_empty())
-            || definition.columns.iter().any(|c| c.autoincrement)
-        {
-            return Ok(None);
-        }
-        let index = definition.indexes.values().next().expect("single index");
-        let [key] = index.keys.as_slice() else {
-            return Ok(None);
-        };
-        let Expr::Column {
-            table: None,
-            name: column,
-        } = &key.expr
-        else {
-            return Ok(None);
-        };
-        let Some(pk) = definition.column_index(column) else {
-            return Ok(None);
-        };
-        let col = &definition.columns[pk];
-        if !index.unique
-            || index.where_clause.is_some()
-            || !key.collation.is_binary()
-            || !col.primary_key
-            || col.data_type != crate::value::DataType::Integer
-            || !col.collation.unwrap_or_default().is_binary()
-            || self.rows.get(&layout_marker())?.as_deref() != Some(INDEX_LAYOUT)
-        {
-            return Ok(None);
-        }
-        let tid = table_id(&self.state, &name)?;
-        let positions = insert_positions(definition, columns)?;
-        let row = insert_values(definition, &positions, exprs, b)?;
-        crate::conflict::check_row_in(catalog, definition, &row, b, false)?;
-        let Value::Integer(rowid) = row[pk] else {
-            return Err(sql_error("invalid INTEGER PRIMARY KEY").into());
-        };
-        let prefix = index_prefix(tid, 0, &row[pk..=pk]);
-        let pending = self
+        let mut buffer = self
             .inserts
-            .get_mut()
+            .lock()
             .map_err(|_| Error::new(ErrorKind::NotCommitted, "insert buffer poisoned"))?;
-        pending.ensure_valid()?;
-        let duplicate = if pending.contains_prefix(&prefix) {
-            true
-        } else {
-            let mut end = prefix.clone();
-            end.extend([number(u64::MAX), Value::Null]);
-            self.rows
-                .scan(Some(prefix.clone()), Some(end))
-                .next()
-                .transpose()?
-                .is_some()
-        };
-        if duplicate {
-            b.step(1)?;
-            let keys = crate::conflict::unique_keys_in(catalog, definition, false)?;
-            return Err(crate::conflict::unique_error(&keys[0]).into());
+        let InsertBuffer { batch, plan } = &mut *buffer;
+        batch.ensure_valid()?;
+        if plan
+            .as_ref()
+            .is_none_or(|p| p.name != name || p.columns != *columns)
+        {
+            if self.rows.get(&layout_marker())?.as_deref() != Some(INDEX_LAYOUT) {
+                return Ok(None);
+            }
+            let unique = crate::conflict::unique_keys_in(catalog, definition, false)?;
+            *plan = Some(InsertPlan {
+                positions: insert_positions(definition, columns)?,
+                tid: table_id(&self.state, &name)?,
+                rowid: integer_primary_key(definition),
+                auto: definition.columns.iter().position(|c| c.autoincrement),
+                indexes: super::super::plan::index_definitions(catalog, definition),
+                key_indexes: conflict_index_numbers(catalog, definition, &unique)?,
+                unique,
+                columns: columns.clone(),
+                name,
+            });
+        }
+        let plan = plan.as_ref().expect("plan initialized");
+        let mut auto_base = 0;
+        if plan.auto.is_some() {
+            // When there is no counter yet the normal path derives the base
+            // by scanning a snapshot, including rows from earlier imports.
+            let Some(base) = autoincrement_counter(self, &plan.name)? else {
+                return Ok(None);
+            };
+            auto_base = base;
+        }
+        let mut row = insert_values(definition, &plan.positions, exprs, b)?;
+        assign_autoincrement(&mut row, plan.auto, auto_base)?;
+        crate::conflict::check_row_in(catalog, definition, &row, b, false)?;
+        if !plan.unique.is_empty() {
+            // Use the ordinary full-value comparison for partial, collated
+            // and digested keys, including a match still in the insert buffer.
+            let matches = disk_conflicts(
+                self,
+                definition,
+                plan.tid,
+                &plan.unique,
+                &plan.key_indexes,
+                &row,
+                None,
+                Some(batch),
+                b,
+            )?;
+            if let Some((i, _, _)) = matches.first() {
+                return Err(crate::conflict::unique_error(&plan.unique[*i]).into());
+            }
         }
         let mut next_row = self.state.next_row;
         let rid = RowId(next(&mut next_row)?);
+        let rowid = match plan.rowid.and_then(|i| row.get(i)) {
+            Some(Value::Integer(n)) => *n,
+            _ => rid.0 as i64,
+        };
         let encoded = encode_row(&row, options.pager_options.max_value_bytes)?;
-        let mut index = prefix;
-        index.push(number(rid.0));
+        // No statement savepoint on this path. Evaluate every expression and
+        // check separator sizes before staging even the first entry. Only an
+        // I/O failure (which fences the transaction) can then interrupt a row.
+        let mut entries = Vec::with_capacity(plan.indexes.len());
+        for (i, index) in plan.indexes.iter().enumerate() {
+            if let Some(parts) = crate::index::key_for_parts(
+                definition,
+                &index.keys,
+                index.where_clause.as_ref(),
+                &row,
+            )? {
+                let (key, digested) = index_key(plan.tid, i, rid, &parts);
+                if !crate::storage::pager::key_fits(&key) {
+                    return Err(sql_error("index key does not fit a page").into());
+                }
+                entries.push((key, Vec::new()));
+                if digested {
+                    entries.push((index_flag_key(plan.tid, i), vec![1]));
+                }
+            }
+        }
         b.step(0)?;
-        // Fixed-width keys always fit. A physical flush failure fences the
-        // private pager, and cannot publish either part of a row.
-        pending.put(&mut self.rows, row_key(tid, rid), encoded)?;
-        pending.put(&mut self.rows, index, Vec::new())?;
+        batch.put(&mut self.rows, row_key(plan.tid, rid), encoded)?;
+        for (key, value) in entries {
+            batch.put(&mut self.rows, key, value)?;
+        }
+        let auto = plan.auto;
+        drop(buffer);
         self.state.next_row = next_row;
-        if !catalog.stats.is_empty() {
+        if auto.is_some() {
+            commit_autoincrement(&row, auto, &mut auto_base);
+            store_autoincrement(self, table, auto_base);
+        }
+        if !self.state.catalog.stats.is_empty() {
             self.state.catalog.invalidate_stats_for_dml(table);
             super::super::write_batch::sync_stats(&self.state.catalog, &mut self.state.metadata);
         }
@@ -173,6 +216,83 @@ pub(super) fn insert_values(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn staged_indexes_rebind_after_ddl_and_do_not_retain_partial_edits() {
+        let scratch = TemporaryStore::new().unwrap();
+        let mut db = Database::open(&scratch.0).unwrap();
+        db.execute_batch("CREATE TABLE t(k INT PRIMARY KEY,s TEXT, ok INT, CHECK(ok >= 0)); BEGIN")
+            .unwrap();
+        let stmt = db.prepare("INSERT INTO t VALUES(?1,?2,?3)").unwrap();
+        let add = |db: &mut Database, id, text: &str, ok| {
+            db.execute_prepared(
+                &stmt,
+                &[
+                    Value::Integer(id),
+                    Value::Text(text.into()),
+                    Value::Integer(ok),
+                ],
+            )
+        };
+        let name = "LONGvalue".repeat(40);
+        add(&mut db, 1, &name, 1).unwrap();
+        db.execute_sql("CREATE UNIQUE INDEX filtered ON t(lower(s)) WHERE ok>0")
+            .unwrap();
+        assert!(add(&mut db, 2, &name.to_lowercase(), 1).is_err());
+        add(&mut db, 2, &name, 0).unwrap();
+        assert!(add(&mut db, 3, "check failed", -1).is_err());
+        add(&mut db, 3, "valid", 1).unwrap();
+        db.execute_sql("CREATE INDEX derived ON t(json_extract(s,'$.k')) WHERE ok=2")
+            .unwrap();
+        assert!(add(&mut db, 4, "malformed", 2).is_err());
+        add(&mut db, 4, r#"{"k":42}"#, 2).unwrap();
+        db.execute_sql("DROP INDEX filtered").unwrap();
+        add(&mut db, 5, &name, 1).unwrap();
+        db.commit().unwrap();
+        let rows = db
+            .query("SELECT k FROM t WHERE ok=2 AND json_extract(s,'$.k')=42")
+            .unwrap()
+            .collect::<crate::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(rows, vec![vec![Value::Integer(4)]]);
+        assert_eq!(
+            db.query("PRAGMA integrity_check")
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap(),
+            vec![Value::Text("ok".into())]
+        );
+    }
+
+    #[test]
+    fn oversized_secondary_key_fails_before_any_part_of_a_row_is_staged() {
+        let scratch = TemporaryStore::new().unwrap();
+        let mut db = Database::open(&scratch.0).unwrap();
+        let names = (0..64).map(|i| format!("s{i}")).collect::<Vec<_>>();
+        let columns = names
+            .iter()
+            .map(|name| format!("{name} TEXT"))
+            .collect::<Vec<_>>()
+            .join(",");
+        db.execute_batch(&format!("CREATE TABLE t(k INTEGER PRIMARY KEY,{columns}); CREATE INDEX wide ON t({}); BEGIN; INSERT INTO t(k) VALUES(1)",names.join(","))).unwrap();
+        let values = vec!["'1234567890123456789012345678901'"; 64].join(",");
+        let err = db
+            .execute_sql(&format!("INSERT INTO t VALUES(2,{values})"))
+            .unwrap_err();
+        assert!(err.to_string().contains("index key does not fit"), "{err}");
+        db.execute_batch("INSERT INTO t(k) VALUES(2); COMMIT")
+            .unwrap();
+        assert_eq!(db.query("SELECT k FROM t").unwrap().count(), 2);
+        assert_eq!(
+            db.query("PRAGMA integrity_check")
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap(),
+            vec![Value::Text("ok".into())]
+        );
+    }
+
     #[test]
     fn failed_flush_fences_all_further_reads_and_writes_until_rollback() {
         let scratch = TemporaryStore::new().unwrap();

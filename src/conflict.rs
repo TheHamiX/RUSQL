@@ -266,7 +266,7 @@ fn check_row_for(
     if let Some(error) = non_null_violation(&table.columns, row) {
         return Err(error);
     }
-    let scope = row_scope(table, row);
+    let mut scope = None;
     for constraint in constraints.into_iter().flatten() {
         match inner(constraint) {
             TableConstraint::PrimaryKey { columns } => {
@@ -276,7 +276,8 @@ fn check_row_for(
                 }
             }
             TableConstraint::Check { expr } => {
-                let value = eval_expr_bound(expr, &scope, None, bindings)?;
+                let scope = scope.get_or_insert_with(|| row_scope(table, row));
+                let value = eval_expr_bound(expr, scope, None, bindings)?;
                 if !value.is_null() && !sql_truthy(&value)? {
                     return Err(Error::new(format!(
                         "CHECK constraint failed on table '{}'",

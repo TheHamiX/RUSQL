@@ -95,11 +95,15 @@ to evict entries. Committed snapshots share one schema per generation.
 Cached schemas do not keep a snapshot or a page lease alive.
 
 The pager caches decoded nodes and batches changes to touched pages. The
-write buffer targets 1 MiB plus an individual large record. Eligible prepared
-inserts within an explicit transaction share a private write batch. A snapshot,
-read, savepoint, other DML or commit first makes staged rows visible to the
-writer. Peer connections keep reading the committed root. A failed physical
-flush requires rollback. Small internal relations stay in RAM up to the lesser
+write buffer targets 1 MiB plus an individual large record. Single-row inserts
+of literals or bound values can share a private batch inside transactions,
+atomic scripts and SQL restores. The writer checks unique keys, partial and
+expression indexes, CHECK constraints and AUTOINCREMENT before acknowledging
+each row. Triggers, foreign keys, conflict clauses and RETURNING use the
+general statement path. A snapshot, read, savepoint, other DML or commit
+first makes staged rows visible to the writer. Rolling back a script or
+savepoint discards both staged entries and later pages. Peer connections
+keep reading the committed root. A failed physical flush requires rollback. Small internal relations stay in RAM up to the lesser
 of 128 KiB and the sort run budget, then switch to checksummed scratch files.
 
 Disk windows sort normalized partition and ordering keys in bounded runs.

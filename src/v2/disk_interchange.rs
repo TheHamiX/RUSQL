@@ -151,8 +151,7 @@ impl Database {
                         self.rollback()?;
                     } else {
                         let tx = self.tx.as_mut().unwrap();
-                        tx.rows.restore(&save)?;
-                        tx.state = state;
+                        tx.restore(&save, state)?;
                     }
                 }
                 Err(error)

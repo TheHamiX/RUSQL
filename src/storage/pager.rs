@@ -1504,7 +1504,7 @@ fn first_key(node: &Node) -> Key {
 }
 // Keep the separator limit identical across individual, batched and legacy
 // writes. The packed form never uses more bytes than the original format.
-fn key_fits(key: &[Value]) -> bool {
+pub(crate) fn key_fits(key: &[Value]) -> bool {
     let mut left = (PAYLOAD - 4) / 2 - 8 - 4;
     for value in key {
         let Some(remaining) = left.checked_sub(value.encoded_len().saturating_add(4)) else {

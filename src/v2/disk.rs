@@ -102,6 +102,18 @@ fn decode_row(b: &[u8]) -> crate::Result<Row> {
     }
     Ok(x.puts.remove(0).2)
 }
+fn integer_primary_key(definition: &Table) -> Option<usize> {
+    let mut keys = definition
+        .columns
+        .iter()
+        .enumerate()
+        .filter(|(_, column)| column.primary_key);
+    let (index, column) = keys.next()?;
+    if keys.next().is_some() || column.data_type != crate::value::DataType::Integer {
+        return None;
+    }
+    Some(index)
+}
 /// SQLite-style rowid of the row just inserted. Tables with a single INTEGER
 /// primary key expose that key; other tables fall back to the internal row
 /// identifier.
@@ -113,17 +125,9 @@ fn inserted_rowid(tx: &Transaction, table: &str, internal: u64) -> i64 {
     let Some(definition) = tx.state.catalog.get_table(&table).ok() else {
         return internal as i64;
     };
-    let mut keys = definition
-        .columns
-        .iter()
-        .enumerate()
-        .filter(|(_, column)| column.primary_key);
-    let Some((index, column)) = keys.next() else {
+    let Some(index) = integer_primary_key(definition) else {
         return internal as i64;
     };
-    if keys.next().is_some() || column.data_type != crate::value::DataType::Integer {
-        return internal as i64;
-    }
     tx.rows
         .get(&row_key(identity.id, RowId(internal)))
         .ok()
@@ -947,11 +951,21 @@ impl Iterator for Cursor {
 struct Transaction {
     state: State,
     rows: DiskTxn,
-    inserts: Mutex<PageBatch>,
+    inserts: Mutex<insert::InsertBuffer>,
     savepoints: Vec<SavepointEntry>,
     // A partial FAIL statement can leave changes pending even after an error.
     // Conservatively recheck at every boundary for the rest of this transaction.
     recheck: bool,
+}
+impl Transaction {
+    /// Each of these savepoints was taken with an empty insert buffer. A
+    /// rollback must discard the in-memory suffix as well as the pages.
+    fn restore(&mut self, save: &super::disk_store::DiskSavepoint, state: State) -> Result<()> {
+        self.rows.restore(save)?;
+        self.inserts = Mutex::default();
+        self.state = state;
+        Ok(())
+    }
 }
 struct SavepointEntry {
     name: String,
@@ -1303,8 +1317,7 @@ impl Database {
             }
             Err(e) => {
                 let tx = self.tx.as_mut().unwrap();
-                tx.rows.restore(&save)?;
-                tx.state = old;
+                tx.restore(&save, old)?;
                 if own {
                     self.rollback()?
                 }
@@ -1486,8 +1499,7 @@ impl Database {
             .ok_or_else(|| Error::new(ErrorKind::Sql, format!("no such savepoint: {name}")))?;
         let rows = tx.savepoints[index].rows.clone();
         let state = tx.savepoints[index].state.clone();
-        tx.rows.restore(&rows)?;
-        tx.state = state;
+        tx.restore(&rows, state)?;
         tx.savepoints.truncate(index + 1);
         Ok(())
     }
@@ -1642,12 +1654,10 @@ impl Database {
                 Ok(out)
             }
             Err(e) => {
-                if let Some(t) = self.tx.as_mut() {
-                    t.rows.restore(&save)?;
-                    t.state = state;
-                }
                 if own {
                     self.rollback()?;
+                } else if let Some(t) = self.tx.as_mut() {
+                    t.restore(&save, state)?;
                 }
                 Err(e)
             }
@@ -1802,16 +1812,14 @@ impl Database {
                 self.spill,
             )?);
         }
-        if !defer {
-            if let Some(tx) = &mut self.tx {
-                if let Some(rowid) = tx.stage_insert(s, &bindings, &self.options)? {
-                    self.changes = 1;
-                    self.last_insert_rowid = rowid;
-                    return Ok(QueryResult::Command {
-                        tag: "INSERT".into(),
-                        affected: 1,
-                    });
-                }
+        if let Some(tx) = &mut self.tx {
+            if let Some(rowid) = tx.stage_insert(s, &bindings, &self.options)? {
+                self.changes = 1;
+                self.last_insert_rowid = rowid;
+                return Ok(QueryResult::Command {
+                    tag: "INSERT".into(),
+                    affected: 1,
+                });
             }
         }
         let own = self.tx.is_none();
@@ -1893,8 +1901,7 @@ impl Database {
             }
             Err(e) if rollback => {
                 if let Some(tx) = self.tx.as_mut() {
-                    tx.rows.restore(&save)?;
-                    tx.state = old;
+                    tx.restore(&save, old)?;
                 }
                 self.rollback()?;
                 Err(e)
@@ -1910,8 +1917,7 @@ impl Database {
             }
             Err(e) => {
                 let tx = self.tx.as_mut().unwrap();
-                tx.rows.restore(&save)?;
-                tx.state = old;
+                tx.restore(&save, old)?;
                 if own {
                     self.rollback()?
                 }
@@ -2057,6 +2063,19 @@ fn scope(table: &Table, row: &Row) -> crate::eval::Scope {
     }
     scope
 }
+fn autoincrement_counter(tx: &Transaction, key: &str) -> crate::Result<Option<i64>> {
+    tx.state
+        .metadata
+        .get(&format!("autoinc:{key}"))
+        .map(|bytes| {
+            let value = bytes
+                .as_slice()
+                .try_into()
+                .map_err(|_| sql_error("invalid AUTOINCREMENT counter"))?;
+            Ok(i64::from_le_bytes(value))
+        })
+        .transpose()
+}
 fn autoincrement_base(
     tx: &Transaction,
     before: &Snapshot,
@@ -2064,12 +2083,8 @@ fn autoincrement_base(
     definition: &Table,
     ci: usize,
 ) -> crate::Result<i64> {
-    let key = format!("autoinc:{}", table.to_ascii_lowercase());
-    if let Some(bytes) = tx.state.metadata.get(&key) {
-        if let Ok(bytes) = <&[u8; 8]>::try_from(bytes.as_slice()) {
-            return Ok(i64::from_le_bytes(*bytes));
-        }
-        return Err(sql_error("invalid AUTOINCREMENT counter"));
+    if let Some(value) = autoincrement_counter(tx, &table.to_ascii_lowercase())? {
+        return Ok(value);
     }
     let mut base = 0i64;
     if definition.columns.get(ci).is_some_and(|c| c.autoincrement) {
@@ -2269,6 +2284,21 @@ fn disk_conflicts(
     Ok(out)
 }
 
+fn assign_autoincrement(
+    row: &mut Row,
+    auto_col: Option<usize>,
+    auto_base: i64,
+) -> crate::Result<()> {
+    if let Some(ci) = auto_col {
+        if row[ci].is_null() {
+            let next = auto_base
+                .checked_add(1)
+                .ok_or_else(|| sql_error("AUTOINCREMENT counter exhausted"))?;
+            row[ci] = Value::Integer(next);
+        }
+    }
+    Ok(())
+}
 fn commit_autoincrement(row: &Row, auto_col: Option<usize>, auto_base: &mut i64) {
     if let Some(ci) = auto_col {
         if let Some(Value::Integer(value)) = row.get(ci) {
@@ -2296,14 +2326,7 @@ fn insert_disk_candidate(
     spill: Config,
     depth: usize,
 ) -> crate::Result<Option<Row>> {
-    if let Some(ci) = auto_col {
-        if row[ci].is_null() {
-            let next = auto_base
-                .checked_add(1)
-                .ok_or_else(|| sql_error("AUTOINCREMENT counter exhausted"))?;
-            row[ci] = Value::Integer(next);
-        }
-    }
+    assign_autoincrement(&mut row, auto_col, *auto_base)?;
     if algorithm == ConflictAlgorithm::Replace {
         crate::conflict::apply_replace_defaults(&definition.columns, &mut row);
     }
