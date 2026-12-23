@@ -27,10 +27,15 @@ A database at path `NAME` owns these files:
 
 Import and migration may leave `NAME.journal`, `NAME.wal`,
 `NAME.migration-incomplete` and source-side files; they are not part of the
-live family. Every file of the family carries the same 16-byte database id:
-the journal header, every root record in a journal frame, the checkpoint
-record, the checkpoint payload, the page file header and the root manifest
-must agree.
+live family. The family carries two independent 16-byte identities:
+
+- The journal identity ties the WAL header to the checkpoint header: those two
+  must agree.
+- The page identity ties the page file header, every root record in a journal
+  frame, the checkpoint payload and the root manifest: those must agree.
+
+The journal creates its identity and the page file creates its own; the two
+need not be equal.
 
 ## Journal (`NAME`)
 
@@ -41,7 +46,7 @@ Header, 64 bytes:
 | 0 | 8 | magic `RUSQLW2\0` |
 | 8 | 4 | format version `1` |
 | 12 | 4 | header length `64` |
-| 16 | 16 | database id |
+| 16 | 16 | journal identity |
 | 32 | 8 | base commit sequence |
 | 40 | 8 | base LSN |
 | 48 | 4 | CRC-32C of bytes `0..48` |
@@ -73,7 +78,7 @@ journal payload limit for a disk database is therefore 44 bytes.
 | Root record offset | Size | Field |
 | ---: | ---: | --- |
 | 0 | 4 | magic `DPR1` |
-| 4 | 16 | database id |
+| 4 | 16 | page identity |
 | 20 | 8 | root page id (`0` is an empty tree) |
 | 28 | 8 | generation, equal to the frame commit sequence |
 | 36 | 8 | LSN of the page lineage, nondecreasing across commits |
@@ -91,7 +96,7 @@ Total size is `48 + N` bytes.
 | Offset | Size | Field |
 | ---: | ---: | --- |
 | 0 | 8 | magic `RUSQLC2\0` |
-| 8 | 16 | database id |
+| 8 | 16 | journal identity |
 | 24 | 8 | checkpoint sequence |
 | 32 | 8 | payload length `N` (at most 44 for a disk database) |
 | 40 | N | disk-root record whose generation equals the checkpoint sequence |
@@ -110,7 +115,7 @@ Page 0 is a 4096-byte file header:
 | 0 | 8 | magic `RUSQLPG2` |
 | 8 | 4 | format version `1` |
 | 12 | 4 | page size `4096` |
-| 16 | 16 | database id |
+| 16 | 16 | page identity |
 | 32 | 4 | CRC-32C of bytes `0..32` |
 | 36 | 4060 | zero |
 
@@ -168,7 +173,7 @@ Exactly 52 bytes:
 | Offset | Size | Field |
 | ---: | ---: | --- |
 | 0 | 8 | magic `RUSQLP2\0` |
-| 8 | 16 | database id |
+| 8 | 16 | page identity |
 | 24 | 8 | root page id |
 | 32 | 8 | generation |
 | 40 | 8 | LSN |
@@ -285,20 +290,20 @@ invariant name and a detail naming the page id, frame offset or file involved.
 | `checkpoint.length` | checkpoint length is over the limit or disagrees with its declared payload |
 | `checkpoint.marker` | the `DONE` completion marker is missing |
 | `checkpoint.checksum` | the checkpoint checksum fails |
-| `checkpoint.identity` | the checkpoint names another database or another page file |
+| `checkpoint.identity` | the checkpoint header names another journal identity, or the checkpoint root names another page identity |
 | `checkpoint.record` | the checkpoint payload is not a disk-root record |
 | `checkpoint.sequence` | the checkpoint root generation differs from its sequence |
 | `root.record` | a journal frame payload is not a disk-root record |
 | `root.generation` | a root record generation differs from its frame commit sequence |
-| `root.identity` | a root record names another database id or another page file |
-| `root.monotonic` | a later root record changes the database id or lowers the LSN |
+| `root.identity` | a root record names another page identity than the page file |
+| `root.monotonic` | a later root record changes the page identity or lowers the LSN |
 | `root.checkpoint` | the newest journal root diverges from the checkpoint root |
 | `root.frontier` | the newest root generation differs from the journal frontier, or no root exists for a nonzero frontier |
 | `root.live` | the open handle serves a root that differs from the committed journal root |
 | `pages.missing` | the page file does not exist |
 | `pages.unreadable` | the page file cannot be read |
 | `pages.header` | page file header magic, version, page size, checksum or padding is wrong |
-| `pages.identity` | the page file names another database than the journal |
+| `pages.identity` | the page file names another page identity than the committed root |
 | `page.header` | a reachable page header magic, kind, reserved field or payload length is wrong |
 | `page.identity` | a reachable page slot carries another page id |
 | `page.checksum` | a reachable page checksum fails |

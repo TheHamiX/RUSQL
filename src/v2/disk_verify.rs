@@ -100,12 +100,6 @@ pub(super) fn walk_files(path: &Path) -> FileWalk {
                     continue;
                 }
             };
-            if record.id != wal.database_id {
-                report.record(
-                    "root.identity",
-                    format!("frame at offset {} names another database id", frame.offset),
-                );
-            }
             if record.generation != frame.commit_seq {
                 report.record(
                     "root.generation",
@@ -194,7 +188,7 @@ pub(super) fn walk_files(path: &Path) -> FileWalk {
     });
     let pages = verify_page_file(
         &sidecar(path, ".pages"),
-        wal.as_ref().map(|facts| facts.database_id),
+        root.as_ref().map(|record| record.id),
         live_spec,
         checkpoint_spec,
         &mut report,

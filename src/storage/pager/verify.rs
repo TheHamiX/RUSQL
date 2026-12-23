@@ -428,7 +428,7 @@ pub(crate) fn verify_page_file(
             report.record(
                 "pages.identity",
                 format!(
-                    "page file {} belongs to another database than the journal",
+                    "page file {} names another database than the committed root",
                     path.display()
                 ),
             );
