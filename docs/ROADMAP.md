@@ -56,7 +56,7 @@ triggers on views in the memory, v2 and disk engines.
 
 Delivered after 0.5.0 (unreleased): GROUPS and EXCLUDE window frames, FILTER
 on aggregates and aggregate window functions, seven date/time scalar functions,
-text JSON scalar functions with a private RUSQL JSONB envelope, PRAGMA
+text JSON functions and SQLite JSONB interchange, PRAGMA
 setters for connection-local `foreign_keys`, `case_sensitive_like`,
 `busy_timeout`, fixed `journal_mode` and transactional persisted `user_version`,
 and persisted `ANALYZE` table/index statistics with DDL/DML invalidation,
@@ -72,14 +72,16 @@ checkpoint, recovery, vacuum, import and export, with documented seeds and
 profiles, a SQLite comparison, dated reports published under
 [docs/benchmarks](benchmarks/) and no speedup claim.
 
-RUSQL still writes only its own file format and dialect; remaining catch-up is
-behavioral parity, not byte compatibility. Known SQLite gaps that still need
-work: `WITHOUT ROWID` tables, remaining built-in window functions
-(`percent_rank`, `cume_dist`, `ntile`, `lag`, `lead`, `first_value`,
-`last_value`, `nth_value`), JSON `->`/`->>` operators, aggregate/table-valued
-JSON functions, SQLite-native JSONB bytes, timezone-aware `localtime`,
-`WITHOUT ROWID`/virtual-table import, interactive CLI mode, CLI `.schema`/`.dump`
-pattern filters and writing SQLite files.
+Also delivered on the engine branch are packed pages and rows, batched
+page updates, per-generation catalog and page caching, real disk consistency
+checks, selective index joins, all eleven built-in window functions, `total`,
+`group_concat`, `string_agg`, JSON operators and JSON/JSONB aggregates.
+See [DISK.md](DISK.md#file-compatibility-and-migration) before upgrading.
+
+Known SQLite gaps include `WITHOUT ROWID` tables, table-valued JSON functions,
+timezone-aware `localtime`, `WITHOUT ROWID` and virtual-table import,
+interactive CLI mode, CLI `.schema` and `.dump` pattern filters and writing
+SQLite database files.
 Further releases may also select full index tombstone cleanup or stronger
 platform/hardware durability certification.
 The additive v2 profile below supplies immutable committed snapshot readers and

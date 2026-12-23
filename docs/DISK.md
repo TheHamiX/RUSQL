@@ -16,10 +16,9 @@ cargo run --release --bin rusql-v2 -- app.disk -e "SELECT COUNT(*) FROM projects
 
 The enhanced dialect includes joins, aggregates, GROUP BY/HAVING, DISTINCT,
 ORDER BY, compounds (UNION, UNION ALL, INTERSECT, EXCEPT), recursive and
-nonrecursive CTEs, window functions (ROW_NUMBER, RANK, DENSE_RANK and
-COUNT/SUM/AVG/MIN/MAX with PARTITION BY, ORDER BY, ROWS/RANGE/GROUPS frames,
-EXCLUDE/filtering and aggregate FILTER clauses), date/time and JSON scalar
-functions, nonlateral derived
+nonrecursive CTEs, ranking and distribution functions, LAG/LEAD, frame values
+and aggregate windows with ROWS/RANGE/GROUPS, EXCLUDE and FILTER. Other
+features include date/time, JSON and JSONB functions, nonlateral derived
 sources, correlated subqueries, constrained DML, savepoints and supported ALTER
 operations. SQL binding and
 scalar semantics are shared with the reference engine. Temporary disk
@@ -54,6 +53,61 @@ One writer is admitted at a time while earlier snapshots remain readable.
 Statement and atomic rollback restore private roots and schema frontiers.
 Metadata is bounded and transactional; snapshot metadata borrows its bounded
 schema snapshot. Column/table identities and live row IDs survive reopen.
+
+## File compatibility and migration
+
+**Make a backup before the first write.** Close other connections and use
+`--export` with the earlier binary to keep an exact snapshot. Keep the
+original files together until the upgraded copy has been checked. For a
+reversible trial, use fresh destination names. In this example, `rusql-old`
+and `rusql-new` refer to the binaries before and after the upgrade.
+
+```sh
+rusql-old original.db --export before-upgrade.snapshot
+rusql-new trial.db --import before-upgrade.snapshot
+rusql-new trial.db -e 'PRAGMA integrity_check'
+```
+
+The disk reader accepts legacy PGV2 leaf and branch kinds 1 and 2 alongside
+packed kinds 4 and 5. The new writer stores short values up to 384 bytes
+inline and uses overflow pages for larger ones. The R2R1 row encoding uses
+variable-length integer fields and preserves floating-point bits. Legacy
+rows remain readable. Existing files can contain both formats after a write.
+Earlier binaries cannot read packed pages. To roll back, use the original
+backup or move compatible schema and data via a SQL dump and restore. Test
+restore separately if the schema uses newer SQL features. SQL dumps do not
+preserve every internal identity or item of metadata.
+
+Layout 4 evaluates JSON expressions using the new JSONB representation.
+Layout 3 with no JSON-dependent keys, predicates or checks can reuse its
+indexes immediately. Other older ordered layouts fall back to scans until
+the next persistent table write rebuilds keys in the same transaction.
+For old JSON-dependent schemas a full check requests an upgrade first.
+Failed upgrades and transaction rollback retain the original committed root.
+Unknown layout markers block writes. Ordinary BLOB values stay unchanged.
+
+## Reads, writes and checks
+
+Each connection has a 32-entry syntax cache. `prepare_cached` shares parsed
+statements while execution binds the current schema and parameters. Set
+`set_statement_cache_capacity(0)` to disable it or call `clear_statement_cache`
+to evict entries. Committed snapshots share one schema per generation.
+Cached schemas do not keep a snapshot or a page lease alive.
+
+The pager caches decoded nodes and batches changes to touched pages. The
+write buffer targets 1 MiB plus an individual large record. Eligible prepared
+inserts within an explicit transaction share a private write batch. A snapshot,
+read, savepoint, other DML or commit first makes staged rows visible to the
+writer. Peer connections keep reading the committed root. A failed physical
+flush requires rollback. Small internal relations stay in RAM up to the lesser
+of 128 KiB and the sort run budget, then switch to checksummed scratch files.
+
+`PRAGMA quick_check` scans live page entries, verifies their ordering and
+checks row decoding, schema and identities. `PRAGMA integrity_check` also
+recomputes index keys and partial predicates, verifies digest flags and
+entry counts, and checks local constraints including uniqueness. Both run
+against the requesting snapshot and report failures as errors. These checks
+exclude free pages, unreachable generations and cross-table foreign keys.
 
 ## Files and durable publication
 
@@ -131,7 +185,7 @@ through scans and rebuild as marker `3` on their first write.
 ### Commit, checkpoint and recovery protocol
 
 WAL frame headers and commit markers carry versioned magic, lengths, transaction
-and commit sequence numbers and CRC-32 checksums. Recovery validates the header,
+and commit sequence numbers and CRC-32C checksums. Recovery validates the header,
 checkpoint frontier and every complete frame; it rejects duplicate or gapped
 commit sequences, corrupt headers/markers and frames above the configured limit.
 Only an incomplete final frame is treated as a torn tail: it is truncated and
@@ -153,7 +207,7 @@ fail closed on corrupt or reused pages. Unknown commit outcomes require
 drop/reopen; recovery preserves either the complete old or complete new root,
 and a fresh commit can then continue with the next monotonic sequence.
 
-Each page-file header and every 4096-byte page carries a CRC-32 checksum. Page
+Each page-file header and every 4096-byte page carries a CRC-32C checksum. Page
 magic, type, reserved bytes, payload length and identity are validated on every
 read, and page generation/LSN must not exceed the snapshot or checkpoint
 frontier. Checkpoint roots are validated for page identity, checksum and page
@@ -265,7 +319,7 @@ the host default temporary directory is tmpfs. The same location is used by
 blocking operators, cascade demand stores and atomic CLI output. File and
 iterator leases clean scratch on normal completion/error/drop; abrupt process
 exit can leave scratch directories for offline cleanup. The permanent page file
-is append-only and can grow after rolled-back/updated/deleted data.
+can grow after rollbacks, updates and deletions despite page reuse.
 `Database::vacuum(DEST)` (CLI `--vacuum DEST`) streams a compacted fresh
 database that holds only live rows, schema and metadata, with bounded RAM,
 preserved identities, indexes and REAL bits, and without changing the open

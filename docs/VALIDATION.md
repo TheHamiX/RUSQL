@@ -1,3 +1,34 @@
+# Engine branch validation
+
+## Packed storage and JSON interchange
+
+The earlier entries below record the behavior of the revisions they name.
+The following checks cover the engine branch through `75a8b06` on Linux.
+
+- `cargo test --all-targets --no-fail-fast` passed 783 tests, with five
+  opt-in tests or subprocess entry points excluded from the ordinary suite.
+- Formatting, denied-warning Clippy, doc tests and `cargo +1.89.0 check
+  --all-targets` passed. The core manifest has no third-party dependencies.
+- After `cargo build --bin rusql`, run `python3 -B tests/sqlite_parity.py`.
+  With SQLite 3.54.1, seeds `20261222`, `424242`, `1`, `777` and `9999`
+  each matched 158 window and aggregate queries (6,369 result rows) and
+  95 JSONB values in both directions. This checks decoded JSON semantics.
+  Native JSONB comparisons require SQLite 3.45 or later.
+- The earlier `104a6d1` CLI created a database with legacy JSONB values,
+  a unique JSONB expression index and a partial text index. The current
+  binary read it directly, upgraded it on write, reopened it, checked
+  integrity and restored its SQL dump. Importing the pre-upgrade portable
+  backup with the earlier CLI recovered the original rows.
+- `tests/disk_integrity.rs` reproduces an old expression key and checks
+  lookup, rollback, uniqueness, upgrade, reopen and unknown layout rejection.
+  `tests/date_time_json.rs` exercises 1,000 levels, malformed input, large
+  numbers, typed extraction, path edits and native and legacy BLOBs.
+
+See [the upgrade procedure](DISK.md#file-compatibility-and-migration) before
+opening an existing file for writing.
+
+---
+
 # Deterministic fuzz, differential and corruption suites (2026-12-22)
 
 The final tree at commit `373fc6db8dce2bff3cd4b9dd6191dac8196506b6` on `main`

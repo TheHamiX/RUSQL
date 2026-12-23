@@ -192,10 +192,10 @@ readers, WAL and page projection have their own documented semantics and limits.
   `json_quote`, `json_type`, `json_valid`, `json_error_position`,
   `json_array_length` and `jsonb_*` variants) parse RFC-8259/JSON5 input,
   return SQLite-style values/NULLs and throw errors for malformed JSON,
-  invalid paths and non-JSONB BLOBs. `jsonb_*` return a private RUSQL BLOB
-  envelope; JSON `->`/`->>` operators, JSON aggregates and table-valued JSON
-  functions are not implemented; `localtime`/`utc` assume UTC. No disk format
-  or metadata fields changed.
+  invalid paths and non-JSONB BLOBs. Binary functions accept SQLite JSONB and
+  the earlier RUSQL envelope and emit SQLite JSONB. Both `->` and `->>` and
+  JSON/JSONB group aggregates are supported. `localtime` and `utc` assume UTC.
+  See [the disk upgrade notes](DISK.md#file-compatibility-and-migration).
 
 ## Compatibility and operational limits
 
@@ -254,7 +254,7 @@ temporary tables, `UPDATE ... FROM` and `INSTEAD OF` triggers on views,
 including trigger-aware schema and SQL dumps. Existing files remain readable
 and no disk format version changed. Unreleased work after 0.5.0 adds GROUPS and
 EXCLUDE window frames, aggregate and window FILTER clauses, seven date/time and
-text JSON scalar functions (JSONB uses a private RUSQL BLOB envelope),
+JSON scalar functions, JSONB interchange, JSON aggregates and operators,
 planner OR/IN index unions, covering index-only reads and cost-ordered disk
 joins with collation-safe equality probes, deterministic fuzz, property and
 differential targets for lexer/parser, SQL evaluation, WAL/page decoders,
