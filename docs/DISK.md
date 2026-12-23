@@ -65,7 +65,12 @@ bounded batches. Temporary tables retain their own rows on the connection.
 An unqualified target follows temporary-table shadowing. Use `main.name` to
 select a persistent table explicitly. Both `bulk_insert` and `import_csv`
 generate missing or NULL AUTOINCREMENT values and advance the counter for
-higher explicit IDs. Statement and savepoint rollback restore that counter.
+higher explicit IDs. Generated values follow both the saved insertion
+counter and the highest live key, including a key moved by UPDATE. A
+reverse index seek obtains the maximum when the insert plan starts. Later
+staged inserts share it. Statement and savepoint rollback restore the
+counter. An AFTER trigger that inserts into the same table advances the
+outer statement's sequence.
 A failed implicit write releases its writer lease. Reopen the store after a
 pager I/O failure before attempting another write.
 `connect` shares the coordinator; `snapshot` pins an immutable disk root.

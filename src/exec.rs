@@ -1927,11 +1927,7 @@ fn insert_rows(
     let auto_before = cat.get_autoincrement(table);
     let mut auto_base = auto_before.unwrap_or(0);
     if let Some(ci) = auto_col {
-        for row in &cat.get_table(table)?.rows {
-            if let Some(Value::Integer(value)) = row.get(ci) {
-                auto_base = auto_base.max(*value);
-            }
-        }
+        auto_base = auto_base.max(cat.get_table(table)?.resident_auto_max(ci));
     }
     let (col_indices, table_columns, defaults, data_types, keys, upsert) = {
         let t = cat.get_table(table)?;
@@ -2302,7 +2298,16 @@ fn insert_rows(
             }
         })();
         match outcome {
-            Ok(Some(_)) => affected += 1,
+            Ok(Some(_)) => {
+                if let Some(ci) = auto_col.filter(|_| !cat.triggers.is_empty()) {
+                    // Preserve inserts performed by an AFTER trigger before
+                    // generating the next candidate or storing our counter.
+                    auto_base = auto_base
+                        .max(cat.get_autoincrement(table).unwrap_or(0))
+                        .max(cat.get_table(table)?.resident_auto_max(ci));
+                }
+                affected += 1;
+            }
             Ok(None) => {}
             Err(error) => {
                 result = Err(error);

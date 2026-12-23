@@ -724,3 +724,30 @@ fn disk_upsert_persists_across_reopen() {
     }
     drop(std::fs::remove_dir_all(directory));
 }
+
+#[test]
+fn trigger_generated_ids_are_visible_to_later_candidates() {
+    for (engine, mut db) in engines() {
+        db.execute_sql(
+            "CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT, flag INT);
+            CREATE TRIGGER duplicate AFTER INSERT ON t WHEN new.flag=1 BEGIN
+                INSERT INTO t(flag) VALUES(2);
+            END;
+            INSERT INTO t(flag) VALUES(1),(1)",
+        )
+        .unwrap_or_else(|e| panic!("{engine}: {e}"));
+        assert_eq!(
+            db.rows("SELECT id,flag FROM t ORDER BY id"),
+            vec![
+                vec![i(1), i(1)],
+                vec![i(2), i(2)],
+                vec![i(3), i(1)],
+                vec![i(4), i(2)]
+            ],
+            "{engine}"
+        );
+        db.execute_sql("DELETE FROM t; INSERT INTO t(flag) VALUES(0)")
+            .unwrap();
+        assert_eq!(db.rows("SELECT id FROM t"), vec![vec![i(5)]], "{engine}");
+    }
+}

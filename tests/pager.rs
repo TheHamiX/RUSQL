@@ -61,6 +61,31 @@ fn splits_overflow_delete_and_snapshot_survive_reopen() {
         .unwrap();
     assert_eq!(rows.len(), 19);
     assert!(rows.windows(2).all(|p| p[0].0 < p[1].0));
+    for snapshot in [&old, &current] {
+        for (lo, hi) in [
+            (None, None),
+            (Some(50), Some(70)),
+            (Some(34), Some(266)),
+            (Some(60), Some(61)),
+            (None, Some(0)),
+            (Some(300), None),
+            (Some(100), Some(100)),
+            (Some(215), Some(17)),
+            (Some(71), None),
+            (None, Some(62)),
+        ] {
+            let mut expected = snapshot
+                .scan(lo.map(key), hi.map(key))
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            expected.reverse();
+            let reversed = snapshot
+                .scan_reverse(lo.map(key), hi.map(key))
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert_eq!(reversed, expected, "range {lo:?}..{hi:?}");
+        }
+    }
     drop(old);
     drop(current);
     drop(db);

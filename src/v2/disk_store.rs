@@ -360,6 +360,14 @@ impl DiskSnapshot {
     pub fn scan(&self, lower: Option<Vec<Value>>, upper: Option<Vec<Value>>) -> RangeCursor {
         self.pages.scan(lower, upper)
     }
+    /// Descending scan with the same inclusive lower and exclusive upper bounds as scan.
+    pub fn scan_reverse(
+        &self,
+        lower: Option<Vec<Value>>,
+        upper: Option<Vec<Value>>,
+    ) -> RangeCursor {
+        self.pages.scan_reverse(lower, upper)
+    }
     pub fn commit_seq(&self) -> u64 {
         self.pages.commit_seq
     }

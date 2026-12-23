@@ -151,7 +151,8 @@ impl Drop for PagedSnapshot {
 pub struct RangeCursor {
     snapshot: PagedSnapshot,
     stack: Vec<(PageId, usize)>,
-    pending: Option<(Arc<ReadNode>, usize)>,
+    pending: Option<(Arc<ReadNode>, std::ops::Range<usize>)>,
+    reverse: bool,
     lower: Option<Key>,
     upper: Option<Key>,
     failed: bool,
@@ -985,10 +986,18 @@ impl PagedSnapshot {
                 vec![(self.root, 0)]
             },
             pending: None,
+            reverse: false,
             lower,
             upper,
             failed: false,
         }
+    }
+    /// Visit the same half-open range as scan, starting at the highest key.
+    /// Only the search path and pending siblings are kept by the cursor.
+    pub fn scan_reverse(&self, lower: Option<Key>, upper: Option<Key>) -> RangeCursor {
+        let mut cursor = self.scan(lower, upper);
+        cursor.reverse = true;
+        cursor
     }
 }
 impl PagerWrite {
@@ -1188,25 +1197,19 @@ impl RangeCursor {
             return None;
         }
         loop {
-            if let Some((node, pos)) = &mut self.pending {
-                let i = *pos;
-                if i == node.len() {
+            if let Some((node, positions)) = &mut self.pending {
+                let next = if self.reverse {
+                    positions.next_back()
+                } else {
+                    positions.next()
+                };
+                let Some(i) = next else {
                     self.pending = None;
                     continue;
-                }
-                *pos += 1;
+                };
                 let r = node.value(i);
                 if r.deleted {
                     continue;
-                }
-                if self
-                    .upper
-                    .as_ref()
-                    .is_some_and(|b| !node.compare(i, b).is_lt())
-                {
-                    self.stack.clear();
-                    self.pending = None;
-                    return None;
                 }
                 let result = map(&self.snapshot, node.key(i), r);
                 if result.is_err() {
@@ -1226,20 +1229,24 @@ impl RangeCursor {
                     return Some(Err(e));
                 }
             };
+            let end = self
+                .upper
+                .as_ref()
+                .map_or(node.len(), |key| node.bound(key, false));
             if node.leaf() {
                 let first = self.lower.as_ref().map_or(0, |key| node.bound(key, false));
-                self.pending = Some((node, first));
+                self.pending = Some((node, first..end));
             } else {
                 let first = self
                     .lower
                     .as_ref()
                     .map_or(0, |key| node.bound(key, true).saturating_sub(1));
-                let end = self
-                    .upper
-                    .as_ref()
-                    .map_or(node.len(), |key| node.bound(key, false));
-                for i in (first..end).rev() {
-                    self.stack.push((node.child(i), depth + 1));
+                // The stack is LIFO. In reverse order, visit the last child first.
+                let children = (first..end).map(|i| (node.child(i), depth + 1));
+                if self.reverse {
+                    self.stack.extend(children);
+                } else {
+                    self.stack.extend(children.rev());
                 }
                 if self.stack.len() > 4096 {
                     self.failed = true;

@@ -19,6 +19,7 @@ struct InsertPlan {
     tid: TableId,
     rowid: Option<usize>,
     auto: Option<usize>,
+    auto_base: i64,
     indexes: Vec<super::super::plan::IndexInfo>,
     unique: Vec<crate::conflict::UniqueKey>,
     key_indexes: Vec<usize>,
@@ -90,11 +91,21 @@ impl Transaction {
                 return Ok(None);
             }
             let unique = crate::conflict::unique_keys_in(catalog, definition, false)?;
+            let tid = table_id(&self.state, &name)?;
+            let auto = definition.columns.iter().position(|c| c.autoincrement);
+            // The current index supplies the initial maximum. Later inserts
+            // in this buffer advance it without repeating the tree seek.
+            let auto_base = if auto.is_some() {
+                autoincrement_base(self, definition, tid)?
+            } else {
+                0
+            };
             *plan = Some(InsertPlan {
                 positions: insert_positions(definition, columns)?,
-                tid: table_id(&self.state, &name)?,
+                tid,
                 rowid: definition.integer_primary_key(),
-                auto: definition.columns.iter().position(|c| c.autoincrement),
+                auto,
+                auto_base,
                 indexes: super::super::plan::index_definitions(catalog, definition),
                 key_indexes: conflict_index_numbers(catalog, definition, &unique)?,
                 unique,
@@ -102,16 +113,8 @@ impl Transaction {
                 name,
             });
         }
-        let plan = plan.as_ref().expect("plan initialized");
-        let mut auto_base = 0;
-        if plan.auto.is_some() {
-            // When there is no counter yet the normal path derives the base
-            // by scanning a snapshot, including rows from earlier imports.
-            let Some(base) = autoincrement_counter(self, &plan.name)? else {
-                return Ok(None);
-            };
-            auto_base = base;
-        }
+        let plan = plan.as_mut().expect("plan initialized");
+        let mut auto_base = plan.auto_base;
         let mut row = insert_values(definition, &plan.positions, exprs, b)?;
         assign_autoincrement(&mut row, plan.auto, auto_base)?;
         crate::conflict::check_row_in(catalog, definition, &row, b, false)?;
@@ -202,11 +205,12 @@ impl Transaction {
             batch.put(&mut self.rows, key, value)?;
         }
         let auto = plan.auto;
+        commit_autoincrement(&row, auto, &mut auto_base);
+        plan.auto_base = auto_base;
         drop(buffer);
         self.state.next_row = next_row;
         self.references_checked &= enforce;
         if auto.is_some() {
-            commit_autoincrement(&row, auto, &mut auto_base);
             store_autoincrement(self, table, auto_base);
         }
         if !self.state.catalog.stats.is_empty() {

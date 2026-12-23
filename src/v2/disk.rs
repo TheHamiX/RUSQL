@@ -1387,13 +1387,7 @@ impl Database {
                     }
                     high
                 }
-                (Some(_), Some(index)) => autoincrement_base(
-                    tx,
-                    &view(tx, &self.options, self.spill),
-                    &name,
-                    &definition,
-                    index,
-                )?,
+                (Some(tid), Some(_)) => autoincrement_base(tx, &definition, tid)?,
             };
             let definitions = super::plan::index_definitions(&tx.state.catalog, &definition);
             let primary = definition.integer_primary_key();
@@ -2244,26 +2238,28 @@ fn autoincrement_counter(tx: &Transaction, key: &str) -> crate::Result<Option<i6
         })
         .transpose()
 }
-fn autoincrement_base(
-    tx: &Transaction,
-    before: &Snapshot,
-    table: &str,
-    definition: &Table,
-    ci: usize,
-) -> crate::Result<i64> {
-    if let Some(value) = autoincrement_counter(tx, &table.to_ascii_lowercase())? {
-        return Ok(value);
+/// UPDATE can move a live key above the persisted insertion counter. The
+/// current transaction has already upgraded the index layout. Seek the last
+/// live key instead of scanning rows, even after a reopen or a savepoint.
+fn autoincrement_base(tx: &Transaction, table: &Table, tid: TableId) -> crate::Result<i64> {
+    let base = autoincrement_counter(tx, &table.name)?.unwrap_or(0).max(0);
+    let (index, _) = table
+        .integer_primary_index()
+        .ok_or_else(|| sql_error("missing AUTOINCREMENT primary index"))?;
+    let lower = index_prefix(tid, index, &[Value::Integer(base)]);
+    let upper = index_prefix(tid, index + 1, &[]);
+    let mut cursor = tx.rows.snapshot().scan_reverse(Some(lower), Some(upper));
+    match cursor
+        .next_size(|key, _| match key {
+            [_, _, _, Value::Integer(value), _] => Ok(*value),
+            _ => Err(sql_error("invalid AUTOINCREMENT index key")),
+        })
+        .transpose()
+        .map_err(sql_error)?
+    {
+        Some(value) => value,
+        None => Ok(base),
     }
-    let mut base = 0i64;
-    if definition.columns.get(ci).is_some_and(|c| c.autoincrement) {
-        for item in before.scan_main(table)? {
-            let (_, row) = item?;
-            if let Some(Value::Integer(value)) = row.get(ci) {
-                base = base.max(*value);
-            }
-        }
-    }
-    Ok(base)
 }
 fn store_autoincrement(tx: &mut Transaction, table: &str, base: i64) {
     tx.state.metadata.insert(
@@ -2810,7 +2806,7 @@ fn mutate_table(
             let tid = table_id(&tx.state, &table_key)?;
             let auto_col = definition.columns.iter().position(|c| c.autoincrement);
             let mut auto_base = match auto_col {
-                Some(ci) => autoincrement_base(tx, before, &table_key, &definition, ci)?,
+                Some(_) => autoincrement_base(tx, &definition, tid)?,
                 None => 0,
             };
             let positions = insert_positions(&definition, columns)?;
@@ -2864,6 +2860,10 @@ fn mutate_table(
                     depth,
                 ) {
                     Ok(Some(inserted)) => {
+                        if auto_col.is_some() && !tx.state.catalog.triggers.is_empty() {
+                            // A trigger may have advanced this same table's sequence.
+                            auto_base = auto_base.max(autoincrement_base(tx, &definition, tid)?);
+                        }
                         if let Some(plan) = &returning_plan {
                             plan.evaluate(
                                 &definition,
@@ -2925,7 +2925,7 @@ fn mutate_table(
             let positions = insert_positions(&definition, columns)?;
             let auto_col = definition.columns.iter().position(|c| c.autoincrement);
             let mut auto_base = match auto_col {
-                Some(ci) => autoincrement_base(tx, before, &table_key, &definition, ci)?,
+                Some(_) => autoincrement_base(tx, &definition, tid)?,
                 None => 0,
             };
             let keys = crate::conflict::unique_keys_in(&tx.state.catalog, &definition, false)?;
@@ -2993,6 +2993,10 @@ fn mutate_table(
                     depth,
                 ) {
                     Ok(Some(inserted)) => {
+                        if auto_col.is_some() && !tx.state.catalog.triggers.is_empty() {
+                            // A trigger may have advanced this same table's sequence.
+                            auto_base = auto_base.max(autoincrement_base(tx, &definition, tid)?);
+                        }
                         if let Some(plan) = &returning_plan {
                             plan.evaluate(
                                 &definition,

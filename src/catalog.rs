@@ -202,6 +202,38 @@ impl Table {
         }
         Some(index)
     }
+    /// Unconditional single-column key, excluding partial or expression
+    /// indexes that cannot establish the order of all primary keys. Declared
+    /// index ordinals precede implicit composite constraints on disk.
+    pub(crate) fn integer_primary_index(&self) -> Option<(usize, &IndexDef)> {
+        let primary = &self.columns[self.integer_primary_key()?].name;
+        self.indexes.values().enumerate().find(|(_, index)| {
+            let [key] = index.keys.as_slice() else { return false };
+            index.unique && index.where_clause.is_none()
+                && matches!(&key.expr, crate::ast::Expr::Column {table: None, name} if name.eq_ignore_ascii_case(primary))
+        })
+    }
+
+    pub(crate) fn resident_auto_max(&self, position: usize) -> i64 {
+        if let Some((key, _)) = self
+            .integer_primary_index()
+            .and_then(|(_, index)| index.map.last_key_value())
+        {
+            if let [Value::Integer(value)] = key.as_slice() {
+                return *value;
+            }
+        }
+        // Legacy in-memory catalogs may still have column-only index definitions.
+        self.rows
+            .iter()
+            .filter_map(|row| match row.get(position) {
+                Some(Value::Integer(value)) => Some(*value),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
     pub(crate) fn validate_schema(&self) -> Result<()> {
         if self.name.is_empty() || self.columns.is_empty() {
             return Err(Error::new("table needs a name and at least one column"));
