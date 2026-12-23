@@ -336,6 +336,47 @@ mod tests {
     }
 
     #[test]
+    fn implicit_pager_failure_releases_writer_for_bulk_and_sql() {
+        for bulk in [true, false] {
+            let scratch = TemporaryStore::new().unwrap();
+            let mut db = Database::open(&scratch.0).unwrap();
+            db.execute_batch("CREATE TABLE t(id INTEGER PRIMARY KEY)")
+                .unwrap();
+            let mut peer = db.connect().unwrap();
+            db.shared
+                .lock()
+                .unwrap()
+                .store
+                .set_page_observer(Some(Arc::new(|barrier| {
+                    if barrier == crate::storage::pager::PagerBarrier::BeforePageWrite {
+                        Err(std::io::Error::other("implicit page write failure"))
+                    } else {
+                        Ok(())
+                    }
+                })))
+                .unwrap();
+            let result = if bulk {
+                db.bulk_insert("t", &[], [Ok(vec![Value::Integer(1)])])
+                    .map(|_| ())
+            } else {
+                db.execute_batch("INSERT INTO t VALUES(1)")
+            };
+            assert!(result.is_err());
+            assert!(!db.in_transaction(), "bulk={bulk}");
+            assert_eq!(db.query("SELECT id FROM t").unwrap().count(), 0);
+            assert!(db.shared.lock().unwrap().writer.is_none());
+            // I/O failures fence the store for all connections until reopen.
+            // A leaked write lease would return Busy before reaching the fence.
+            assert_eq!(peer.begin().unwrap_err().kind, ErrorKind::OutcomeUnknown);
+            drop((db, peer));
+            let mut reopened = Database::open(&scratch.0).unwrap();
+            assert_eq!(reopened.query("SELECT id FROM t").unwrap().count(), 0);
+            reopened.execute_batch("INSERT INTO t VALUES(2)").unwrap();
+            assert_eq!(reopened.query("SELECT id FROM t").unwrap().count(), 1);
+        }
+    }
+
+    #[test]
     fn failed_flush_fences_all_further_reads_and_writes_until_rollback() {
         let scratch = TemporaryStore::new().unwrap();
         let mut db = Database::open(&scratch.0).unwrap();

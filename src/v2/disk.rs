@@ -1251,23 +1251,19 @@ impl Database {
         tx.flush_inserts()?;
         let save = tx.rows.statement_savepoint();
         let old = tx.state.clone();
-        let result = (|| -> Result<usize> {
+        let result = (|| -> Result<(usize, Option<i64>)> {
             tx.state.catalog.invalidate_stats_for_dml(table);
             super::write_batch::sync_stats(&tx.state.catalog, &mut tx.state.metadata);
             let definition = tx.state.catalog.get_table(table)?.clone();
-            let tid = table_id(&tx.state, table)?;
-            let positions = if columns.is_empty() {
-                (0..definition.columns.len()).collect()
+            let positions = insert_positions(&definition, columns)?;
+            let name = Catalog::bare_table_name(table);
+            // Resolve shadowing before looking up a physical table id. Only
+            // main tables have page identities, even when names coincide.
+            let tid = if tx.state.catalog.table_is_temp(table) {
+                None
             } else {
-                resolve_columns(&definition.columns, columns)?
+                Some(table_id(&tx.state, &name)?)
             };
-            if positions
-                .iter()
-                .enumerate()
-                .any(|(i, p)| positions[..i].contains(p))
-            {
-                return Err(sql_error("duplicate INSERT target column").into());
-            }
             let control = ExecutionControl::new(
                 self.options.execution_limits,
                 self.options.cancellation.clone(),
@@ -1278,10 +1274,33 @@ impl Database {
                 bindings: &empty,
                 control: &control,
             };
-            upgrade_layout(tx, &self.options, self.spill, &b)?;
+            if tid.is_some() {
+                upgrade_layout(tx, &self.options, self.spill, &b)?;
+            }
+            let auto = definition.columns.iter().position(|c| c.autoincrement);
+            let mut auto_base = match (tid, auto) {
+                (_, None) => 0,
+                (None, Some(index)) => {
+                    let mut high = tx.state.catalog.get_autoincrement(table).unwrap_or(0);
+                    for row in &definition.rows {
+                        b.step(1)?;
+                        commit_autoincrement(row, Some(index), &mut high);
+                    }
+                    high
+                }
+                (Some(_), Some(index)) => autoincrement_base(
+                    tx,
+                    &view(tx, &self.options, self.spill),
+                    &name,
+                    &definition,
+                    index,
+                )?,
+            };
             let definitions = super::plan::index_definitions(&tx.state.catalog, &definition);
+            let primary = definition.integer_primary_key();
             let mut batch = PageBatch::default();
             let mut count = 0;
+            let mut last = None;
             for source in rows {
                 control.step(1)?;
                 let source = source?;
@@ -1296,46 +1315,67 @@ impl Database {
                 for (&i, value) in positions.iter().zip(source) {
                     row[i] = value.coerce_to(definition.columns[i].data_type)?;
                 }
-                let rid = RowId(next(&mut tx.state.next_row)?);
-                batch_indexes(
-                    &mut batch,
-                    &mut tx.rows,
-                    tid,
-                    rid,
-                    &definition,
-                    &definitions,
-                    &row,
-                )?;
-                batch.put(
-                    &mut tx.rows,
-                    row_key(tid, rid),
-                    encode_row(&row, self.options.pager_options.max_value_bytes)?,
-                )?;
+                assign_autoincrement(&mut row, auto, auto_base)?;
+                commit_autoincrement(&row, auto, &mut auto_base);
+                let explicit = primary.and_then(|i| match row[i] {
+                    Value::Integer(id) => Some(id),
+                    _ => None,
+                });
+                if let Some(tid) = tid {
+                    let rid = RowId(next(&mut tx.state.next_row)?);
+                    batch_indexes(
+                        &mut batch,
+                        &mut tx.rows,
+                        tid,
+                        rid,
+                        &definition,
+                        &definitions,
+                        &row,
+                    )?;
+                    batch.put(
+                        &mut tx.rows,
+                        row_key(tid, rid),
+                        encode_row(&row, self.options.pager_options.max_value_bytes)?,
+                    )?;
+                    last = Some(explicit.unwrap_or(rid.0 as i64));
+                } else {
+                    let target = tx.state.catalog.get_table_mut(table)?;
+                    target.rows.push(row);
+                    last = Some(explicit.unwrap_or(target.rows.len() as i64));
+                }
                 count += 1;
             }
-            batch.flush(&mut tx.rows)?;
+            if tid.is_some() {
+                batch.flush(&mut tx.rows)?;
+                if auto.is_some() && count != 0 {
+                    store_autoincrement(tx, &name, auto_base);
+                }
+            } else {
+                tx.state.catalog.get_table_mut(table)?.rebuild_indexes()?;
+                if auto.is_some() && count != 0 {
+                    tx.state.catalog.set_autoincrement(table, auto_base);
+                }
+            }
             validate(&view(tx, &self.options, self.spill), &b, self.spill, true)?;
             tx.references_checked = b.foreign_keys();
-            Ok(count)
+            Ok((count, last))
         })();
         match result {
-            Ok(count) => {
-                self.changes = count as u64;
-                if count > 0 {
-                    if let Some(tx) = &self.tx {
-                        self.last_insert_rowid = inserted_rowid(tx, table, tx.state.next_row);
-                    }
-                }
+            Ok((count, last)) => {
                 if own {
                     self.commit_owned()?;
+                }
+                self.changes = count as u64;
+                if let Some(id) = last {
+                    self.last_insert_rowid = id;
                 }
                 Ok(count)
             }
             Err(e) => {
-                let tx = self.tx.as_mut().unwrap();
-                tx.restore(&save, old)?;
                 if own {
-                    self.rollback()?
+                    self.rollback()?;
+                } else {
+                    self.tx.as_mut().unwrap().restore(&save, old)?;
                 }
                 Err(e)
             }
@@ -1924,9 +1964,6 @@ impl Database {
                 Ok(r)
             }
             Err(e) if rollback => {
-                if let Some(tx) = self.tx.as_mut() {
-                    tx.restore(&save, old)?;
-                }
                 self.rollback()?;
                 Err(e)
             }
@@ -1940,10 +1977,10 @@ impl Database {
                 Err(e)
             }
             Err(e) => {
-                let tx = self.tx.as_mut().unwrap();
-                tx.restore(&save, old)?;
                 if own {
-                    self.rollback()?
+                    self.rollback()?;
+                } else {
+                    self.tx.as_mut().unwrap().restore(&save, old)?;
                 }
                 Err(e)
             }

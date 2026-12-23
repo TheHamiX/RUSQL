@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Fix CSV and bulk imports into a temporary table that shadows a persistent table. Apply AUTOINCREMENT to streamed rows and preserve its counter across savepoint rollback. Release the implicit writer after a failed page write.
+
 - Add `json_each`, `json_tree`, `jsonb_each` and `jsonb_tree` in FROM and JOIN clauses, including correlated arguments, optional paths, views and prepared statements. Rust callers building `ast::TableRef` or `ast::Join` literals must supply the new `arguments` field. Use `arguments: None` for a named table.
 
 - Add an interactive disk shell, filtered `.schema` and `.dump` commands and a shared incremental statement reader for scripts and restore. Preserve multiline triggers and enforce the eight-level `.read` nesting limit.

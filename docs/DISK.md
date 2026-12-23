@@ -56,7 +56,14 @@ snapshot schema version; shared cancellation also applies during consumption.
 `scan_table` streams stable identities and values; `execute_sql`, `execute_prepared`,
 `execute_atomic` and `row_ids` are explicit collecting conveniences; their
 returned output consumes caller RAM and SELECT collection obeys output quotas.
-`bulk_insert` accepts a fallible iterator without retaining all input rows.
+`bulk_insert` accepts a fallible iterator. Persistent tables consume it in
+bounded batches. Temporary tables retain their own rows on the connection.
+An unqualified target follows temporary-table shadowing. Use `main.name` to
+select a persistent table explicitly. Both `bulk_insert` and `import_csv`
+generate missing or NULL AUTOINCREMENT values and advance the counter for
+higher explicit IDs. Statement and savepoint rollback restore that counter.
+A failed implicit write releases its writer lease. Reopen the store after a
+pager I/O failure before attempting another write.
 `connect` shares the coordinator; `snapshot` pins an immutable disk root.
 One writer is admitted at a time while earlier snapshots remain readable.
 Statement and atomic rollback restore private roots and schema frontiers.
