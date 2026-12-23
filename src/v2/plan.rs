@@ -51,7 +51,7 @@ pub(crate) enum AccessPlan {
     Union { branches: Vec<AccessPlan> },
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct IndexInfo {
     pub name: Option<String>,
     pub columns: Vec<String>,

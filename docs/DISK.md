@@ -130,6 +130,15 @@ savepoint discards both staged entries and later pages. Peer connections
 keep reading the committed root. A failed physical flush requires rollback. Small internal relations stay in RAM up to the lesser
 of 128 KiB and the sort run budget, then switch to checksummed scratch files.
 
+Schema changes retain index entries when the table ID, ordinal and index
+specification stay the same. Inserting or dropping a named index can shift
+other slots, including implicit composite keys. The writer rebuilds those
+slots and their long-key markers together. Adding and removing columns
+rewrite rows in bounded batches. Dropping a table reads the keys without
+loading overflow values. On isolated tables, creating an empty table or an
+index on an empty table does not scan rows in other tables. Cross-table
+constraints, triggers and format upgrades can still require full checks.
+
 `PRAGMA foreign_key_check` reports unmatched references independently of
 `foreign_keys`. It checks a pinned snapshot, including the writer's private
 rows. The check honors work, cancellation and output limits and spills larger

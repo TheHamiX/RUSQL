@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Batch disk schema edits, rebuild only changed index slots and avoid scanning unrelated tables for isolated schema changes.
+
 - Expose the same agent policies over local MCP stdio. Advertise only permitted tools, support cancellation and test both discovery and legacy initialization.
 
 - Add opt-in agent write previews, exact row-count guards, batch parameters, create-only schema access and single-use commit receipts. Discard unpublished changes on errors and disconnects.

@@ -1428,7 +1428,7 @@ impl Database {
                         tid,
                         rid,
                         &definition,
-                        &definitions,
+                        definitions.iter().enumerate(),
                         &row,
                     )?;
                     batch.put(
@@ -2020,7 +2020,15 @@ impl Database {
                 bindings.step(0)?;
             } else {
                 let after = self.snapshot()?;
-                validate(&after, &bindings, spill, !defer)?;
+                let scope = if !tx.recheck
+                    && local_writes(&tx.state.catalog)
+                    && local_writes(&before.state.catalog)
+                {
+                    ValidationScope::for_local_statement(s)
+                } else {
+                    ValidationScope::All
+                };
+                validate_scoped(&after, &bindings, spill, !defer, scope)?;
                 after.state.catalog.save_attached().map_err(Error::from)?;
                 self.tx.as_mut().expect("active write").references_checked =
                     !defer && bindings.foreign_keys();
@@ -4500,13 +4508,11 @@ fn schema_change(
     options: &Options,
     spill: Config,
 ) -> crate::Result<QueryResult> {
-    let old = tx.state.catalog.clone();
+    let old = &before.state.catalog;
     if matches!(s, Statement::Pragma { .. }) {
         let result =
             crate::exec::execute_stmt_bound(&mut tx.state.catalog, s, b, options.query_limits)?;
         super::write_batch::sync_user_version(&tx.state.catalog, &mut tx.state.metadata);
-        let after = view(tx, options, spill);
-        validate(&after, b, spill, !b.defer_constraints()).map_err(sql_error)?;
         return Ok(result);
     }
     let result =
@@ -4537,11 +4543,9 @@ fn schema_change(
             tx.state.metadata.remove(&format!("autoinc:{name}"));
             if let Some(ids) = tx.state.identities.remove(&name) {
                 let (lo, hi) = row_bounds(ids.id);
-                let iter = tx.rows.scan(Some(lo), Some(hi));
-                for item in iter {
-                    let (k, _) = item.map_err(sql_error)?;
-                    tx.rows.remove(k).map_err(sql_error)?;
-                }
+                let mut batch = PageBatch::default();
+                delete_range(&mut tx.rows, &mut batch, lo, hi, b)?;
+                batch.flush(&mut tx.rows).map_err(sql_error)?;
             }
         }
         Statement::AlterTable { name, action } => {
@@ -4586,17 +4590,20 @@ fn schema_change(
                         .clone()
                         .unwrap_or(Value::Null);
                     let tid = table_id(&tx.state, &name)?;
+                    let mut batch = PageBatch::default();
                     for row in before.scan_main(&name)? {
                         b.step(1)?;
                         let (rid, mut row) = row?;
                         row.push(value.clone());
-                        tx.rows
+                        batch
                             .put(
+                                &mut tx.rows,
                                 row_key(tid, RowId(rid)),
                                 encode_row(&row, options.pager_options.max_value_bytes)?,
                             )
                             .map_err(sql_error)?;
                     }
+                    batch.flush(&mut tx.rows).map_err(sql_error)?;
                 }
                 AlterTableAction::DropColumn(column) => {
                     let position = old
@@ -4612,17 +4619,20 @@ fn schema_change(
                         .columns
                         .remove(position);
                     let tid = table_id(&tx.state, &name)?;
+                    let mut batch = PageBatch::default();
                     for row in before.scan_main(&name)? {
                         b.step(1)?;
                         let (rid, mut row) = row?;
                         row.remove(position);
-                        tx.rows
+                        batch
                             .put(
+                                &mut tx.rows,
                                 row_key(tid, RowId(rid)),
                                 encode_row(&row, options.pager_options.max_value_bytes)?,
                             )
                             .map_err(sql_error)?;
                     }
+                    batch.flush(&mut tx.rows).map_err(sql_error)?;
                 }
             }
         }
@@ -4638,9 +4648,16 @@ fn schema_change(
         .schema_version
         .checked_add(1)
         .ok_or_else(|| sql_error("schema version exhausted"))?;
-    rebuild_indexes(tx, options, spill, b)?;
-    let after = view(tx, options, spill);
-    validate(&after, b, spill, false).map_err(sql_error)?;
+    if matches!(
+        s,
+        Statement::CreateIndex { .. }
+            | Statement::DropIndex { .. }
+            | Statement::AlterTable { .. }
+            | Statement::DropTable { .. }
+    ) {
+        sync_schema_indexes(tx, before, options, spill, b)?;
+    }
+    // execute_bound checks the resulting constraints before publication.
     Ok(result)
 }
 
@@ -4683,7 +4700,48 @@ fn parent_positions(cat: &Catalog, name: &str, columns: &[String]) -> crate::Res
     };
     resolve_columns(&table.columns, &columns)
 }
+// Every statement still checks its catalog. For isolated DDL, existing
+// rows outside the changed table retain the same values and constraints.
+enum ValidationScope {
+    All,
+    SchemaOnly,
+    Table(String),
+}
+impl ValidationScope {
+    fn for_local_statement(statement: &Statement) -> Self {
+        match statement {
+            Statement::CreateTable { .. }
+            | Statement::CreateConstrainedTable { .. }
+            | Statement::DropTable { .. }
+            | Statement::CreateView { .. }
+            | Statement::DropView { .. }
+            | Statement::DropIndex { .. }
+            | Statement::CreateIndex { unique: false, .. } => Self::SchemaOnly,
+            Statement::AlterTable {
+                action: AlterTableAction::RenameTo(new),
+                ..
+            } => Self::Table(new.to_ascii_lowercase()),
+            Statement::CreateTableAs { name, .. }
+            | Statement::AlterTable { name, .. }
+            | Statement::CreateIndex { table: name, .. } => {
+                Self::Table(Catalog::bare_table_name(name))
+            }
+            _ => Self::All,
+        }
+    }
+}
+
 fn validate(source: &Snapshot, b: &Bindings<'_>, spill: Config, foreign: bool) -> Result<()> {
+    validate_scoped(source, b, spill, foreign, ValidationScope::All)
+}
+
+fn validate_scoped(
+    source: &Snapshot,
+    b: &Bindings<'_>,
+    spill: Config,
+    foreign: bool,
+    selection: ValidationScope,
+) -> Result<()> {
     b.step(0)?;
     if foreign {
         crate::constraints::validate_catalog_bound(&source.state.catalog, b)?;
@@ -4692,6 +4750,11 @@ fn validate(source: &Snapshot, b: &Bindings<'_>, spill: Config, foreign: bool) -
     }
     for (name, table) in &source.state.catalog.tables {
         table.validate_schema()?;
+        match &selection {
+            ValidationScope::SchemaOnly => continue,
+            ValidationScope::Table(target) if target != name => continue,
+            _ => {}
+        }
         let unique = super::plan::index_definitions(&source.state.catalog, table)
             .into_iter()
             .filter(|index| index.unique)
@@ -5235,6 +5298,102 @@ fn upgrade_layout(
     }
 }
 
+/// Visit only keys. In particular DROP TABLE need not read overflow values.
+fn delete_range(
+    rows: &mut DiskTxn,
+    batch: &mut PageBatch,
+    lo: Row,
+    hi: Row,
+    b: &Bindings<'_>,
+) -> crate::Result<()> {
+    let mut cursor = rows.scan(Some(lo), Some(hi));
+    while let Some(entry) = cursor.next_size(|key, _| key.to_vec()) {
+        b.step(1)?;
+        batch
+            .set(rows, entry.map_err(sql_error)?, None)
+            .map_err(sql_error)?;
+    }
+    Ok(())
+}
+
+/// Index keys are prefixed by stable table ID and ordinal, not index name.
+/// Inserting a named index can move implicit constraints to new ordinals.
+/// Retain a slot only if its full definition is unchanged, including the
+/// partial predicate and collation. New tables start without rows.
+fn sync_schema_indexes(
+    tx: &mut Transaction,
+    before: &Snapshot,
+    options: &Options,
+    spill: Config,
+    b: &Bindings<'_>,
+) -> crate::Result<()> {
+    use super::plan::index_definitions;
+    let mut batch = PageBatch::default();
+    let after = view(tx, options, spill);
+    let names = after
+        .state
+        .identities
+        .iter()
+        .map(|(name, identity)| (identity.id, name))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let old = &before.state.catalog;
+    let new = &after.state.catalog;
+    for (name, table) in &old.tables {
+        let tid = table_id(&before.state, name)?;
+        let prior = index_definitions(old, table);
+        let target = names
+            .get(&tid)
+            .map(|name| {
+                new.tables
+                    .get(*name)
+                    .ok_or_else(|| sql_error("missing table for index identity"))
+            })
+            .transpose()?;
+        let current = target
+            .map(|table| index_definitions(new, table))
+            .unwrap_or_default();
+        for (i, definition) in prior.iter().enumerate() {
+            if Some(definition) == current.get(i) {
+                continue;
+            }
+            delete_range(
+                &mut tx.rows,
+                &mut batch,
+                index_prefix(tid, i, &[]),
+                index_prefix(tid, i + 1, &[]),
+                b,
+            )?;
+            let key = index_flag_key(tid, i);
+            if tx.rows.get(&key).map_err(sql_error)?.is_some() {
+                batch.set(&mut tx.rows, key, None).map_err(sql_error)?;
+            }
+        }
+        let Some(table) = target else { continue };
+        let changed = current
+            .iter()
+            .enumerate()
+            .filter(|(i, def)| prior.get(*i) != Some(*def))
+            .collect::<Vec<_>>();
+        if changed.is_empty() {
+            continue;
+        }
+        for item in after.scan_main(&table.name)? {
+            b.step(1)?;
+            let (rid, row) = item?;
+            batch_indexes(
+                &mut batch,
+                &mut tx.rows,
+                tid,
+                RowId(rid),
+                table,
+                changed.iter().copied(),
+                &row,
+            )?;
+        }
+    }
+    batch.flush(&mut tx.rows).map_err(sql_error)
+}
+
 fn rebuild_indexes(
     tx: &mut Transaction,
     options: &Options,
@@ -5245,24 +5404,14 @@ fn rebuild_indexes(
         .put(layout_marker(), INDEX_LAYOUT.to_vec())
         .map_err(sql_error)?;
     let mut batch = PageBatch::default();
-    let cursor = tx.rows.scan(
-        Some(vec![Value::Integer(INDEX)]),
-        Some(vec![Value::Integer(INDEX + 1)]),
-    );
-    for entry in cursor {
-        b.step(1)?;
-        batch
-            .set(&mut tx.rows, entry.map_err(sql_error)?.0, None)
-            .map_err(sql_error)?;
-    }
-    let flags = tx
-        .rows
-        .scan(Some(vec![Value::Integer(4)]), Some(vec![Value::Integer(5)]));
-    for entry in flags {
-        b.step(1)?;
-        batch
-            .set(&mut tx.rows, entry.map_err(sql_error)?.0, None)
-            .map_err(sql_error)?;
+    for area in [INDEX, 4] {
+        delete_range(
+            &mut tx.rows,
+            &mut batch,
+            vec![Value::Integer(area)],
+            vec![Value::Integer(area + 1)],
+            b,
+        )?;
     }
     batch.flush(&mut tx.rows).map_err(sql_error)?;
     let snapshot = view(tx, options, spill);
@@ -5272,23 +5421,31 @@ fn rebuild_indexes(
         for item in snapshot.scan_main(name)? {
             b.step(1)?;
             let (rid, row) = item?;
-            batch_indexes(&mut batch, &mut tx.rows, t, RowId(rid), table, &defs, &row)?;
+            batch_indexes(
+                &mut batch,
+                &mut tx.rows,
+                t,
+                RowId(rid),
+                table,
+                defs.iter().enumerate(),
+                &row,
+            )?;
         }
     }
     batch.flush(&mut tx.rows).map_err(sql_error)?;
     Ok(())
 }
 
-fn batch_indexes(
+fn batch_indexes<'a>(
     batch: &mut PageBatch,
     tx: &mut DiskTxn,
     t: TableId,
     rid: RowId,
     table: &Table,
-    definitions: &[super::plan::IndexInfo],
+    definitions: impl Iterator<Item = (usize, &'a super::plan::IndexInfo)>,
     row: &Row,
 ) -> crate::Result<()> {
-    for (index, definition) in definitions.iter().enumerate() {
+    for (index, definition) in definitions {
         let Some(values) = crate::index::key_for_parts(
             table,
             &definition.keys,

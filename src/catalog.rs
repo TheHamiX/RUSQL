@@ -16,7 +16,7 @@ type UpdatePlan = (String, Vec<(usize, Option<Vec<Value>>, Option<Vec<Value>>)>)
 /// Table constraints plus the table they constrain and whether it is temporary.
 type ConstraintEntry<'a> = (String, bool, &'a Table, &'a Vec<TableConstraint>);
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct IndexKey {
     pub expr: crate::ast::Expr,
     pub collation: Collation,
