@@ -46,7 +46,7 @@ pub(super) fn simple(
     {
         return Ok(None);
     }
-    let table = context.table(&from.name)?;
+    let table = context.source_table(&from.name, from.arguments.as_deref())?;
     let label = crate::query::table_label(&from.name, &from.alias);
     let mut scope = crate::validate::table_scope(table, &label);
     let mut reductions = Vec::new();

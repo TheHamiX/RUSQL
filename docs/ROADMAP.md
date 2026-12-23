@@ -75,12 +75,13 @@ profiles, a SQLite comparison, dated reports published under
 Also delivered on the engine branch are packed pages and rows, batched
 page updates, per-generation catalog and page caching, real disk consistency
 checks, selective index joins, all eleven built-in window functions, `total`,
-`group_concat`, `string_agg`, JSON operators and JSON/JSONB aggregates.
+`group_concat`, `string_agg`, JSON operators, JSON/JSONB aggregates and
+`json_each`, `json_tree`, `jsonb_each` and `jsonb_tree` in FROM and JOIN clauses.
 SQLite import now converts rowid and `WITHOUT ROWID` tables to native rows and preserves `user_version`.
 The disk CLI supports multiline interactive input and filtered schema and SQL dumps.
 See [DISK.md](DISK.md#file-compatibility-and-migration) before upgrading.
 
-Known SQLite gaps include `WITHOUT ROWID` tables, table-valued JSON functions,
+Known SQLite gaps include native `WITHOUT ROWID` storage, hidden JSON table columns,
 timezone-aware `localtime`, virtual-table import and writing
 SQLite database files.
 Further releases may also select full index tombstone cleanup or stronger

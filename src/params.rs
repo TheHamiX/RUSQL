@@ -403,7 +403,7 @@ pub(crate) fn statement_roots<'a>(stmt: &'a Statement, roots: &mut Vec<&'a Expr>
         } => {
             roots.extend(assignments.iter().map(|(_, e)| e));
             if let Some(from) = from {
-                roots.extend(from.joins.iter().filter_map(|join| join.on.as_ref()));
+                source_roots(from, roots);
             }
             roots.extend(where_clause);
             roots.extend(order_by.iter().map(|o| &o.expr));
@@ -455,6 +455,14 @@ pub(crate) fn statement_roots<'a>(stmt: &'a Statement, roots: &mut Vec<&'a Expr>
     }
 }
 
+fn source_roots<'a>(from: &'a crate::ast::TableRef, roots: &mut Vec<&'a Expr>) {
+    roots.extend(from.arguments.iter().flatten());
+    for join in &from.joins {
+        roots.extend(join.arguments.iter().flatten());
+        roots.extend(&join.on);
+    }
+}
+
 fn select_roots<'a>(select: &'a Select, roots: &mut Vec<&'a Expr>) {
     for item in &select.projections {
         if let SelectItem::Expr { expr, .. } = item {
@@ -462,7 +470,7 @@ fn select_roots<'a>(select: &'a Select, roots: &mut Vec<&'a Expr>) {
         }
     }
     if let Some(from) = &select.from {
-        roots.extend(from.joins.iter().filter_map(|join| join.on.as_ref()));
+        source_roots(from, roots);
     }
     roots.extend(&select.where_clause);
     roots.extend(&select.group_by);

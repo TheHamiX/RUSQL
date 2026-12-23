@@ -138,6 +138,48 @@ def binary_json(binary, path, sqlite, rng):
     print(f"SQLite {sqlite3.sqlite_version}, {len(cases)} JSONB values matched in both directions")
 
 
+def json_tables(binary, path, sqlite, rng):
+    if sqlite3.sqlite_version_info < (3, 38, 0):
+        print("SQLite predates built-in JSON support, skipping table functions")
+        return
+    cases = [None, True, False, 0, -3, 3.25, "a,b", "تهران 🌊", [], {},
+             {"a.b": [1, True, {}, {"b": 3}], "x y": -1},
+             {"9": "a", "a1": None, "a_b": {}, "": [42]}]
+    for _ in range(24):
+        cases.append([rng.choice(cases[:12]), {"data": rng.choice(cases[:12])},
+                      rng.randrange(-(2**48), 2**48)])
+    statements = []
+    functions = ["json_each", "json_tree"]
+    if sqlite3.sqlite_version_info >= (3, 51, 0):
+        functions.extend(["jsonb_each", "jsonb_tree"])
+    for fn in functions:
+        # Numeric ids depend on the traversal implementation. Compare them
+        # only for equivalent JSONB input on versions using byte offsets.
+        binary_input = sqlite3.sqlite_version_info >= (3, 45, 0)
+        ids = ",id,parent" if binary_input else ",parent IS NULL"
+        output = "CASE WHEN typeof(value)='blob' THEN json(value) ELSE value END"
+        columns = f"key,typeof(value),{output},type,atom,fullkey,path{ids}"
+        for value in cases:
+            text = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+            expr = "'" + text.replace("'", "''") + "'"
+            if binary_input:
+                raw = sqlite.execute("SELECT jsonb(?)", (text,)).fetchone()[0]
+                expr = f"X'{raw.hex()}'"
+            statements.append(f"SELECT {columns} FROM {fn}({expr})")
+        for root in ("$.a", "$.a[0]", "$.missing"):
+            statements.append(f"SELECT key,type,atom,fullkey,path FROM {fn}"
+                              f"('{{\"a\":[0,true,{{\"b\":7}}]}}','{root}')")
+    statements.extend([
+        "SELECT t.id,j.key,j.value FROM t JOIN json_each(json_array(t.v,t.k)) j ORDER BY t.id,j.key",
+        "SELECT t.id,j.value FROM t LEFT JOIN json_each(json_array(t.k)) j ON j.value>0 ORDER BY t.id",
+        "SELECT a.key,b.value FROM json_each('[[2,3],[],[4]]') a,json_each(a.value) b ORDER BY a.key,b.key",
+        "SELECT t.id,(SELECT sum(value) FROM json_each(json_array(t.k,t.v))) FROM t ORDER BY t.id",
+        "SELECT p.fullkey,c.fullkey,c.atom FROM json_tree('[2,[3,4]]') p "
+        "JOIN json_tree('[2,[3,4]]') c ON p.id=c.parent ORDER BY c.fullkey",
+    ])
+    verify(binary, path, sqlite, statements)
+
+
 def foreign_keys(binary, folder):
     path = folder / "foreign.db"
     sqlite = sqlite3.connect(":memory:")
@@ -241,6 +283,7 @@ def main():
         verify(args.binary, path, sqlite, windows())
         verify(args.binary, path, sqlite, aggregates())
         binary_json(args.binary, path, sqlite, rng)
+        json_tables(args.binary, path, sqlite, rng)
         import_sqlite(args.binary, pathlib.Path(temp))
         foreign_keys(args.binary, pathlib.Path(temp))
     sqlite.close()

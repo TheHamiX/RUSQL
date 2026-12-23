@@ -265,7 +265,14 @@ pub(crate) fn source_scope(
         return Ok(Scope::default());
     };
     let label = crate::query::table_label(&tr.name, &tr.alias);
-    let mut scope = table_scope(crate::query::table(cat, bindings, &tr.name)?, &label);
+    let mut scope = Scope::default();
+    for arg in tr.arguments.iter().flatten() {
+        expression(arg, &scope, false, bindings)?;
+    }
+    scope = table_scope(
+        crate::query::source_table(cat, bindings, &tr.name, tr.arguments.as_deref())?,
+        &label,
+    );
     let mut labels = vec![label.to_ascii_lowercase()];
     for join in &tr.joins {
         let label = crate::query::table_label(&join.table, &join.alias);
@@ -273,7 +280,11 @@ pub(crate) fn source_scope(
             return Err(Error::new(format!("duplicate table alias: {label}")));
         }
         labels.push(label.to_ascii_lowercase());
-        let right = crate::query::table(cat, bindings, &join.table)?;
+        for arg in join.arguments.iter().flatten() {
+            expression(arg, &scope, false, bindings)?;
+        }
+        let right =
+            crate::query::source_table(cat, bindings, &join.table, join.arguments.as_deref())?;
         let on = join_condition(join, &scope, right, &label)?;
         let right_scope = table_scope(right, &label);
         scope.entries.extend(right_scope.entries);

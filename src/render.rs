@@ -459,17 +459,31 @@ fn tail_sql(order_by: &[OrderBy], limit: &Option<Expr>, offset: &Option<Expr>) -
     Ok(out)
 }
 
-fn source_sql(name: &str, alias: &Option<String>) -> String {
-    match alias {
-        Some(alias) if !alias.eq_ignore_ascii_case(name) => {
-            format!("{} AS {}", quote(name), quote(alias))
-        }
-        _ => quote(name),
+fn source_sql(name: &str, args: Option<&[Expr]>, alias: &Option<String>) -> Result<String> {
+    let mut sql = quote(name);
+    if let Some(args) = args {
+        sql.push('(');
+        sql.push_str(
+            &args
+                .iter()
+                .map(expr_sql)
+                .collect::<Result<Vec<_>>>()?
+                .join(", "),
+        );
+        sql.push(')');
     }
+    if let Some(alias) = alias
+        .as_ref()
+        .filter(|alias| !alias.eq_ignore_ascii_case(name))
+    {
+        sql.push_str(" AS ");
+        sql.push_str(&quote(alias));
+    }
+    Ok(sql)
 }
 
 fn table_ref_sql(from: &TableRef) -> Result<String> {
-    let mut out = source_sql(&from.name, &from.alias);
+    let mut out = source_sql(&from.name, from.arguments.as_deref(), &from.alias)?;
     for join in &from.joins {
         out.push(' ');
         if join.natural {
@@ -480,7 +494,11 @@ fn table_ref_sql(from: &TableRef) -> Result<String> {
             JoinKind::Left => "LEFT JOIN ",
             JoinKind::Cross => "CROSS JOIN ",
         });
-        out.push_str(&source_sql(&join.table, &join.alias));
+        out.push_str(&source_sql(
+            &join.table,
+            join.arguments.as_deref(),
+            &join.alias,
+        )?);
         if !join.using.is_empty() {
             out.push_str(" USING (");
             out.push_str(

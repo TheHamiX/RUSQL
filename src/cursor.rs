@@ -94,7 +94,7 @@ impl QueryCursor {
                 && select
                     .from
                     .as_ref()
-                    .is_none_or(|from| from.joins.is_empty())
+                    .is_none_or(|from| from.arguments.is_none() && from.joins.is_empty())
             {
                 let plan = crate::exec::plan_select(&snapshot, select, &bindings)?;
                 if !plan.aggregated {

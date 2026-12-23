@@ -254,7 +254,8 @@ temporary tables, `UPDATE ... FROM` and `INSTEAD OF` triggers on views,
 including trigger-aware schema and SQL dumps. Existing files remain readable
 and no disk format version changed. Unreleased work after 0.5.0 adds GROUPS and
 EXCLUDE window frames, aggregate and window FILTER clauses, seven date/time and
-JSON scalar functions, JSONB interchange, JSON aggregates and operators,
+JSON scalar functions, JSONB interchange, JSON aggregates, operators and
+table-valued functions,
 planner OR/IN index unions, covering index-only reads and cost-ordered disk
 joins with collation-safe equality probes, deterministic fuzz, property and
 differential targets for lexer/parser, SQL evaluation, WAL/page decoders,

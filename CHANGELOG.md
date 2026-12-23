@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add `json_each`, `json_tree`, `jsonb_each` and `jsonb_tree` in FROM and JOIN clauses, including correlated arguments, optional paths, views and prepared statements. Rust callers building `ast::TableRef` or `ast::Join` literals must supply the new `arguments` field. Use `arguments: None` for a named table.
+
 - Add an interactive disk shell, filtered `.schema` and `.dump` commands and a shared incremental statement reader for scripts and restore. Preserve multiline triggers and enforce the eight-level `.read` nesting limit.
 - Spill window partitions, peer boundaries and result columns in bounded batches while preserving original ordinals and SQL frame semantics.
 

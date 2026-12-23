@@ -50,6 +50,19 @@ impl<'a> Context<'a> {
     }
 }
 
+pub(crate) fn source_table<'a>(
+    cat: &'a Catalog,
+    bindings: &'a Bindings<'_>,
+    name: &str,
+    arguments: Option<&[Expr]>,
+) -> Result<&'a Table> {
+    if let Some(args) = arguments {
+        crate::json::table::schema(name, args)
+    } else {
+        table(cat, bindings, name)
+    }
+}
+
 pub(crate) fn table<'a>(
     cat: &'a Catalog,
     bindings: &'a Bindings<'_>,
@@ -264,11 +277,11 @@ pub(crate) fn is_read(statement: &Statement) -> bool {
 }
 
 fn source_mentions(from: &crate::ast::TableRef, target: &str) -> bool {
-    from.name.eq_ignore_ascii_case(target)
+    from.arguments.is_none() && from.name.eq_ignore_ascii_case(target)
         || from
             .joins
             .iter()
-            .any(|join| join.table.eq_ignore_ascii_case(target))
+            .any(|join| join.arguments.is_none() && join.table.eq_ignore_ascii_case(target))
 }
 
 /// Whether a statement refers to `name` as a source table or column qualifier.
@@ -676,6 +689,7 @@ pub(crate) fn view_rows(
         projections: vec![SelectItem::Star],
         from: Some(crate::ast::TableRef {
             name: view_name.to_string(),
+            arguments: None,
             alias: None,
             joins: Vec::new(),
         }),
@@ -1230,20 +1244,7 @@ fn expand_statement(
             let mut ctes = Vec::new();
             let mut from = from.clone();
             if let Some(tr) = &mut from {
-                expand_source(cat, &mut tr.name, &mut tr.alias, state, stack, &mut ctes)?;
-                for join in &mut tr.joins {
-                    expand_source(
-                        cat,
-                        &mut join.table,
-                        &mut join.alias,
-                        state,
-                        stack,
-                        &mut ctes,
-                    )?;
-                    if let Some(on) = &mut join.on {
-                        *on = expand_expr(cat, on, state, stack)?;
-                    }
-                }
+                expand_from(cat, tr, state, stack, &mut ctes)?;
             }
             let update = Statement::Update {
                 table: table.clone(),
@@ -1335,13 +1336,7 @@ fn expand_select(
     ctes: &mut Vec<CommonTableExpr>,
 ) -> Result<()> {
     if let Some(from) = &mut select.from {
-        expand_source(cat, &mut from.name, &mut from.alias, state, stack, ctes)?;
-        for join in &mut from.joins {
-            expand_source(cat, &mut join.table, &mut join.alias, state, stack, ctes)?;
-            if let Some(on) = &mut join.on {
-                *on = expand_expr(cat, on, state, stack)?;
-            }
-        }
+        expand_from(cat, from, state, stack, ctes)?;
     }
     for item in &mut select.projections {
         if let SelectItem::Expr { expr, .. } = item {
@@ -1373,14 +1368,54 @@ fn expand_select(
     Ok(())
 }
 
-fn expand_source(
+fn expand_from(
     cat: &Catalog,
-    name: &mut String,
-    alias: &mut Option<String>,
+    from: &mut crate::ast::TableRef,
     state: &mut ViewState,
     stack: &mut Vec<String>,
     ctes: &mut Vec<CommonTableExpr>,
 ) -> Result<()> {
+    expand_source(
+        cat,
+        &mut from.name,
+        &mut from.alias,
+        &mut from.arguments,
+        state,
+        stack,
+        ctes,
+    )?;
+    for join in &mut from.joins {
+        expand_source(
+            cat,
+            &mut join.table,
+            &mut join.alias,
+            &mut join.arguments,
+            state,
+            stack,
+            ctes,
+        )?;
+        if let Some(on) = &mut join.on {
+            *on = expand_expr(cat, on, state, stack)?;
+        }
+    }
+    Ok(())
+}
+
+fn expand_source(
+    cat: &Catalog,
+    name: &mut String,
+    alias: &mut Option<String>,
+    arguments: &mut Option<Vec<Expr>>,
+    state: &mut ViewState,
+    stack: &mut Vec<String>,
+    ctes: &mut Vec<CommonTableExpr>,
+) -> Result<()> {
+    if let Some(args) = arguments {
+        for expr in args {
+            *expr = expand_expr(cat, expr, state, stack)?;
+        }
+        return Ok(());
+    }
     let qualified_main = Catalog::main_qualified(name).map(str::to_string);
     let key = qualified_main
         .as_deref()
@@ -1790,7 +1825,12 @@ pub(crate) fn grouped_correlations(
                 if let Some(from) = &select.from {
                     local.entries.extend(
                         crate::validate::table_scope(
-                            table(context.catalog, bindings, &from.name)?,
+                            source_table(
+                                context.catalog,
+                                bindings,
+                                &from.name,
+                                from.arguments.as_deref(),
+                            )?,
                             &table_label(&from.name, &from.alias),
                         )
                         .entries,
@@ -1798,7 +1838,12 @@ pub(crate) fn grouped_correlations(
                     for join in &from.joins {
                         local.entries.extend(
                             crate::validate::table_scope(
-                                table(context.catalog, bindings, &join.table)?,
+                                source_table(
+                                    context.catalog,
+                                    bindings,
+                                    &join.table,
+                                    join.arguments.as_deref(),
+                                )?,
                                 &table_label(&join.table, &join.alias),
                             )
                             .entries,

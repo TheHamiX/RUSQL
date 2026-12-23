@@ -14,7 +14,8 @@ impl Snapshot {
         let Some(from) = &select.from else {
             return Ok(None);
         };
-        if !from.joins.is_empty()
+        if from.arguments.is_some()
+            || !from.joins.is_empty()
             || from.name.contains('.')
             || select.distinct
             || !select.group_by.is_empty()

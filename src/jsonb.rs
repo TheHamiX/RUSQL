@@ -8,7 +8,7 @@ const OBJECT: u8 = 12;
 const TEXT: u8 = 7;
 const RAW: u8 = 10;
 
-fn element(bytes: &[u8]) -> Option<(u8, usize, usize)> {
+pub(super) fn element(bytes: &[u8]) -> Option<(u8, usize, usize)> {
     let first = *bytes.first()?;
     let kind = first & 15;
     if kind > OBJECT {

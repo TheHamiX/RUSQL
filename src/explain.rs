@@ -282,7 +282,8 @@ fn describe_select(
         plan::reverse_inner_join(catalog, from, select.where_clause.as_ref(), bindings)
     };
     let from = reversed.as_ref().unwrap_or(from);
-    let table = crate::query::table(catalog, bindings, &from.name)?;
+    let table =
+        crate::query::source_table(catalog, bindings, &from.name, from.arguments.as_deref())?;
     let label = crate::query::table_label(&from.name, &from.alias);
     let labels = vec![label.clone(), from.name.clone()];
     let predicate = if memory && !from.joins.is_empty() {
@@ -308,7 +309,8 @@ fn describe_select(
     ));
     let mut left_names = crate::exec::column_names(&label, &table.columns);
     for join in &from.joins {
-        let right = crate::query::table(catalog, bindings, &join.table)?;
+        let right =
+            crate::query::source_table(catalog, bindings, &join.table, join.arguments.as_deref())?;
         let right_label = crate::query::table_label(&join.table, &join.alias);
         details.push(join_detail(
             catalog,

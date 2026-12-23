@@ -777,7 +777,9 @@ pub(crate) fn reverse_inner_join(
     };
     let predicate = predicate?;
     let on = join.on.as_ref()?;
-    if join.kind != crate::ast::JoinKind::Inner
+    if from.arguments.is_some()
+        || join.arguments.is_some()
+        || join.kind != crate::ast::JoinKind::Inner
         || join.natural
         || !join.using.is_empty()
         || from.name.eq_ignore_ascii_case(&join.table)

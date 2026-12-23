@@ -326,6 +326,8 @@ pub enum SelectItem {
 #[derive(Debug, Clone, PartialEq)]
 pub struct TableRef {
     pub name: String,
+    /// Table-valued function arguments. None refers to a named relation.
+    pub arguments: Option<Vec<Expr>>,
     pub alias: Option<String>,
     pub joins: Vec<Join>,
 }
@@ -341,6 +343,8 @@ pub enum JoinKind {
 pub struct Join {
     pub kind: JoinKind,
     pub table: String,
+    /// Function arguments can refer to columns to the left of this join.
+    pub arguments: Option<Vec<Expr>>,
     pub alias: Option<String>,
     pub on: Option<Expr>,
     pub natural: bool,

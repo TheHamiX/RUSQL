@@ -18,13 +18,22 @@ The enhanced dialect includes joins, aggregates, GROUP BY/HAVING, DISTINCT,
 ORDER BY, compounds (UNION, UNION ALL, INTERSECT, EXCEPT), recursive and
 nonrecursive CTEs, ranking and distribution functions, LAG/LEAD, frame values
 and aggregate windows with ROWS/RANGE/GROUPS, EXCLUDE and FILTER. Other
-features include date/time, JSON and JSONB functions, nonlateral derived
+features include date/time, scalar, aggregate and table-valued JSON and JSONB
+functions, nonlateral derived
 sources, correlated subqueries, constrained DML, savepoints and supported ALTER
 operations. SQL binding and
 scalar semantics are shared with the reference engine. Temporary disk
 relations preserve stable ordering and expression/error phases; a cursor can
 spool to disk before delivering its first row. Streaming refers to bounded RAM
-and incremental output, not a promise of zero startup work.
+and incremental output. A blocking operator may process all input first.
+
+The JSON table functions walk one validated document with a stack of open
+containers. Each correlated invocation can read values from earlier sources,
+so the planner keeps those joins in declaration order. Simple projections and
+global aggregates over one JSON source can consume the cursor directly.
+The document, decoded values, paths and each output row must fit in memory.
+A join that repeats a large source column can still require substantial scratch
+space. Query byte, row, work and join-pair limits apply.
 
 ```rust
 use rusql::{Database, Value};

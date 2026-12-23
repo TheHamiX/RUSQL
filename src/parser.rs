@@ -86,6 +86,8 @@ pub(crate) fn parse_sqlite_definition(sql: &str) -> Result<(Statement, bool)> {
     Ok((statement, without_rowid))
 }
 
+type ParsedSource = (String, Option<Vec<Expr>>, Option<String>);
+
 struct Parser {
     sqlite_schema: bool,
     tokens: Vec<Token>,
@@ -1484,7 +1486,7 @@ impl Parser {
     }
 
     fn parse_table_ref(&mut self) -> Result<TableRef> {
-        let (name, alias) = self.parse_source()?;
+        let (name, arguments, alias) = self.parse_source()?;
         let mut joins = Vec::new();
         loop {
             let natural = self.match_word("natural");
@@ -1500,6 +1502,8 @@ impl Parser {
                 JoinKind::Cross
             } else if self.match_word("join") {
                 JoinKind::Inner
+            } else if !natural && self.match_symbol(Sym::Comma) {
+                JoinKind::Cross
             } else if natural {
                 return Err(Error::new(format!(
                     "expected JOIN after NATURAL, found {}",
@@ -1511,7 +1515,7 @@ impl Parser {
             if natural && kind == JoinKind::Cross {
                 return Err(Error::new("NATURAL CROSS JOIN is not supported"));
             }
-            let (table, alias) = self.parse_source()?;
+            let (table, arguments, alias) = self.parse_source()?;
             let mut on = None;
             let mut using = Vec::new();
             if natural {
@@ -1533,8 +1537,8 @@ impl Parser {
                 {
                     return Err(Error::new("duplicate column in USING clause"));
                 }
-            } else if kind == JoinKind::Cross {
-                // CROSS JOIN has no condition.
+            } else if kind == JoinKind::Cross || (arguments.is_some() && !self.peek_word("on")) {
+                // A table-valued function can be correlated by its arguments alone.
             } else {
                 self.expect_word("on")?;
                 on = Some(self.parse_expr()?);
@@ -1542,13 +1546,19 @@ impl Parser {
             joins.push(Join {
                 kind,
                 table,
+                arguments,
                 alias,
                 on,
                 natural,
                 using,
             });
         }
-        Ok(TableRef { name, alias, joins })
+        Ok(TableRef {
+            name,
+            arguments,
+            alias,
+            joins,
+        })
     }
 
     fn parse_table_name(&mut self) -> Result<String> {
@@ -1560,14 +1570,30 @@ impl Parser {
         Ok(name)
     }
 
-    fn parse_source(&mut self) -> Result<(String, Option<String>)> {
+    fn parse_source(&mut self) -> Result<ParsedSource> {
         if !self.match_symbol(Sym::LParen) {
             let mut name = self.parse_ident()?;
             if self.match_symbol(Sym::Dot) {
                 let table = self.parse_table_name()?;
                 name = format!("{name}.{table}");
             }
-            return Ok((name, self.parse_optional_alias()?));
+            let arguments = if self.match_symbol(Sym::LParen) {
+                let mut arguments = Vec::new();
+                if !self.match_symbol(Sym::RParen) {
+                    loop {
+                        arguments.push(self.parse_expr()?);
+                        if !self.match_symbol(Sym::Comma) {
+                            break;
+                        }
+                    }
+                    self.expect_symbol(Sym::RParen)?;
+                }
+                crate::json::table::schema(&name, &arguments)?;
+                Some(arguments)
+            } else {
+                None
+            };
+            return Ok((name, arguments, self.parse_optional_alias()?));
         }
         let start = self.pos;
         let query = Box::new(self.parse_query()?);
@@ -1587,7 +1613,7 @@ impl Parser {
                 columns: Vec::new(),
                 query: Box::new(Statement::Derived(query)),
             });
-        Ok((name, Some(alias)))
+        Ok((name, None, Some(alias)))
     }
 
     // ----- expressions -----
@@ -2324,7 +2350,6 @@ fn is_reserved(word: &str) -> bool {
             | "initially"
             | "unique"
             | "primary"
-            | "key"
             | "not"
             | "null"
             | "true"

@@ -19,7 +19,7 @@
 
 **rusql** is an embedded SQL database engine and SQLite-shaped alternative written from scratch in safe Rust. It is a pure-Rust, zero-dependency engine with its own file format, a disk-first pager/WAL and a bounded embedded API. The primary `rusql::Database` API and the default `rusql` CLI execute directly from disk pages: rows, indexes, transaction changes and blocking query results do not need to fit in RAM.
 
-**Version 0.5.0** extends the 0.4.0 SQLite catch-up with `COLLATE` and expression/partial indexes, `RETURNING`, `INSERT OR ...` / `ON CONFLICT` upserts, `CREATE TABLE ... AS SELECT`, temporary tables, `UPDATE ... FROM`, and `INSTEAD OF` triggers on views — across the memory, v2 and disk engines. The unreleased branch adds packed disk pages, batched writes, more efficient index probes, all eleven built-in window functions, JSON operators, JSON aggregates and SQLite JSONB interchange. See [CHANGELOG.md](CHANGELOG.md) for details.
+**Version 0.5.0** extends the 0.4.0 SQLite catch-up with `COLLATE` and expression/partial indexes, `RETURNING`, `INSERT OR ...` / `ON CONFLICT` upserts, `CREATE TABLE ... AS SELECT`, temporary tables, `UPDATE ... FROM`, and `INSTEAD OF` triggers on views — across the memory, v2 and disk engines. The unreleased branch adds packed disk pages, batched writes, more efficient index probes, all eleven built-in window functions, JSON operators, JSON aggregates, table-valued functions and SQLite JSONB interchange. See [CHANGELOG.md](CHANGELOG.md) for details.
 
 **Before upgrading an existing database**, make a consistent backup with the previous binary. The new reader accepts legacy pages, but earlier binaries cannot read the packed pages written by this branch. See [file compatibility and migration](docs/DISK.md#file-compatibility-and-migration).
 
@@ -222,7 +222,7 @@ SELECT u.name,COUNT(n.id) FROM users u LEFT JOIN notes n ON u.id=n.user_id GROUP
 | Window functions | ROW_NUMBER, RANK, DENSE_RANK, PERCENT_RANK, CUME_DIST, NTILE, LAG, LEAD, FIRST_VALUE, LAST_VALUE, NTH_VALUE and aggregate windows. OVER ([PARTITION BY ...] [ORDER BY ...] [ROWS/RANGE/GROUPS frame] [EXCLUDE NO OTHERS\|CURRENT ROW\|GROUP\|TIES]); frames support BETWEEN with UNBOUNDED/N PRECEDING/FOLLOWING and CURRENT ROW; `FILTER (WHERE expr)` on aggregate calls and aggregate window functions (rejected on scalar and ranking calls); ranking ignores frames; aggregate windows use the whole partition without ORDER BY and a peers-inclusive running frame with ORDER BY |
 | Functions | COALESCE/IFNULL/NULLIF/TYPEOF; text case/length/trim (optional character set)/substring/replace/instr/hex/unhex/quote/unicode/char/concat/concat_ws; ABS/FLOOR/CEIL/ROUND/SQRT/POWER/SIGN/MOD/LN/LOG/LOG2/LOG10/EXP; IIF/IF, LIKELY/UNLIKELY/LIKELIHOOD, LIKE/GLOB, PRINTF/FORMAT; scalar MIN/MAX with two or more arguments |
 | Date/time | `date`, `time`, `datetime`, `julianday`, `unixepoch`, `strftime`, `timediff`; ISO-8601/Julian/Unix time values, timezone suffixes, field/start/end/weekday/subsec/unixepoch/julianday/auto/floor/ceiling and timediff output modifiers; NULL for invalid values or modifiers; `localtime`/`utc` treat UTC as local time |
-| JSON | RFC-8259 and JSON5 input, `->` and `->>`, extraction, editing, patching, formatting, validation, array and object aggregates, SQLite JSONB input and output. See [examples](#json-and-jsonb). |
+| JSON | RFC-8259 and JSON5 input, `->` and `->>`, extraction, editing, patching, formatting, validation, array and object aggregates, `json_each`, `json_tree`, `jsonb_each`, `jsonb_tree` and SQLite JSONB input and output. See [examples](#json-and-jsonb). |
 | Transactions | BEGIN / START TRANSACTION, COMMIT / END, ROLLBACK; SAVEPOINT name, RELEASE [SAVEPOINT] name, ROLLBACK [TRANSACTION] TO [SAVEPOINT] name |
 | Comments | line comments and nested block comments |
 
@@ -329,6 +329,8 @@ Bitwise operators work on 64-bit integers; REAL operands truncate, and TEXT/BLOB
 SELECT '{"a":[1,true]}' -> 'a' ->> -1 AS last_item;
 SELECT json(jsonb_set('{"visits":[]}', '$.visits[#]', 3));
 SELECT json_group_array(json_object('id', id, 'name', name)) FROM users;
+SELECT fullkey, atom FROM json_tree('{"a":[1,true,{"n":7}]}') WHERE atom IS NOT NULL;
+SELECT d.id, j.value FROM docs AS d LEFT JOIN json_each(d.payload, '$.tags') AS j;
 ```
 
 `->` returns JSON text and `->>` returns the SQL value. Paths, object labels and integer array positions are accepted. A negative integer counts from the end. Missing elements produce SQL NULL. JSON functions parse standard JSON and JSON5 input up to 1,000 levels deep. Validated numeric tokens retain their precision through JSON and JSONB serialization. Extracting a number as a SQL scalar uses INTEGER or REAL.
@@ -337,9 +339,13 @@ Use `json_array`, `json_object`, `json_quote`, `json_extract`, `json_type`, `jso
 
 `jsonb` and the binary constructor, edit and group functions emit SQLite JSONB. The reader still accepts RUSQL's legacy `$RUSQL-JSONB-1$` envelope. `json_valid(value,4)` checks the outer binary framing and `json_valid(value,8)` checks the complete document. Use `jsonb(old_column)` to convert a legacy value explicitly. Encoding choices such as escape sequences and header width may differ between engines. Binary interchange does not imply compatibility of the database files.
 
+Use `json_each` to read the immediate children of an object or array and `json_tree` to visit the selected root and its descendants in depth-first order. A scalar produces one row. SQL NULL or a missing path produces no rows. A malformed document or path raises an error. Arguments may reference earlier tables in the same FROM clause. An optional second argument selects a JSON path.
+
+The eight columns are `key`, `value`, `type`, `atom`, `id`, `parent`, `fullkey` and `path`. Use `id` and `parent` within a traversal only. They depend on the document encoding. The `jsonb_each` and `jsonb_tree` variants return containers as JSONB and scalars as ordinary SQL values. SQLite's hidden `json` and `root` columns are unavailable.
+
 ### Unsupported syntax
 
-Unsupported syntax returns an error: `INTERSECT DISTINCT` / `EXCEPT DISTINCT`, `VALUES` as a compound arm, DISTINCT ordering outside its select list, JSON `->`/`->>` operators, and JSON aggregate/table-valued functions. This is an independently developed dialect, API and file format.
+The parser rejects `INTERSECT DISTINCT`, `EXCEPT DISTINCT` and `VALUES` as a compound arm. DISTINCT queries require ordering expressions in the select list. This is an independently developed dialect, API and file format.
 
 ## Interchange and CLI
 

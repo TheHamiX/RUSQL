@@ -365,6 +365,12 @@ impl<'a> Context<'a> {
             None => self.source.catalog().get_table(name),
         }
     }
+    fn source_table(&self, name: &str, arguments: Option<&[Expr]>) -> Result<&Table> {
+        match arguments {
+            Some(args) => Ok(crate::json::table::schema(name, args)?),
+            None => self.table(name),
+        }
+    }
     pub(crate) fn local_table(&self, name: &str) -> Result<Option<&Table>> {
         Ok(self.local(name)?.map(|local| &local.table))
     }
@@ -1114,6 +1120,14 @@ fn base_candidates<'a>(
     label: &str,
     bindings: &Bindings<'_>,
 ) -> Result<RowScan<'a>> {
+    if let Some(args) = from.arguments.as_deref() {
+        return Ok(Box::new(crate::json::table::rows(
+            &from.name,
+            args,
+            &Scope::default(),
+            bindings,
+        )?));
+    }
     Ok(if context.local(&from.name)?.is_some() {
         context.scan(&from.name)?
     } else {
@@ -1216,7 +1230,12 @@ fn source(
         out.push(&[])?;
         return Ok((out.finish()?, Vec::new()));
     };
-    let reversed = if from.joins.len() == 1
+    // A lateral function may need any column on its left. Keep those
+    // dependencies in declaration order instead of reordering by cost.
+    let lateral = from.joins.iter().any(|j| j.arguments.is_some());
+    let reversed = if !lateral
+        && from.arguments.is_none()
+        && from.joins.len() == 1
         && context.local(&from.name)?.is_none()
         && context.local(&from.joins[0].table)?.is_none()
     {
@@ -1230,7 +1249,7 @@ fn source(
         None
     };
     let from = reversed.as_ref().unwrap_or(from);
-    let table = context.table(&from.name)?;
+    let table = context.source_table(&from.name, from.arguments.as_deref())?;
     let label = crate::query::table_label(&from.name, &from.alias);
     let mut names = crate::exec::column_names(&label, &table.columns);
     let mut out = builder(context.config, bindings)?;
@@ -1251,7 +1270,7 @@ fn source(
     {
         let mut left_scope = crate::validate::table_scope(table, &label);
         for (position, join) in from.joins.iter().enumerate() {
-            let right = context.table(&join.table)?;
+            let right = context.source_table(&join.table, join.arguments.as_deref())?;
             let right_label = crate::query::table_label(&join.table, &join.alias);
             let on = crate::validate::join_condition(join, &left_scope, right, &right_label)?;
             steps.push(JoinStep {
@@ -1276,7 +1295,7 @@ fn source(
         let first_left = remaining
             .iter()
             .position(|&index| steps[index].join.kind == JoinKind::Left);
-        let chosen = if first_left == Some(0) {
+        let chosen = if lateral || first_left == Some(0) {
             0
         } else {
             let candidates = match first_left {
@@ -1332,7 +1351,9 @@ fn source(
         // indexed right columns choose an index prefix. The complete ON
         // predicate still decides every match, so candidates may be a superset.
         let indexed = match &on {
-            Some(condition) if context.local(&step.join.table)?.is_none() => {
+            Some(condition)
+                if step.join.arguments.is_none() && context.local(&step.join.table)?.is_none() =>
+            {
                 let pairs =
                     join_equality_pairs(condition, &right_label, &right.columns, &left_names);
                 let available: BTreeSet<String> = pairs
@@ -1365,7 +1386,15 @@ fn source(
         for left in rows.iter()? {
             let left = left?;
             let mut matched = false;
-            let probed: Option<RowScan<'_>> = if use_index {
+            let probed: Option<RowScan<'_>> = if let Some(args) = step.join.arguments.as_deref() {
+                let scope = crate::exec::scope_from_row(&left_names, &left);
+                Some(Box::new(crate::json::table::rows(
+                    &step.join.table,
+                    args,
+                    &scope,
+                    bindings,
+                )?))
+            } else if use_index {
                 let (columns, exprs) = indexed.as_ref().expect("indexed join");
                 let scope = crate::exec::scope_from_row(&left_names, &left);
                 let mut values = Vec::with_capacity(exprs.len());
@@ -1751,7 +1780,8 @@ fn leaf_count(
     let Some(from) = &select.from else {
         return Ok(None);
     };
-    if !from.joins.is_empty()
+    if from.arguments.is_some()
+        || !from.joins.is_empty()
         || select.where_clause.is_some()
         || !select.group_by.is_empty()
         || select.having.is_some()

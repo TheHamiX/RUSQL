@@ -3,6 +3,8 @@
 
 #[path = "jsonb.rs"]
 mod binary;
+#[path = "json_table.rs"]
+pub(crate) mod table;
 
 use crate::ast::Expr;
 use crate::error::{Error, Result};
@@ -636,9 +638,7 @@ fn parse_path_mode(
                             label.push(ch);
                         }
                     }
-                    if label.is_empty() {
-                        return Err(());
-                    }
+                    // A quoted empty key is a valid object member, e.g. $."".
                     steps.push(PathStep::Key(label));
                 } else {
                     let start = index;

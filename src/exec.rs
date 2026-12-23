@@ -725,13 +725,26 @@ pub(crate) fn ctas_static_types(
     struct Source {
         label: String,
         columns: Vec<ColumnDef>,
+        json: bool,
+    }
+    impl Source {
+        fn static_type(&self, column: &ColumnDef) -> Option<crate::value::DataType> {
+            // These JSON fields may contain an integer, real, text, blob or NULL.
+            // Infer their types from the result like a scalar json_extract call.
+            if self.json && matches!(column.name.as_str(), "key" | "value" | "atom") {
+                None
+            } else {
+                Some(column.data_type)
+            }
+        }
     }
     fn source_columns(
         cat: &Catalog,
         bindings: &Bindings<'_>,
         name: &str,
+        args: Option<&[Expr]>,
     ) -> Option<Vec<ColumnDef>> {
-        crate::query::table(cat, bindings, name)
+        crate::query::source_table(cat, bindings, name, args)
             .ok()
             .map(|table| table.columns.clone())
     }
@@ -742,16 +755,19 @@ pub(crate) fn ctas_static_types(
         sources: &mut Vec<Source>,
     ) -> Option<Vec<Option<crate::value::DataType>>> {
         if let Some(from) = &select.from {
-            let base = source_columns(cat, bindings, &from.name)?;
+            let base = source_columns(cat, bindings, &from.name, from.arguments.as_deref())?;
             sources.push(Source {
                 label: table_label(&from.name, &from.alias),
                 columns: base,
+                json: from.arguments.is_some(),
             });
             for join in &from.joins {
-                let columns = source_columns(cat, bindings, &join.table)?;
+                let columns =
+                    source_columns(cat, bindings, &join.table, join.arguments.as_deref())?;
                 sources.push(Source {
                     label: table_label(&join.table, &join.alias),
                     columns,
+                    json: join.arguments.is_some(),
                 });
             }
         }
@@ -778,7 +794,7 @@ pub(crate) fn ctas_static_types(
                         else {
                             continue;
                         };
-                        if found.replace(column.data_type).is_some() && table.is_none() {
+                        if found.replace(source.static_type(column)?).is_some() && table.is_none() {
                             return None;
                         }
                     }
@@ -895,7 +911,7 @@ pub(crate) fn ctas_static_types(
                     }
                     for source in sources.iter() {
                         for column in &source.columns {
-                            out.push(Some(column.data_type));
+                            out.push(source.static_type(column));
                         }
                     }
                 }
@@ -905,7 +921,7 @@ pub(crate) fn ctas_static_types(
                         if crate::eval::table_label_matches(&source.label, qualifier) {
                             found = true;
                             for column in &source.columns {
-                                out.push(Some(column.data_type));
+                                out.push(source.static_type(column));
                             }
                         }
                     }
@@ -1435,6 +1451,7 @@ pub(crate) fn view_select_statement(view: &crate::catalog::ViewDef) -> Statement
         projections: vec![SelectItem::Star],
         from: Some(TableRef {
             name: view.name.clone(),
+            arguments: None,
             alias: None,
             joins: Vec::new(),
         }),
@@ -3733,7 +3750,7 @@ fn build_initial_source(
     budget: &mut QueryBudget,
 ) -> Result<Source> {
     if let Some(tr) = from {
-        if tr.joins.is_empty() {
+        if tr.arguments.is_none() && tr.joins.is_empty() {
             let table = crate::query::table(cat, bindings, &tr.name)?;
             let label = crate::query::table_label(&tr.name, &tr.alias);
             if let Some(positions) = lookup_index(cat, table, &label, where_clause, bindings) {
@@ -3886,7 +3903,7 @@ fn build_source(
             return Ok((vec![Scope::default()], Vec::new()));
         }
     };
-    let base = crate::query::table(cat, bindings, &tr.name)?;
+    let base = crate::query::source_table(cat, bindings, &tr.name, tr.arguments.as_deref())?;
     let candidate_count = positions.map_or(base.rows.len(), |positions| {
         positions.iter().filter(|&&i| i < base.rows.len()).count()
     });
@@ -3909,33 +3926,35 @@ fn build_source(
     let mut used = 0usize;
     {
         // Charge each candidate row before its scope is built, in one pass.
-        let mut push = |i: usize| -> Result<()> {
+        let mut push = |row: &Row| -> Result<()> {
             bindings.step(1)?;
-            let row = &base.rows[i];
+            budget.check_row_push(scopes.len())?;
             let bytes = row_bytes(row);
             budget.charge_bytes(&mut used, bytes)?;
             scope_bytes.push(bytes);
             scopes.push(scope_from_row(&base_names, row));
             Ok(())
         };
-        match positions {
-            Some(p) => {
-                for &i in p {
-                    if i < base.rows.len() {
-                        push(i)?;
-                    }
+        if let Some(args) = tr.arguments.as_deref() {
+            for row in crate::json::table::rows(&tr.name, args, &Scope::default(), bindings)? {
+                push(&row?.1)?;
+            }
+        } else if let Some(positions) = positions {
+            for &i in positions {
+                if let Some(row) = base.rows.get(i) {
+                    push(row)?;
                 }
             }
-            None => {
-                for i in 0..base.rows.len() {
-                    push(i)?;
-                }
+        } else {
+            for row in &base.rows {
+                push(row)?;
             }
         }
     }
 
     for join in &tr.joins {
-        let right = crate::query::table(cat, bindings, &join.table)?;
+        let right =
+            crate::query::source_table(cat, bindings, &join.table, join.arguments.as_deref())?;
         let rlabel = crate::query::table_label(&join.table, &join.alias);
         let left_scope = Scope {
             entries: layout
@@ -3965,13 +3984,17 @@ fn build_source(
         let right_names = column_names(&rlabel, &right.columns);
         let right_bytes: Vec<usize> = right.rows.iter().map(row_bytes).collect();
         let left_label = crate::query::table_label(&tr.name, &tr.alias);
-        let equi = equi_join_keys(
-            on.as_ref(),
-            &left_label,
-            &rlabel,
-            &base_names,
-            &right.columns,
-        );
+        let equi = if join.arguments.is_some() {
+            None
+        } else {
+            equi_join_keys(
+                on.as_ref(),
+                &left_label,
+                &rlabel,
+                &base_names,
+                &right.columns,
+            )
+        };
         let mut next = Vec::new();
         let mut next_bytes = Vec::new();
         let mut used = 0usize;
@@ -4059,7 +4082,7 @@ fn build_source(
             // Nested-loop fallback (non-equi or unknown ON).
             for (left, &left_bytes) in scopes.iter().zip(&scope_bytes) {
                 let mut matched = false;
-                for (rrow, &rbytes) in right.rows.iter().zip(&right_bytes) {
+                let mut consider = |rrow: &Row, rbytes: usize| -> Result<()> {
                     bindings.step(1)?;
                     budget.take_join_pair()?;
                     let mut combined = left.clone();
@@ -4082,6 +4105,17 @@ fn build_source(
                         next_bytes.push(bytes);
                         next.push(combined);
                         matched = true;
+                    }
+                    Ok(())
+                };
+                if let Some(args) = join.arguments.as_deref() {
+                    for item in crate::json::table::rows(&join.table, args, left, bindings)? {
+                        let (_, row) = item?;
+                        consider(&row, row_bytes(&row))?;
+                    }
+                } else {
+                    for (row, &bytes) in right.rows.iter().zip(&right_bytes) {
+                        consider(row, bytes)?;
                     }
                 }
                 if !matched && join.kind == JoinKind::Left {
