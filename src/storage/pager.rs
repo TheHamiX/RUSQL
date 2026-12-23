@@ -18,6 +18,8 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 mod batch;
 mod packed_nodes;
+mod search;
+use search::ReadNode;
 const PAGE: usize = 4096;
 const PAYLOAD: usize = PAGE - 48;
 static CACHE_HITS: AtomicU64 = AtomicU64::new(0);
@@ -81,7 +83,7 @@ enum Node {
 }
 struct CachedPage {
     bytes: Arc<[u8; PAGE]>,
-    decoded: Option<Arc<Node>>,
+    decoded: Option<Arc<ReadNode>>,
     tick: u64,
 }
 struct Inner {
@@ -144,7 +146,7 @@ impl Drop for PagedSnapshot {
 pub struct RangeCursor {
     snapshot: PagedSnapshot,
     stack: Vec<(PageId, usize)>,
-    pending: Option<(Arc<Node>, usize)>,
+    pending: Option<(Arc<ReadNode>, usize)>,
     lower: Option<Key>,
     upper: Option<Key>,
     failed: bool,
@@ -854,12 +856,24 @@ impl Inner {
         // Writers need ownership of the edited node. Reuse the decoded copy
         // when a previous lookup warmed this path and no cursor retains it.
         if let Some(node) = self.cache.get_mut(&id).and_then(|p| p.decoded.take()) {
-            return Ok(Arc::unwrap_or_clone(node));
+            match Arc::try_unwrap(node) {
+                Ok(ReadNode::Full(node)) => return Ok(node),
+                Err(shared) => {
+                    if let ReadNode::Full(node) = shared.as_ref() {
+                        return Ok(node.clone());
+                    }
+                }
+                Ok(ReadNode::Flat(_)) => {}
+            }
         }
-        Self::decode_checked(id, &page)
+        Self::decode_checked(
+            id,
+            page[4],
+            &page[48..48 + u32at(page.as_ref(), 36) as usize],
+        )
     }
-    fn decode_checked(id: PageId, page: &[u8; PAGE]) -> StorageResult<Node> {
-        let node = decode_node(page[4], &page[48..48 + u32at(page, 36) as usize])?;
+    fn decode_checked(id: PageId, kind: u8, payload: &[u8]) -> StorageResult<Node> {
+        let node = decode_node(kind, payload)?;
         if let Node::Branch(children) = &node {
             // Immutable children are allocated before their parent. This also
             // rejects cycles without maintaining an unbounded visited set.
@@ -880,7 +894,7 @@ impl Inner {
         }
         Ok(node)
     }
-    fn node_at(&mut self, id: PageId, seq: u64, lsn: u64) -> StorageResult<Arc<Node>> {
+    fn node_at(&mut self, id: PageId, seq: u64, lsn: u64) -> StorageResult<Arc<ReadNode>> {
         let page = self.read(id)?;
         if u64at(page.as_ref(), 16) > seq || u64at(page.as_ref(), 24) > lsn {
             return Err(corrupt("page exceeds snapshot frontier"));
@@ -890,7 +904,11 @@ impl Inner {
         if let Some(node) = &entry.decoded {
             return Ok(node.clone());
         }
-        let node = Arc::new(Self::decode_checked(id, &page)?);
+        let node = Arc::new(ReadNode::decode(
+            id,
+            page[4],
+            &page[48..48 + u32at(page.as_ref(), 36) as usize],
+        )?);
         entry.decoded = Some(node.clone());
         Ok(node)
     }
@@ -938,7 +956,7 @@ impl Inner {
     }
 }
 impl PagedSnapshot {
-    fn node(&self, id: PageId) -> StorageResult<Arc<Node>> {
+    fn node(&self, id: PageId) -> StorageResult<Arc<ReadNode>> {
         self.inner
             .lock()
             .map_err(|_| corrupt("pager lock poisoned"))?
@@ -952,25 +970,20 @@ impl PagedSnapshot {
             if depth > 64 {
                 return Err(corrupt("tree depth/cycle limit exceeded"));
             }
-            match self.node(id)?.as_ref() {
-                Node::Branch(children) => {
-                    let i = children
-                        .partition_point(|(separator, _)| separator.as_slice() <= key)
-                        .saturating_sub(1);
-                    id = children[i].1;
+            let node = self.node(id)?;
+            if node.leaf() {
+                let i = node.bound(key, false);
+                if i == node.len() || !node.compare(i, key).is_eq() || node.value(i).deleted {
+                    return Ok(None);
                 }
-                Node::Leaf(entries) => {
-                    return match entries.binary_search_by(|(k, _)| k.as_slice().cmp(key)) {
-                        Ok(i) if !entries[i].1.deleted => self
-                            .inner
-                            .lock()
-                            .map_err(|_| corrupt("pager lock poisoned"))?
-                            .value(&entries[i].1, self.commit_seq, self.lsn)
-                            .map(Some),
-                        _ => Ok(None),
-                    }
-                }
+                return self
+                    .inner
+                    .lock()
+                    .map_err(|_| corrupt("pager lock poisoned"))?
+                    .value(node.value(i), self.commit_seq, self.lsn)
+                    .map(Some);
             }
+            id = node.child(node.bound(key, true).saturating_sub(1));
         }
         Ok(None)
     }
@@ -1165,7 +1178,7 @@ impl Iterator for RangeCursor {
                 .lock()
                 .map_err(|_| corrupt("pager lock poisoned"))?
                 .value(r, snapshot.commit_seq, snapshot.lsn)?;
-            Ok((key.clone(), bytes))
+            Ok((key.into_owned(), bytes))
         })
     }
 }
@@ -1176,34 +1189,37 @@ impl RangeCursor {
         &mut self,
         map: impl FnOnce(&[Value], u64) -> T,
     ) -> Option<StorageResult<T>> {
-        self.next_entry(|_, key, r| Ok(map(key, r.len)))
+        self.next_entry(|_, key, r| Ok(map(key.as_ref(), r.len)))
     }
     fn next_entry<T>(
         &mut self,
-        map: impl FnOnce(&PagedSnapshot, &Key, &ValueRef) -> StorageResult<T>,
+        map: impl FnOnce(&PagedSnapshot, std::borrow::Cow<'_, [Value]>, &ValueRef) -> StorageResult<T>,
     ) -> Option<StorageResult<T>> {
         if self.failed {
             return None;
         }
         loop {
             if let Some((node, pos)) = &mut self.pending {
-                let Node::Leaf(entries) = node.as_ref() else {
-                    unreachable!("only leaves are pending")
-                };
-                let Some((key, r)) = entries.get(*pos) else {
+                let i = *pos;
+                if i == node.len() {
                     self.pending = None;
                     continue;
-                };
+                }
                 *pos += 1;
+                let r = node.value(i);
                 if r.deleted {
                     continue;
                 }
-                if self.upper.as_ref().is_some_and(|b| key >= b) {
+                if self
+                    .upper
+                    .as_ref()
+                    .is_some_and(|b| !node.compare(i, b).is_lt())
+                {
                     self.stack.clear();
                     self.pending = None;
                     return None;
                 }
-                let result = map(&self.snapshot, key, r);
+                let result = map(&self.snapshot, node.key(i), r);
                 if result.is_err() {
                     self.failed = true;
                 }
@@ -1221,30 +1237,24 @@ impl RangeCursor {
                     return Some(Err(e));
                 }
             };
-            match node.as_ref() {
-                Node::Leaf(entries) => {
-                    let first = self
-                        .lower
-                        .as_ref()
-                        .map_or(0, |lower| entries.partition_point(|(key, _)| key < lower));
-                    self.pending = Some((node, first));
+            if node.leaf() {
+                let first = self.lower.as_ref().map_or(0, |key| node.bound(key, false));
+                self.pending = Some((node, first));
+            } else {
+                let first = self
+                    .lower
+                    .as_ref()
+                    .map_or(0, |key| node.bound(key, true).saturating_sub(1));
+                let end = self
+                    .upper
+                    .as_ref()
+                    .map_or(node.len(), |key| node.bound(key, false));
+                for i in (first..end).rev() {
+                    self.stack.push((node.child(i), depth + 1));
                 }
-                Node::Branch(children) => {
-                    let first = self.lower.as_ref().map_or(0, |lower| {
-                        children
-                            .partition_point(|(key, _)| key <= lower)
-                            .saturating_sub(1)
-                    });
-                    let end = self.upper.as_ref().map_or(children.len(), |upper| {
-                        children.partition_point(|(key, _)| key < upper)
-                    });
-                    for (_, child) in children[..end].iter().skip(first).rev() {
-                        self.stack.push((*child, depth + 1));
-                    }
-                    if self.stack.len() > 4096 {
-                        self.failed = true;
-                        return Some(Err(corrupt("tree traversal stack limit")));
-                    }
+                if self.stack.len() > 4096 {
+                    self.failed = true;
+                    return Some(Err(corrupt("tree traversal stack limit")));
                 }
             }
         }

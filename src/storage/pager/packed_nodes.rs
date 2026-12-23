@@ -53,7 +53,7 @@ pub(super) fn encode(node: &Node) -> StorageResult<(u8, Vec<u8>)> {
     }
 }
 
-fn reference(input: &mut Reader<'_>) -> StorageResult<ValueRef> {
+pub(super) fn reference(input: &mut Reader<'_>) -> StorageResult<ValueRef> {
     let tag = input.number()?;
     let mut value = ValueRef {
         page: 0,
@@ -187,4 +187,133 @@ fn mixed_page_generations_remain_readable_across_writes_and_reopen() {
     }
     drop(map);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(test)]
+mod search_tests {
+    use super::*;
+    use crate::Value;
+    fn id(n: u64) -> Value {
+        Value::Blob(n.to_be_bytes().to_vec())
+    }
+    #[test]
+    fn dense_pages_have_a_compact_search_representation_and_match_generic_bounds() {
+        for indexed in [false, true] {
+            let mut keys = vec![];
+            for n in 0..160u64 {
+                let mut k = vec![Value::Integer(1), id(33)];
+                if indexed {
+                    k.extend([id(11), Value::Integer(n as i64 / 5 - 14)]);
+                }
+                k.push(id(123 + n));
+                keys.push(k);
+            }
+            let mut bounds = vec![
+                vec![],
+                vec![Value::Null],
+                vec![Value::Integer(1)],
+                vec![Value::Integer(2)],
+                vec![Value::Blob(vec![1])],
+            ];
+            for k in &keys {
+                for n in 1..=k.len() {
+                    bounds.push(k[..n].to_vec());
+                }
+                let mut after = k.clone();
+                after.push(Value::Null);
+                bounds.push(after);
+                for alternate in [
+                    Value::Null,
+                    Value::Real(1.5),
+                    Value::Real(-2.),
+                    Value::Text("9".into()),
+                    Value::Blob(vec![]),
+                    id(u64::MAX),
+                ] {
+                    let mut other = k.clone();
+                    *other.last_mut().unwrap() = alternate.clone();
+                    bounds.push(other);
+                    if indexed {
+                        let mut other = k.clone();
+                        other[3] = alternate;
+                        bounds.push(other);
+                    }
+                }
+            }
+            let children = keys
+                .iter()
+                .enumerate()
+                .map(|(i, k)| (k.clone(), 1 + (i as u64 * 127) % 160))
+                .collect();
+            let leaf = keys
+                .iter()
+                .enumerate()
+                .map(|(i, k)| {
+                    (
+                        k.clone(),
+                        ValueRef {
+                            page: 0,
+                            len: 0,
+                            deleted: i % 3 == 0,
+                            inline: None,
+                        },
+                    )
+                })
+                .collect();
+            for node in [Node::Leaf(leaf), Node::Branch(children)] {
+                let (kind, bytes) = encode(&node).unwrap();
+                let read = super::super::search::ReadNode::decode(300, kind, &bytes).unwrap();
+                assert!(read.compact());
+                for (i, k) in keys.iter().enumerate() {
+                    assert_eq!(read.key(i).as_ref(), k);
+                }
+                for k in &bounds {
+                    assert_eq!(
+                        read.bound(k, false),
+                        keys.partition_point(|v| v < k),
+                        "{k:?}"
+                    );
+                    assert_eq!(
+                        read.bound(k, true),
+                        keys.partition_point(|v| v <= k),
+                        "{k:?}"
+                    );
+                }
+                for cut in 0..bytes.len() {
+                    assert!(
+                        super::super::search::ReadNode::decode(300, kind, &bytes[..cut]).is_err(),
+                        "cut={cut}"
+                    );
+                }
+                let mut trailing = bytes.clone();
+                trailing.push(0);
+                assert!(super::super::search::ReadNode::decode(300, kind, &trailing).is_err());
+            }
+        }
+    }
+    #[test]
+    fn compact_index_pages_reject_malformed_links_and_duplicate_keys() {
+        let k = |n| vec![Value::Integer(1), id(3), id(n)];
+        for children in [
+            vec![(k(1), 1), (k(1), 2)],
+            vec![(k(2), 1), (k(1), 2)],
+            vec![(k(1), 1), (k(2), 1)],
+            vec![(k(1), 0)],
+            vec![(k(1), 333)],
+        ] {
+            let (kind, data) = encode(&Node::Branch(children)).unwrap();
+            assert!(super::super::search::ReadNode::decode(333, kind, &data).is_err());
+        }
+        let (kind, data) = encode(&Node::Leaf(vec![(
+            k(1),
+            ValueRef {
+                page: 333,
+                len: 42,
+                deleted: false,
+                inline: None,
+            },
+        )]))
+        .unwrap();
+        assert!(super::super::search::ReadNode::decode(333, kind, &data).is_err());
+    }
 }
