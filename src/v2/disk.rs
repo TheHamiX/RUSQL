@@ -1075,6 +1075,35 @@ impl Iterator for Cursor {
         next
     }
 }
+/// Count matches while materializing the statement-start target IDs. Reject
+/// oversized requests at the first excess match and short ones before any
+/// assignments, triggers, or row writes. The predicate is evaluated once.
+struct MatchGuard {
+    expected: usize,
+    count: usize,
+    rejected: bool,
+}
+impl MatchGuard {
+    fn observe(&mut self) -> crate::Result<()> {
+        self.count += 1;
+        if self.count > self.expected {
+            self.finish()?;
+        }
+        Ok(())
+    }
+    fn finish(&mut self) -> crate::Result<()> {
+        if self.count != self.expected {
+            self.rejected = true;
+            return Err(sql_error("unexpected number of matched rows"));
+        }
+        Ok(())
+    }
+}
+pub(crate) enum GuardedChange {
+    Applied(usize),
+    Mismatch(usize),
+}
+
 struct Transaction {
     state: State,
     rows: DiskTxn,
@@ -1941,7 +1970,7 @@ impl Database {
     ) -> Result<QueryResult> {
         super::check_sql(&prepared.inner.sql, &self.options)?;
         let bindings = Bindings::named(&prepared.inner.parameters, values)?;
-        self.execute_bound(&prepared.inner.statement, &bindings, false)
+        self.execute_bound(&prepared.inner.statement, &bindings, false, None)
     }
     pub fn execute_params(&mut self, sql: &str, values: &[Value]) -> Result<QueryResult> {
         let p = self.prepare_cached(sql)?;
@@ -1954,7 +1983,7 @@ impl Database {
     ) -> Result<QueryResult> {
         super::check_sql(&p.inner.sql, &self.options)?;
         let b = Bindings::positional(&p.inner.parameters, values)?;
-        self.execute_bound(&p.inner.statement, &b, false)
+        self.execute_bound(&p.inner.statement, &b, false, None)
     }
     pub fn execute(&mut self, s: &Statement) -> Result<QueryResult> {
         self.execute_inner(s, false)
@@ -1969,13 +1998,47 @@ impl Database {
     }
     fn execute_inner(&mut self, s: &Statement, defer: bool) -> Result<QueryResult> {
         let empty = Bindings::empty();
-        self.execute_bound(s, &empty, defer)
+        self.execute_bound(s, &empty, defer, None)
+    }
+    /// The agent only accepts an unqualified base-table mutation in an
+    /// active preview, without an ORDER BY, LIMIT, RETURNING or FROM clause.
+    pub(crate) fn execute_guarded(
+        &mut self,
+        p: &crate::PreparedStatement,
+        bindings: &Bindings<'_>,
+        expected: usize,
+    ) -> Result<GuardedChange> {
+        super::check_sql(&p.inner.sql, &self.options)?;
+        if !self.in_transaction()
+            || !matches!(
+                &p.inner.statement,
+                Statement::Update { .. } | Statement::Delete { .. }
+            )
+        {
+            return Err(sql_error("expected UPDATE or DELETE in an active transaction").into());
+        }
+        let mut guard = MatchGuard {
+            expected,
+            count: 0,
+            rejected: false,
+        };
+        let result = self.execute_bound(&p.inner.statement, bindings, false, Some(&mut guard));
+        if guard.rejected && matches!(&result, Err(e) if e.kind == ErrorKind::Sql) {
+            return Ok(GuardedChange::Mismatch(guard.count));
+        }
+        match result? {
+            QueryResult::Command { affected, .. } if affected == expected => {
+                Ok(GuardedChange::Applied(affected))
+            }
+            _ => Err(sql_error("unexpected change count in guarded mutation").into()),
+        }
     }
     fn execute_bound(
         &mut self,
         s: &Statement,
         values: &Bindings<'_>,
         defer: bool,
+        guard: Option<&mut MatchGuard>,
     ) -> Result<QueryResult> {
         if let Statement::Pragma { name, argument } = s {
             if argument.is_some() && crate::pragma::is_session_setter(name) {
@@ -2058,7 +2121,7 @@ impl Database {
             &bindings,
             self.options.query_limits,
             spill,
-            |body, b| mutate(tx, &before, body, b, &options, spill, 0).map_err(sql_error),
+            |body, b| mutate(tx, &before, body, b, &options, spill, 0, guard).map_err(sql_error),
         )
         .map_err(Error::from)
         .and_then(|r| {
@@ -2798,6 +2861,7 @@ fn insert_disk_candidate(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn mutate(
     tx: &mut Transaction,
     before: &Snapshot,
@@ -2806,6 +2870,7 @@ fn mutate(
     options: &Options,
     spill: Config,
     depth: usize,
+    guard: Option<&mut MatchGuard>,
 ) -> crate::Result<QueryResult> {
     let target = match s {
         Statement::Insert { table, .. }
@@ -2843,7 +2908,7 @@ fn mutate(
         }
     }
     upgrade_layout(tx, options, spill, b)?;
-    mutate_table(tx, before, s, b, options, spill, depth)
+    mutate_table(tx, before, s, b, options, spill, depth, guard)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2855,6 +2920,7 @@ fn mutate_table(
     options: &Options,
     spill: Config,
     depth: usize,
+    mut guard: Option<&mut MatchGuard>,
 ) -> crate::Result<QueryResult> {
     let mut count = 0;
     let result = match s {
@@ -3235,6 +3301,9 @@ fn mutate_table(
                     }
                     Vec::new()
                 };
+                if let Some(check) = &mut guard {
+                    check.observe()?;
+                }
                 let mut record = Vec::with_capacity(order_by.len() + 1 + source.len());
                 for order in order_by {
                     let value = eval_expr_bound(&order.expr, &scope, None, b)?;
@@ -3245,6 +3314,9 @@ fn mutate_table(
                 record.push(number(rid));
                 record.extend(source);
                 matched.push(&record)?;
+            }
+            if let Some(check) = &mut guard {
+                check.finish()?;
             }
             let chosen = mutation_order(matched, order_by)?;
             let incremental = local_writes(&tx.state.catalog);
@@ -3418,6 +3490,9 @@ fn mutate_table(
                 {
                     continue;
                 }
+                if let Some(check) = &mut guard {
+                    check.observe()?;
+                }
                 let mut keys = Vec::with_capacity(order_by.len() + 1);
                 for order in order_by {
                     let value = eval_expr_bound(&order.expr, &scope, None, b)?;
@@ -3434,6 +3509,9 @@ fn mutate_table(
                 .triggers
                 .is_empty()
                 .then(|| RowWriter::new(&tx.state.catalog, &definition, tid));
+            if let Some(check) = &mut guard {
+                check.finish()?;
+            }
             let chosen = mutation_order(matched, order_by)?;
             for record in chosen.iter()?.skip(offset).take(limit) {
                 let (rid, old) = mutation_record(before, tid, &record?, order_by.len())?;
@@ -3912,7 +3990,7 @@ fn disk_fire_triggers(
                         outer_bound,
                         options.query_limits,
                         spill,
-                        |body, bb| mutate(tx, &snap, body, bb, options, spill, depth + 1),
+                        |body, bb| mutate(tx, &snap, body, bb, options, spill, depth + 1, None),
                     )
                 })
             })?;

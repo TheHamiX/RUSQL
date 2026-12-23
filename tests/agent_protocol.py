@@ -314,6 +314,105 @@ class AgentTest(unittest.TestCase):
         a.close()
         self.assertLessEqual(sizes[-1] - sizes[0], 3 * (sizes[1] - sizes[0]), sizes)
 
+    def test_count_guards_stop_before_mutation_and_large_scans(self):
+        self.sql(
+            "CREATE TABLE draft(id INTEGER PRIMARY KEY, note TEXT NOT NULL); INSERT INTO draft VALUES "
+            + ",".join(f"({n},'original')" for n in range(800))
+        )
+        a = self.server(
+            "--allow-write",
+            "--table",
+            "draft",
+            "--max-steps",
+            "80",
+            "--max-changes",
+            "5",
+        )
+        pages = Path(str(self.db) + ".pages")
+        before = pages.stat().st_size
+        for sql, params, expected in [
+            ("UPDATE draft SET note=NULL WHERE id>=?", [0], 1),
+            ("DELETE FROM draft WHERE note=:all", {":all": "original"}, 2),
+            ("UPDATE draft SET note=NULL WHERE id=3", [], 2),
+            ("DELETE FROM draft WHERE id<=?", [0], 0),
+            ("UPDATE draft SET note=NULL WHERE id=3", [], 0),
+        ]:
+            a.error(
+                "row_count_mismatch",
+                "preview",
+                statements=[{"sql": sql, "params": params, "expect_rows": expected}],
+            )
+            self.assertEqual(pages.stat().st_size, before)
+        self.assertEqual(
+            a.result("query", sql="SELECT note FROM draft WHERE id=3")["rows"],
+            [["original"]],
+        )
+        a.error(
+            "limit_exceeded",
+            "preview",
+            statements=[{"sql": "DELETE FROM draft WHERE id>=0", "expect_rows": 5}],
+        )
+        self.assertEqual(pages.stat().st_size, before)
+        a.error(
+            "limit_exceeded",
+            "preview",
+            statements=[
+                {"sql": "DELETE FROM draft WHERE note='absent'", "expect_rows": 1}
+            ],
+        )
+        self.assertEqual(pages.stat().st_size, before)
+        a.close()
+        b = self.server("--allow-write", "--table", "draft")
+        p = b.result(
+            "preview",
+            statements=[
+                {
+                    "sql": "UPDATE draft SET note='original' WHERE id<2",
+                    "expect_rows": 2,
+                },
+                {"sql": "DELETE FROM draft WHERE id<0", "expect_rows": 0},
+            ],
+        )
+        self.assertEqual(p["affected"], 2)
+        b.result("discard", preview_id=p["preview_id"])
+
+    def test_known_counts_are_checked_before_writes(self):
+        a = self.server("--allow-write", "--allow-schema", "--max-changes", "4")
+        pages = Path(str(self.db) + ".pages")
+        before = pages.stat().st_size
+        # Both INSERTs would fail their constraints if actually evaluated.
+        for step in [
+            {"sql": "INSERT INTO tasks VALUES (4,1,'draft'),(1,1,NULL)"},
+            {
+                "sql": "INSERT INTO tasks VALUES (?,?,?)",
+                "many": [[4, 1, "draft"], [1, 1, None]],
+            },
+            {"sql": "CREATE TABLE tasks(id INT)"},
+            {"sql": "CREATE INDEX by_team ON tasks(team)"},
+        ]:
+            a.error(
+                "row_count_mismatch", "preview", statements=[dict(step, expect_rows=1)]
+            )
+            self.assertEqual(pages.stat().st_size, before)
+        p = a.result(
+            "preview",
+            statements=[
+                {"sql": "CREATE TABLE extra(id INT)", "expect_rows": 0},
+                {
+                    "sql": "INSERT INTO extra VALUES (?), (?)",
+                    "params": [1, 2],
+                    "expect_rows": 2,
+                },
+                {
+                    "sql": "INSERT INTO extra VALUES (?)",
+                    "many": [[3], [4]],
+                    "expect_rows": 2,
+                },
+            ],
+        )
+        self.assertEqual(p["affected"], 4)
+        a.result("discard", preview_id=p["preview_id"])
+
     def test_guarded_failures_are_atomic(self):
         a = self.server("--allow-write", "--table", "tasks", "--max-changes", "2")
         q = "SELECT count(*) FROM tasks"

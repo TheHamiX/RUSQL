@@ -1,8 +1,9 @@
 //! Writes stay in one unpublished transaction between preview and commit.
 //! Never execute SQL supplied with a commit or replay a previewed statement.
 use super::*;
-use crate::ast::{Expr, ForeignKeyAction, TableConstraint, TriggerEvent};
+use crate::ast::{ForeignKeyAction, TableConstraint, TriggerEvent};
 use crate::catalog::Catalog;
+use crate::v2::disk::GuardedChange;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub(super) const MAX_STATEMENTS: usize = 32;
@@ -170,7 +171,7 @@ impl Writer {
     }
     fn stage(&mut self, args: Fields<'_>, policy: &Policy, remaining: usize) -> Reply<Change> {
         only(args, &["sql", "params", "many", "expect_rows"])?;
-        let mut p = self.db.prepare_cached(text(args, "sql")?)?;
+        let p = self.db.prepare_cached(text(args, "sql")?)?;
         let mut change = authorize(&p.inner.statement, policy, self.db.snapshot()?.catalog())?;
         let expected = match get(args, "expect_rows") {
             Some(Json::Int(n)) if *n >= 0 && (*n as u64) <= remaining as u64 => Some(*n as usize),
@@ -184,22 +185,44 @@ impl Writer {
             None => None,
         };
         if matches!(change.kind, "update" | "delete") {
-            // Bound matching rows before changing them. The extra row detects
-            // oversized mutations and always causes the whole batch to abort.
-            let mut statement = p.inner.statement.clone();
-            if let Statement::Update { limit, .. } | Statement::Delete { limit, .. } =
-                &mut statement
-            {
-                *limit = Some(Expr::Literal(Value::Integer((remaining + 1) as i64)));
+            if get(args, "many").is_some() {
+                return Err(invalid("many requires a single-row INSERT without params"));
             }
-            p = PreparedStatement {
-                inner: std::sync::Arc::new(crate::statement::PreparedInner {
-                    sql: p.inner.sql.clone(),
-                    parameters: p.inner.parameters.clone(),
-                    statement,
-                }),
+            let expected = expected.expect("required above");
+            let parameters = Parameters::parse(args)?;
+            let bindings = match &parameters {
+                Parameters::Positional(v) => {
+                    crate::params::Bindings::positional(&p.inner.parameters, v)?
+                }
+                Parameters::Named(v) => crate::params::Bindings::named(&p.inner.parameters, v)?,
             };
+            match self.db.execute_guarded(&p, &bindings, expected)? {
+                GuardedChange::Applied(n) => change.count = n,
+                GuardedChange::Mismatch(n) if n > remaining => {
+                    return Err(limit("change budget exceeded, narrow the predicate"))
+                }
+                GuardedChange::Mismatch(n) => {
+                    let qualifier = if n > expected { "at least " } else { "" };
+                    return Err(Failure::new(
+                        "row_count_mismatch",
+                        format!("expected {expected} matched rows, got {qualifier}{n}"),
+                    ));
+                }
+            }
+            return Ok(change);
         }
+        // Plain INSERT VALUES either inserts all rows or fails. CREATE
+        // statements have no affected rows. Reject impossible counts before
+        // evaluating SQL and retain the actual count check below.
+        let verify_count = |actual: usize| -> Reply<()> {
+            if let Some(n) = expected.filter(|&n| n != actual) {
+                return Err(Failure::new(
+                    "row_count_mismatch",
+                    format!("expected {n} affected rows, got {actual}"),
+                ));
+            }
+            Ok(())
+        };
         let mut execute = |params: Parameters<'_>| -> Reply<()> {
             let result = match params {
                 Parameters::Positional(v) => self.db.execute_prepared(&p, &v)?,
@@ -216,7 +239,7 @@ impl Writer {
         };
         if let Some(many) = get(args, "many") {
             if get(args, "params").is_some()
-                || !matches!(&p.inner.statement, Statement::Insert{rows,..} if rows.len()==1)
+                || !matches!(&p.inner.statement, Statement::Insert { rows, .. } if rows.len() == 1)
             {
                 return Err(invalid("many requires a single-row INSERT without params"));
             }
@@ -229,23 +252,22 @@ impl Writer {
             if batch.len() > remaining {
                 return Err(limit("batch exceeds the change budget"));
             }
+            verify_count(batch.len())?;
             for values in batch {
                 execute(Parameters::values(Some(values))?)?;
             }
         } else {
-            if matches!(&p.inner.statement,Statement::Insert{rows,..} if rows.len()>remaining) {
+            let rows = match &p.inner.statement {
+                Statement::Insert { rows, .. } => rows.len(),
+                _ => 0,
+            };
+            if rows > remaining {
                 return Err(limit("INSERT exceeds the change budget"));
             }
+            verify_count(rows)?;
             execute(Parameters::parse(args)?)?;
         }
-        if let Some(n) = expected {
-            if n != change.count {
-                return Err(Failure::new(
-                    "row_count_mismatch",
-                    format!("expected {n} affected rows, got {}", change.count),
-                ));
-            }
-        }
+        verify_count(change.count)?;
         Ok(change)
     }
 }

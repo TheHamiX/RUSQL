@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Check agent row counts before applying a mutation. Stop on the first excess match and reject impossible INSERT and CREATE counts before execution.
+
 - Reuse unpinned private pages after transaction rollback and discarded agent previews. Keep older low-level transactions readable until they close.
 
 - Seek bounded primary-key pages forward and backward, including key-only reads and EXPLAIN. Allow agents to reject pages, plans and schema responses from a different commit sequence.

@@ -160,9 +160,12 @@ commit steps apply. The new empty file exists even if you discard the batch.
 Each preview accepts 1 to 32 single statements. Use `params` or, for a
 single-row INSERT, `many` with multiple parameter sets. The engine prepares
 the INSERT once. UPDATE and DELETE require both a WHERE clause and an exact
-`expect_rows` count. Any failed statement, count mismatch or excessive change
-count discards the entire preview. Expected counts count matched rows, including
-updates that assign the same value. The write subset excludes RETURNING,
+`expect_rows` count. A mismatch rejects the statement before it changes rows.
+The engine stops at the first excess match. It may need the whole input to
+confirm an exact count or too few matches. An update to the existing value
+still counts. Optional `expect_rows` on INSERT counts the supplied rows or
+parameter sets. CREATE expects zero. Any failed statement, count mismatch or
+excessive change count discards the entire preview. The write subset excludes RETURNING,
 conflict modifiers, subqueries, joined updates, ordered or limited changes,
 view writes and actions with triggers or cascading effects. Use unqualified
 base table names. A table grant bounds SQL reads and direct changes. Referential
