@@ -86,6 +86,9 @@ struct CachedPage {
     decoded: Option<Arc<ReadNode>>,
     tick: u64,
 }
+fn queue(kind: u8) -> usize {
+    usize::from(matches!(kind, 2 | packed_nodes::BRANCH))
+}
 struct Inner {
     file: File,
     backend: Box<dyn IoBackend + Send>,
@@ -93,7 +96,9 @@ struct Inner {
     observer: Option<PagerObserver>,
     lock: File,
     cache: BTreeMap<PageId, CachedPage>,
-    recency: BTreeSet<(u64, PageId)>,
+    // Recency within leaf/overflow and branch pages. Scanning a large
+    // value should not discard every routing page along the search path.
+    recency: [BTreeSet<(u64, PageId)>; 2],
     tick: u64,
     options: PagerOptions,
     path: PathBuf,
@@ -399,7 +404,7 @@ impl PagedMap {
                     observer,
                     lock,
                     cache: BTreeMap::new(),
-                    recency: BTreeSet::new(),
+                    recency: Default::default(),
                     tick: 0,
                     options,
                     path,
@@ -744,21 +749,34 @@ impl Inner {
         }
         self.tick = self.tick.wrapping_add(1);
         if let Some(page) = self.cache.get_mut(&id) {
-            self.recency.remove(&(page.tick, id));
+            let queue = &mut self.recency[queue(page.bytes[4])];
+            queue.remove(&(page.tick, id));
             page.tick = self.tick;
-            self.recency.insert((self.tick, id));
+            queue.insert((self.tick, id));
             CACHE_HITS.fetch_add(1, AtomicOrdering::Relaxed);
             return Ok(page.bytes.clone());
         }
         CACHE_MISSES.fetch_add(1, AtomicOrdering::Relaxed);
         while self.cache.len() >= self.options.cache_pages {
-            let victim = self
-                .recency
-                .iter()
-                .find(|(_, id)| Arc::strong_count(&self.cache[id].bytes) == 1)
-                .copied()
+            // Preserve room for a table leaf and an index leaf in small caches.
+            // Either queue may use idle capacity left by the other.
+            let reserved = self
+                .options
+                .cache_pages
+                .div_ceil(8)
+                .max(2)
+                .min(self.options.cache_pages.div_ceil(2));
+            let first = usize::from(self.recency[0].len() < reserved);
+            let (queue, victim) = [first, 1 - first]
+                .into_iter()
+                .find_map(|q| {
+                    self.recency[q]
+                        .iter()
+                        .find(|(_, p)| Arc::strong_count(&self.cache[p].bytes) == 1)
+                        .map(|key| (q, *key))
+                })
                 .ok_or_else(|| err(StorageErrorKind::Limit, "all cached pages are pinned"))?;
-            self.recency.remove(&victim);
+            self.recency[queue].remove(&victim);
             self.cache.remove(&victim.1);
         }
         let offset = id
@@ -800,7 +818,7 @@ impl Inner {
                 tick: self.tick,
             },
         );
-        self.recency.insert((self.tick, id));
+        self.recency[queue(page[4])].insert((self.tick, id));
         Ok(page)
     }
     fn append(
@@ -847,7 +865,7 @@ impl Inner {
         write_all_at(self.backend.as_mut(), offset, &page).map_err(unknown)?;
         self.observe(PagerBarrier::AfterPageWrite)?;
         if let Some(entry) = self.cache.remove(&id) {
-            self.recency.remove(&(entry.tick, id));
+            self.recency[queue(entry.bytes[4])].remove(&(entry.tick, id));
         }
         Ok(())
     }

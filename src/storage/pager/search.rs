@@ -124,22 +124,48 @@ impl Flat {
         key.push(blob(rid));
         key
     }
-    fn compare(&self, i: usize, key: &[Value]) -> Ordering {
-        let prefix_len = self.prefix.len();
-        let mut cmp = self
-            .prefix
+    fn prefix_order(&self, key: &[Value]) -> Ordering {
+        self.prefix
             .as_slice()
-            .cmp(&key[..prefix_len.min(key.len())]);
-        if !cmp.is_eq() {
-            return cmp;
+            .cmp(&key[..self.prefix.len().min(key.len())])
+    }
+    fn bound(&self, key: &[Value], inclusive: bool) -> usize {
+        match self.prefix_order(key) {
+            Ordering::Less => return self.suffix.len(),
+            Ordering::Greater => return 0,
+            Ordering::Equal => {}
         }
-        let mut tail = &key[prefix_len..];
-        let (n, rid) = self.suffix[i];
+        let tail = &key[self.prefix.len()..];
+        // Resolve the common whole-id and integer-prefix bounds once.
+        let plain = match (self.indexed, tail) {
+            (false, [Value::Blob(id)]) => Some((0, id)),
+            (true, [Value::Integer(n)]) => return self.suffix.partition_point(|(v, _)| v < n),
+            (true, [Value::Integer(n), Value::Blob(id)]) => Some((*n, id)),
+            _ => None,
+        };
+        if let Some((number, id)) = plain {
+            if let Ok(bytes) = <[u8; 8]>::try_from(id.as_slice()) {
+                let end = (number, u64::from_be_bytes(bytes));
+                return self
+                    .suffix
+                    .partition_point(|v| *v < end || inclusive && *v == end);
+            }
+        }
+        self.suffix.partition_point(|&entry| {
+            let cmp = self.compare_tail(entry, tail);
+            cmp.is_lt() || inclusive && cmp.is_eq()
+        })
+    }
+    fn compare(&self, i: usize, key: &[Value]) -> Ordering {
+        self.prefix_order(key)
+            .then_with(|| self.compare_tail(self.suffix[i], &key[self.prefix.len()..]))
+    }
+    fn compare_tail(&self, (n, rid): (i64, u64), mut tail: &[Value]) -> Ordering {
         if self.indexed {
             let Some((first, rest)) = tail.split_first() else {
                 return Ordering::Greater;
             };
-            cmp = Value::Integer(n).cmp(first);
+            let cmp = Value::Integer(n).cmp(first);
             if !cmp.is_eq() {
                 return cmp;
             }
@@ -208,16 +234,14 @@ impl ReadNode {
         }
     }
     pub(super) fn bound(&self, key: &[Value], inclusive: bool) -> usize {
-        let (mut lo, mut hi) = (0, self.len());
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            let cmp = self.compare(mid, key);
-            if cmp.is_lt() || inclusive && cmp.is_eq() {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
+        let before = |k: &Key| {
+            let cmp = k.as_slice().cmp(key);
+            cmp.is_lt() || inclusive && cmp.is_eq()
+        };
+        match self {
+            Self::Full(Node::Leaf(entries)) => entries.partition_point(|(k, _)| before(k)),
+            Self::Full(Node::Branch(entries)) => entries.partition_point(|(k, _)| before(k)),
+            Self::Flat(page) => page.bound(key, inclusive),
         }
-        lo
     }
 }
