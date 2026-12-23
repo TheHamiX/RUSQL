@@ -5,9 +5,7 @@
 //! may hold uncommitted shadow pages or older versions and are never an error
 //! by themselves; they are only counted. Nothing here writes, repairs or
 //! creates a file.
-use super::{
-    decode_node, page_checksum, u32at, u64at, Node, PageId, ValueRef, PAGE, PAYLOAD,
-};
+use super::{decode_node, page_checksum, u32at, u64at, Node, PageId, ValueRef, PAGE, PAYLOAD};
 use crate::storage::verify::StorageReport;
 use crate::storage::wal::checksum;
 use std::collections::BTreeSet;
@@ -171,10 +169,8 @@ impl Walker<'_> {
                     let mut listed = BTreeSet::new();
                     for (_, child) in children {
                         if child == 0 {
-                            self.report.record(
-                                "page.reference",
-                                format!("page {id} has a null child"),
-                            );
+                            self.report
+                                .record("page.reference", format!("page {id} has a null child"));
                         } else if child >= id {
                             self.report.record(
                                 "page.order",
@@ -183,7 +179,10 @@ impl Walker<'_> {
                         } else if child > self.slots {
                             self.report.record(
                                 "page.reference",
-                                format!("page {id} child {child} is outside the {}-page file", self.slots),
+                                format!(
+                                    "page {id} child {child} is outside the {}-page file",
+                                    self.slots
+                                ),
                             );
                         } else if !listed.insert(child) {
                             self.report.record(
@@ -217,13 +216,19 @@ impl Walker<'_> {
         if value.deleted {
             self.report.record(
                 "page.value",
-                format!("page {leaf} marks a tombstone that still references page {}", value.page),
+                format!(
+                    "page {leaf} marks a tombstone that still references page {}",
+                    value.page
+                ),
             );
         }
         if value.len == 0 {
             self.report.record(
                 "page.value",
-                format!("page {leaf} has an empty overflow reference to page {}", value.page),
+                format!(
+                    "page {leaf} has an empty overflow reference to page {}",
+                    value.page
+                ),
             );
         }
         if value.page >= leaf {
@@ -253,7 +258,10 @@ impl Walker<'_> {
         let Ok(expected) = usize::try_from(value.len) else {
             self.report.record(
                 "page.value",
-                format!("page {leaf} has an unrepresentable value length {}", value.len),
+                format!(
+                    "page {leaf} has an unrepresentable value length {}",
+                    value.len
+                ),
             );
             return;
         };
@@ -273,9 +281,7 @@ impl Walker<'_> {
             if id >= leaf {
                 self.report.record(
                     "page.order",
-                    format!(
-                        "page {leaf} overflow page {id} is not older than its leaf"
-                    ),
+                    format!("page {leaf} overflow page {id} is not older than its leaf"),
                 );
                 return;
             }
@@ -337,8 +343,10 @@ impl Walker<'_> {
                 break;
             }
             if next >= id {
-                self.report
-                    .record("page.order", format!("overflow chain is not backwards at page {id}"));
+                self.report.record(
+                    "page.order",
+                    format!("overflow chain is not backwards at page {id}"),
+                );
                 return;
             }
             id = next;
@@ -407,9 +415,7 @@ pub(crate) fn verify_page_file(
             "page file version or page size is unsupported",
         );
     }
-    if u32at(&header, 32) != checksum(&header[..32])
-        || header[36..].iter().any(|&byte| byte != 0)
-    {
+    if u32at(&header, 32) != checksum(&header[..32]) || header[36..].iter().any(|&byte| byte != 0) {
         report.record(
             "pages.header",
             "page file header checksum or padding is invalid",

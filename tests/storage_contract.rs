@@ -354,7 +354,9 @@ fn a_missing_database_names_both_missing_files() {
 #[test]
 fn a_torn_journal_tail_is_a_note_and_is_not_truncated() {
     let scratch = seeded("torn");
-    patch(scratch.path(), "", |bytes| bytes.extend_from_slice(&[0xAA; 9]));
+    patch(scratch.path(), "", |bytes| {
+        bytes.extend_from_slice(&[0xAA; 9])
+    });
     let before = family_bytes(scratch.path());
     let report = gather(scratch.path());
     assert!(report.is_ok(), "{}", report.render());
@@ -556,7 +558,13 @@ fn root_record_invariants_are_named() {
     // Root generation mismatch.
     let scratch = Scratch::new("root-gen");
     let wal = wal_with(ID, 0, &[(1, 1, root_record(ID, 1, 9, 0))]);
-    write_family(scratch.path(), &[("", &wal), (".pages", &page_file(ID, &[leaf_page(&[(1, 0, 0, true)])]))]);
+    write_family(
+        scratch.path(),
+        &[
+            ("", &wal),
+            (".pages", &page_file(ID, &[leaf_page(&[(1, 0, 0, true)])])),
+        ],
+    );
     let report = gather(scratch.path());
     assert_named(&report, "root.generation");
     assert_named(&report, "root.frontier");
@@ -564,7 +572,13 @@ fn root_record_invariants_are_named() {
     // Root record names another database id.
     let scratch = Scratch::new("root-id");
     let wal = wal_with(ID, 0, &[(1, 1, root_record([9u8; 16], 1, 1, 0))]);
-    write_family(scratch.path(), &[("", &wal), (".pages", &page_file(ID, &[leaf_page(&[(1, 0, 0, true)])]))]);
+    write_family(
+        scratch.path(),
+        &[
+            ("", &wal),
+            (".pages", &page_file(ID, &[leaf_page(&[(1, 0, 0, true)])])),
+        ],
+    );
     let report = gather(scratch.path());
     assert_named(&report, "root.identity");
 
@@ -578,7 +592,10 @@ fn root_record_invariants_are_named() {
             (2, 2, root_record(ID, 0, 2, 5)),
         ],
     );
-    write_family(scratch.path(), &[("", &wal), (".pages", &page_file(ID, &[]))]);
+    write_family(
+        scratch.path(),
+        &[("", &wal), (".pages", &page_file(ID, &[]))],
+    );
     let report = gather(scratch.path());
     assert_named(&report, "root.monotonic");
 
@@ -588,7 +605,11 @@ fn root_record_invariants_are_named() {
     let checkpoint = checkpoint_with(ID, 1, &root_record(ID, 0, 1, 9));
     write_family(
         scratch.path(),
-        &[("", &wal), (".checkpoint", &checkpoint), (".pages", &page_file(ID, &[]))],
+        &[
+            ("", &wal),
+            (".checkpoint", &checkpoint),
+            (".pages", &page_file(ID, &[])),
+        ],
     );
     let report = gather(scratch.path());
     assert_named(&report, "root.checkpoint");

@@ -712,11 +712,17 @@ pub(crate) fn verify_wal_file(
         return None;
     }
     if u32_at(&header, 8) != 1 || u32_at(&header, 12) != HEADER as u32 {
-        report.record("wal.header", "journal version or header size is unsupported");
+        report.record(
+            "wal.header",
+            "journal version or header size is unsupported",
+        );
         return None;
     }
     if u32_at(&header, 48) != checksum(&header[..48]) || header[52..] != [0; 12] {
-        report.record("wal.header", "journal header checksum or padding is invalid");
+        report.record(
+            "wal.header",
+            "journal header checksum or padding is invalid",
+        );
         return None;
     }
     let mut database_id = [0; 16];
@@ -851,14 +857,20 @@ pub(crate) fn verify_checkpoint_file(
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
         Err(error) => {
-            report.record("checkpoint.unreadable", format!("{}: {error}", path.display()));
+            report.record(
+                "checkpoint.unreadable",
+                format!("{}: {error}", path.display()),
+            );
             return None;
         }
     };
     let length = match file.metadata() {
         Ok(meta) => meta.len(),
         Err(error) => {
-            report.record("checkpoint.unreadable", format!("{}: {error}", path.display()));
+            report.record(
+                "checkpoint.unreadable",
+                format!("{}: {error}", path.display()),
+            );
             return None;
         }
     };
@@ -905,7 +917,10 @@ pub(crate) fn verify_checkpoint_file(
         return None;
     }
     if &data[40 + n..44 + n] != b"DONE" {
-        report.record("checkpoint.marker", "checkpoint completion marker is missing");
+        report.record(
+            "checkpoint.marker",
+            "checkpoint completion marker is missing",
+        );
         return None;
     }
     if u32_at(&data, 44 + n) != checksum(&data[..40 + n]) {

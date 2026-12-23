@@ -67,7 +67,10 @@ pub(super) fn walk_files(path: &Path) -> FileWalk {
             }
             Err(error) => report.record(
                 "checkpoint.record",
-                format!("checkpoint payload is not a disk-root record: {}", error.message),
+                format!(
+                    "checkpoint payload is not a disk-root record: {}",
+                    error.message
+                ),
             ),
         }
     }
@@ -175,7 +178,10 @@ pub(super) fn walk_files(path: &Path) -> FileWalk {
     }
     report.stats.checkpoint_seq = checkpoint.as_ref().map(|facts| facts.sequence);
     report.stats.root_generation = root.as_ref().map(|record| record.generation);
-    report.stats.root_page = root.as_ref().filter(|record| record.root != 0).map(|record| record.root);
+    report.stats.root_page = root
+        .as_ref()
+        .filter(|record| record.root != 0)
+        .map(|record| record.root);
     let live_spec = root.as_ref().map(|record| PageRootSpec {
         root: record.root,
         generation: record.generation,
@@ -264,11 +270,16 @@ fn check_manifest(
     let file = match File::open(&manifest_path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            report.note("root manifest is missing; the next writable open rewrites it from the journal");
+            report.note(
+                "root manifest is missing; the next writable open rewrites it from the journal",
+            );
             return;
         }
         Err(error) => {
-            report.record("manifest.unreadable", format!("{}: {error}", manifest_path.display()));
+            report.record(
+                "manifest.unreadable",
+                format!("{}: {error}", manifest_path.display()),
+            );
             return;
         }
     };
@@ -295,10 +306,7 @@ fn check_manifest(
     let lsn = u64_le(&data, 40);
     if let Some(expected) = pages_id {
         if id != expected {
-            report.record(
-                "manifest.identity",
-                "root manifest names another page file",
-            );
+            report.record("manifest.identity", "root manifest names another page file");
         }
     }
     match live {
@@ -311,9 +319,7 @@ fn check_manifest(
                         live.generation
                     ),
                 );
-            } else if generation == live.generation
-                && (root_page != live.root || lsn != live.lsn)
-            {
+            } else if generation == live.generation && (root_page != live.root || lsn != live.lsn) {
                 report.record(
                     "manifest.diverges",
                     format!(

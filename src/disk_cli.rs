@@ -302,8 +302,7 @@ pub fn run() -> Result<(), String> {
             );
         }
         // Runs before any open: verification never creates, repairs or rewrites.
-        let report =
-            Database::verify_storage_file(&path).map_err(|error| error.to_string())?;
+        let report = Database::verify_storage_file(&path).map_err(|error| error.to_string())?;
         println!("{}", report.render());
         if report.is_ok() {
             return Ok(());
