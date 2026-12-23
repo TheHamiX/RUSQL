@@ -1081,42 +1081,18 @@ fn condition_ready(expr: &Expr, joined: &BTreeSet<String>, candidate: &str) -> b
     true
 }
 
-fn source(
-    context: &Context<'_>,
+fn base_candidates<'a>(
+    context: &'a Context<'_>,
     select: &Select,
+    from: &crate::ast::TableRef,
+    label: &str,
     bindings: &Bindings<'_>,
-) -> Result<(Relation, Names)> {
-    let Some(from) = &select.from else {
-        let mut out = builder(context.config, bindings)?;
-        out.push(&[])?;
-        return Ok((out.finish()?, Vec::new()));
-    };
-    let reversed = if from.joins.len() == 1
-        && context.local(&from.name)?.is_none()
-        && context.local(&from.joins[0].table)?.is_none()
-    {
-        plan::reverse_inner_join(
-            context.source.catalog(),
-            from,
-            select.where_clause.as_ref(),
-            bindings,
-        )
-    } else {
-        None
-    };
-    let from = reversed.as_ref().unwrap_or(from);
-    let table = context.table(&from.name)?;
-    let label = crate::query::table_label(&from.name, &from.alias);
-    let mut names = crate::exec::column_names(&label, &table.columns);
-    let mut out = builder(context.config, bindings)?;
-    let mut budget = crate::query_limits::QueryBudget::new(context.limits);
-    let mut count = 0usize;
-    let mut bytes = 0;
-    let candidates = if context.local(&from.name)?.is_some() {
+) -> Result<RowScan<'a>> {
+    Ok(if context.local(&from.name)?.is_some() {
         context.scan(&from.name)?
     } else {
         let table = context.table(&from.name)?;
-        let label = &label;
+
         let choice = plan::plan_access_details(
             context.source.catalog(),
             table,
@@ -1201,7 +1177,41 @@ fn source(
                 context.config,
             )?
         }
+    })
+}
+
+fn source(
+    context: &Context<'_>,
+    select: &Select,
+    bindings: &Bindings<'_>,
+) -> Result<(Relation, Names)> {
+    let Some(from) = &select.from else {
+        let mut out = builder(context.config, bindings)?;
+        out.push(&[])?;
+        return Ok((out.finish()?, Vec::new()));
     };
+    let reversed = if from.joins.len() == 1
+        && context.local(&from.name)?.is_none()
+        && context.local(&from.joins[0].table)?.is_none()
+    {
+        plan::reverse_inner_join(
+            context.source.catalog(),
+            from,
+            select.where_clause.as_ref(),
+            bindings,
+        )
+    } else {
+        None
+    };
+    let from = reversed.as_ref().unwrap_or(from);
+    let table = context.table(&from.name)?;
+    let label = crate::query::table_label(&from.name, &from.alias);
+    let mut names = crate::exec::column_names(&label, &table.columns);
+    let mut out = builder(context.config, bindings)?;
+    let mut budget = crate::query_limits::QueryBudget::new(context.limits);
+    let mut count = 0usize;
+    let mut bytes = 0;
+    let candidates = base_candidates(context, select, from, &label, bindings)?;
     for row in candidates {
         bindings.step(1)?;
         let (_, row) = row?;
@@ -1699,6 +1709,9 @@ impl Group<'_> {
     }
 }
 
+#[path = "disk_stream.rs"]
+mod streaming;
+
 /// Count live row references, skipping overflow payloads. If the conservative
 /// bound is inconclusive, rescan for the exact SQL byte budget. A tight bound
 /// therefore never rejects rows solely because of their storage encoding.
@@ -1764,24 +1777,29 @@ fn select_rows(context: &Context<'_>, select: &Select, bindings: &Bindings<'_>) 
             });
         }
     }
+    if let Some(rows) = streaming::simple(context, select, &plan, bindings)? {
+        return Ok(Output {
+            columns: plan.names,
+            rows,
+        });
+    }
     let binding = crate::validate::source_scope(context.source.catalog(), &select.from, bindings)?;
     let (source, mut names) = source(context, select, bindings)?;
-    let mut filtered = builder(context.config, bindings)?;
-    for row in source.iter()? {
-        bindings.step(1)?;
-        let row = row?;
-        let scope = crate::exec::scope_from_row(&names, &row);
-        if select
-            .where_clause
-            .as_ref()
-            .map(|e| eval_expr_bound(e, &scope, None, bindings).and_then(|v| sql_truthy(&v)))
-            .transpose()?
-            .unwrap_or(true)
-        {
-            filtered.push(&row)?;
+    let mut filtered = if let Some(predicate) = &select.where_clause {
+        let mut filtered = builder(context.config, bindings)?;
+        for row in source.iter()? {
+            bindings.step(1)?;
+            let row = row?;
+            let scope = crate::exec::scope_from_row(&names, &row);
+            if sql_truthy(&eval_expr_bound(predicate, &scope, None, bindings)?)? {
+                filtered.push(&row)?;
+            }
         }
-    }
-    let mut filtered = filtered.finish()?;
+        filtered.finish()?
+    } else {
+        bindings.step(source.len())?;
+        source
+    };
     // Window functions: evaluate each call over the filtered rows and append
     // its value as a synthetic column that rewritten projections/ORDER BY read.
     let has_windows = plan
@@ -1829,6 +1847,10 @@ fn select_rows(context: &Context<'_>, select: &Select, bindings: &Bindings<'_>) 
         }
     }
     let mut output = builder(context.config, bindings)?;
+    let direct = !select.distinct
+        && plan.order_by.is_empty()
+        && select.limit.is_none()
+        && select.offset.is_none();
     let mut sequence = 0u64;
     let mut emit = |scope: &Scope, bound: &Bindings<'_>| -> Result<()> {
         if let Some(having) = &plan.having {
@@ -1839,6 +1861,10 @@ fn select_rows(context: &Context<'_>, select: &Select, bindings: &Bindings<'_>) 
         let mut values = Vec::with_capacity(plan.projections.len());
         for projection in &plan.projections {
             values.push(eval_expr_bound(&projection.expr, scope, None, bound)?);
+        }
+        if direct {
+            bound.step(1)?;
+            return output.push(&values);
         }
         // Evaluate ordering with this group's disk lease alive, but report its
         // error only after all projections and DISTINCT have finished.
@@ -1973,6 +1999,12 @@ fn select_rows(context: &Context<'_>, select: &Select, bindings: &Bindings<'_>) 
     }
     drop(emit);
     let mut records = output.finish()?;
+    if direct {
+        return Ok(Output {
+            columns: plan.names,
+            rows: records,
+        });
+    }
     let width = plan.names.len();
     if select.distinct {
         records = records

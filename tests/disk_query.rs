@@ -309,3 +309,58 @@ fn disk_error_phases_preserve_where_projection_slice_and_order_precedence() {
         assert_eq!(actual.message, expected.message, "{sql}");
     }
 }
+
+#[test]
+fn narrow_columns_and_scalar_aggregates_stream_past_wide_input_rows() {
+    let path = std::env::temp_dir().join(format!("rusql-narrow-stream-{}", std::process::id()));
+    std::fs::create_dir(&path).unwrap();
+    let mut db = rusql::Database::open(path.join("db")).unwrap();
+    db.execute_batch("CREATE TABLE t(id INT, name TEXT COLLATE NOCASE, payload BLOB)")
+        .unwrap();
+    db.bulk_insert(
+        "t",
+        &[],
+        (0..40).map(|id| {
+            Ok(vec![
+                Value::Integer(id),
+                Value::Text(if id % 2 == 0 { "z" } else { "Y" }.into()),
+                Value::Blob(vec![id as u8; 4096]),
+            ])
+        }),
+    )
+    .unwrap();
+    db.set_spill_config(Config {
+        run_bytes: 128,
+        max_row_bytes: 384,
+        merge_fan_in: 2,
+    });
+    let rows = |sql: &str| {
+        db.query(sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e}"))
+            .map(|r| r.unwrap())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        rows("SELECT n.name, n.id, n.id FROM t AS n WHERE id>=37"),
+        (37..40)
+            .map(|id| vec![
+                Value::Text(if id % 2 == 0 { "z" } else { "Y" }.into()),
+                Value::Integer(id),
+                Value::Integer(id)
+            ])
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(rows("SELECT count(*),min(name),max(name),sum(id),avg(id),count(name) FILTER(WHERE id>9) FROM t"),[vec![Value::Integer(40),Value::Text("Y".into()),Value::Text("z".into()),Value::Integer(780),Value::Real(19.5),Value::Integer(30)]]);
+    assert_eq!(
+        rows("SELECT sum(id),count(*) FROM t WHERE id<0"),
+        [vec![Value::Null, Value::Integer(0)]]
+    );
+    assert_eq!(
+        rows("SELECT sum(id) FROM t WHERE length(payload)>0"),
+        [vec![Value::Integer(780)]]
+    );
+    assert!(db.query("SELECT payload FROM t").is_err());
+    assert!(db.query("SELECT sum(1/0) FROM t WHERE 0").is_ok());
+    drop(db);
+    std::fs::remove_dir_all(path).unwrap();
+}
