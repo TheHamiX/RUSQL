@@ -5,7 +5,7 @@ use crate::ast::{Expr, ForeignKeyAction, TableConstraint, TriggerEvent};
 use crate::catalog::Catalog;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-const MAX_STATEMENTS: usize = 32;
+pub(super) const MAX_STATEMENTS: usize = 32;
 const REVIEW_WINDOW: Duration = Duration::from_secs(120);
 
 struct Pending {
@@ -47,6 +47,9 @@ impl Writer {
         };
         view.restrict_tables(&policy.tables)?;
         Ok(view)
+    }
+    pub(in crate::agent) fn has_preview(&self) -> bool {
+        self.pending.is_some()
     }
     pub(super) fn expire(&mut self) -> Reply<()> {
         if self

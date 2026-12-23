@@ -46,10 +46,11 @@ enum Input {
 }
 
 const HELP: &str = "rusql DATABASE [-e SQL | -f FILE] [--atomic] [--checkpoint]
-rusql --agent DATABASE [--table NAME] [--max-rows N] [--max-bytes N]
+rusql (--agent | --mcp) DATABASE [--table NAME] [--max-rows N] [--max-bytes N]
       [--max-steps N] [--timeout-ms N] [--max-changes N]
       [--preview-only | --allow-write] [--allow-schema] [--create]
---agent accepts newline-delimited JSON. Default access is read-only.
+--agent accepts newline-delimited JSON. --mcp provides MCP tools over stdio.
+Default access is read-only.
 Repeat --table to restrict access to named base tables. --allow-schema
 permits CREATE TABLE and CREATE INDEX in previews. --create requires
 --allow-write --allow-schema and a fresh path.
@@ -87,8 +88,8 @@ const DOT_HELP: &str = ".databases              List databases and their files
 .separator TEXT         Set the column separator
 .tables [PATTERN]       List table and view names";
 
-fn agent(mut args: impl Iterator<Item = String>) -> Result<(), String> {
-    let path = args.next().ok_or("--agent requires a database path")?;
+fn agent(mut args: impl Iterator<Item = String>, mcp: bool) -> Result<(), String> {
+    let path = args.next().ok_or("agent mode requires a database path")?;
     if path == "--help" || path == "-h" {
         println!("{HELP}");
         return Ok(());
@@ -138,17 +139,23 @@ fn agent(mut args: impl Iterator<Item = String>) -> Result<(), String> {
         }
     }
     let mut session = rusql::agent::Session::open(&path, policy).map_err(|e| e.to_string())?;
-    session
-        .serve(io::stdin().lock(), io::stdout().lock())
-        .map_err(|e| e.to_string())
+    if mcp {
+        session.serve_mcp(io::stdin().lock(), io::stdout())
+    } else {
+        session.serve(io::stdin().lock(), io::stdout().lock())
+    }
+    .map_err(|e| e.to_string())
 }
 
 pub fn run() -> Result<(), String> {
     let mut args = Args::default();
     let mut words = std::env::args().skip(1).peekable();
-    if words.peek().is_some_and(|arg| arg == "--agent") {
-        words.next();
-        return agent(words);
+    if words
+        .peek()
+        .is_some_and(|arg| matches!(arg.as_str(), "--agent" | "--mcp"))
+    {
+        let mcp = words.next().as_deref() == Some("--mcp");
+        return agent(words, mcp);
     }
     if words.peek().is_some_and(|arg| arg == "--disk") {
         words.next();

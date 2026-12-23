@@ -1,11 +1,11 @@
 """End-to-end checks for the persistent agent transport. Python stdlib only."""
+
 import json
 import os
-from pathlib import Path
 import subprocess
 import tempfile
 import unittest
-
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 BIN = Path(os.environ.get("RUSQL_BIN", ROOT / "target" / "debug" / "rusql"))
@@ -14,13 +14,20 @@ BIN = Path(os.environ.get("RUSQL_BIN", ROOT / "target" / "debug" / "rusql"))
 class Server:
     def __init__(self, db, *flags, protocol="--agent"):
         self.process = subprocess.Popen(
-            [str(BIN), protocol, str(db), *flags], stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, encoding="utf-8",
+            [str(BIN), protocol, str(db), *flags],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
         )
 
     def send(self, payload):
-        line = payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False)
+        line = (
+            payload
+            if isinstance(payload, str)
+            else json.dumps(payload, ensure_ascii=False)
+        )
         self.process.stdin.write(line + "\n")
         self.process.stdin.flush()
 
@@ -65,30 +72,201 @@ class AgentTest(unittest.TestCase):
         """)
 
     def sql(self, text):
-        subprocess.run([str(BIN), str(self.db), "--atomic", "-e", text], check=True,
-                       stdout=subprocess.DEVNULL, timeout=10)
+        subprocess.run(
+            [str(BIN), str(self.db), "--atomic", "-e", text],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            timeout=10,
+        )
 
     def server(self, *args, **kwargs):
         server = Server(self.db, *args, **kwargs)
         self.addCleanup(server.close)
         return server
 
+    def test_mcp_handshake_and_capabilities_follow_host_grants(self):
+        a = self.server(protocol="--mcp")
+
+        def rpc(method, params=None):
+            return a.call(
+                {"jsonrpc": "2.0", "id": 7, "method": method, "params": params or {}}
+            )
+
+        self.assertEqual(a.call("{")["error"]["code"], -32700)
+        self.assertEqual(rpc("tools/list")["error"]["code"], -32600)
+        init = rpc(
+            "initialize",
+            {
+                "clientInfo": {"name": "tests", "version": "1"},
+                "capabilities": {},
+                "protocolVersion": "2025-11-25",
+            },
+        )
+        self.assertEqual(init["result"]["protocolVersion"], "2025-11-25")
+        a.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        self.assertEqual(rpc("ping")["result"], {})
+        tools = rpc("tools/list")["result"]["tools"]
+        self.assertEqual(
+            [t["name"] for t in tools], ["rusql_schema", "rusql_query", "rusql_explain"]
+        )
+        for t in tools:
+            self.assertTrue(t["annotations"]["readOnlyHint"])
+            self.assertFalse(t["annotations"]["openWorldHint"])
+            self.assertFalse(t["inputSchema"]["additionalProperties"])
+            self.assertNotIn("preview_id", t["inputSchema"]["properties"])
+        self.assertEqual(
+            rpc("tools/call", {"name": "rusql_commit"})["error"]["code"], -32602
+        )
+        self.assertEqual(rpc("unknown")["error"]["code"], -32601)
+        denied = rpc(
+            "tools/call",
+            {"name": "rusql_query", "arguments": {"sql": "DELETE FROM tasks"}},
+        )["result"]
+        self.assertTrue(denied["isError"])
+        self.assertEqual(denied["structuredContent"]["error"]["code"], "not_allowed")
+        query = rpc(
+            "tools/call",
+            {
+                "name": "rusql_query",
+                "arguments": {
+                    "sql": "SELECT body FROM tasks WHERE id=?",
+                    "params": [2],
+                },
+            },
+        )
+        self.assertEqual(query["id"], 7)
+        result = query["result"]
+        self.assertEqual(result["structuredContent"]["rows"], [["سلام"]])
+        self.assertEqual(
+            json.loads(result["content"][0]["text"]), result["structuredContent"]
+        )
+
+    def test_mcp_modern_request_metadata_and_write_flow(self):
+        a = self.server("--allow-write", protocol="--mcp")
+
+        def rpc(method, version="2026-07-28", **kwargs):
+            meta = {
+                "io.modelcontextprotocol/protocolVersion": version,
+                "io.modelcontextprotocol/clientCapabilities": {},
+            }
+            return a.call(
+                {
+                    "jsonrpc": "2.0",
+                    "id": "x",
+                    "method": method,
+                    "params": {"_meta": meta, **kwargs},
+                }
+            )
+
+        self.assertEqual(
+            rpc("tools/list", version="1900-01-01")["error"]["code"], -32022
+        )
+        d = rpc("server/discover")["result"]
+        self.assertIn("2026-07-28", d["supportedVersions"])
+        self.assertEqual(d["cacheScope"], "private")
+        self.assertEqual(d["resultType"], "complete")
+        tools = rpc("tools/list")["result"]["tools"]
+        self.assertEqual(len(tools), 6)
+        self.assertIn("rusql_commit", [x["name"] for x in tools])
+
+        def call(op, **kwargs):
+            value = rpc("tools/call", name="rusql_" + op, arguments=kwargs)["result"]
+            self.assertEqual(value["resultType"], "complete")
+            self.assertFalse(value["isError"], value)
+            return value["structuredContent"]
+
+        draft = call(
+            "preview",
+            statements=[
+                {"sql": "DELETE FROM tasks WHERE id=?", "params": [3], "expect_rows": 1}
+            ],
+        )
+        token = draft["preview_id"]
+        self.assertEqual(
+            call("query", sql="SELECT count(*) FROM tasks", preview_id=token)["rows"],
+            [[2]],
+        )
+        receipt = call("commit", preview_id=token)
+        self.assertEqual(receipt["affected"], 1)
+        a.close()
+        a = self.server("--preview-only", protocol="--mcp")
+        names = [t["name"] for t in rpc("tools/list")["result"]["tools"]]
+        self.assertIn("rusql_discard", names)
+        self.assertNotIn("rusql_commit", names)
+        self.assertEqual(call("query", sql="SELECT count(*) FROM tasks")["rows"], [[2]])
+
+    def test_mcp_cancellation_does_not_poison_next_request(self):
+        a = self.server("--max-steps", "1000000000", protocol="--mcp")
+        meta = {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {},
+        }
+        sql = "WITH RECURSIVE counter(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM counter WHERE n<950) SELECT sum(a.n * b.n) FROM counter a JOIN counter b ON 1=1"
+        a.send(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "_meta": meta,
+                    "name": "rusql_query",
+                    "arguments": {"sql": sql},
+                },
+            }
+        )
+        a.send(
+            {
+                "jsonrpc": "2.0",
+                "method": "notifications/cancelled",
+                "params": {"requestId": 1},
+            }
+        )
+        response = a.call(
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "_meta": meta,
+                    "name": "rusql_query",
+                    "arguments": {"sql": "SELECT 2"},
+                },
+            }
+        )
+        self.assertEqual(response["id"], 2, response)
+        self.assertEqual(response["result"]["structuredContent"]["rows"], [[2]])
+
     def test_preview_review_commit_and_retry(self):
         a = self.server("--allow-write", "--table", "tasks", "--max-changes", "4")
         self.assertEqual(a.result("schema")["access"], "write")
         q = "SELECT id, body FROM tasks ORDER BY id"
         before = a.result("query", sql=q)
-        a.error("stale_snapshot", "preview", commit_seq="0", statements=[
-            {"sql": "DELETE FROM tasks WHERE id=1", "expect_rows": 1}])
-        patch = [{"sql": "INSERT INTO tasks VALUES(?, ?, ?)", "many": [[4, 1, "next"], [5, 1, "draft"]]},
-                 {"sql": "UPDATE tasks SET body=:b WHERE id=:n", "params": {":b": "done", ":n": 2}, "expect_rows": 1},
-                 {"sql": "DELETE FROM tasks WHERE id=?", "params": [5], "expect_rows": 1}]
+        a.error(
+            "stale_snapshot",
+            "preview",
+            commit_seq="0",
+            statements=[{"sql": "DELETE FROM tasks WHERE id=1", "expect_rows": 1}],
+        )
+        patch = [
+            {
+                "sql": "INSERT INTO tasks VALUES(?, ?, ?)",
+                "many": [[4, 1, "next"], [5, 1, "draft"]],
+            },
+            {
+                "sql": "UPDATE tasks SET body=:b WHERE id=:n",
+                "params": {":b": "done", ":n": 2},
+                "expect_rows": 1,
+            },
+            {"sql": "DELETE FROM tasks WHERE id=?", "params": [5], "expect_rows": 1},
+        ]
         draft = a.result("preview", statements=patch, commit_seq=before["commit_seq"])
         self.assertEqual(draft["affected"], 4)
         token = draft["preview_id"]
         self.assertEqual(a.result("query", sql=q), before)
         reviewed = a.result("query", sql=q, preview_id=token)
-        self.assertEqual(reviewed["rows"], [[1,"one"],[2,"done"],[3,"three"],[4,"next"]])
+        self.assertEqual(
+            reviewed["rows"], [[1, "one"], [2, "done"], [3, "three"], [4, "next"]]
+        )
         a.error("preview_pending", "preview", statements=patch)
         a.error("invalid_preview", "commit", preview_id="wrong")
         a.error("invalid_request", "commit", preview_id=token, statements=patch)
@@ -105,73 +283,171 @@ class AgentTest(unittest.TestCase):
         a = self.server("--allow-write", "--table", "tasks", "--max-changes", "2")
         q = "SELECT count(*) FROM tasks"
         before = a.result("query", sql=q)
-        add = {"sql":"INSERT INTO tasks VALUES(4,1,'four')"}
-        for sql in ["DROP TABLE tasks", "CREATE TABLE x(x INT)", "UPDATE tasks SET body='all'", "DELETE FROM tasks",
-                    "UPDATE teams SET name='hidden' WHERE id=1", "ATTACH 'other' AS files", "BEGIN", "COMMIT",
-                    "INSERT INTO tasks SELECT 5,id,name FROM teams", "PRAGMA foreign_keys=OFF",
-                    "UPDATE tasks SET body=(SELECT name FROM teams WHERE id=1) WHERE id=1",
-                    "INSERT OR REPLACE INTO tasks VALUES(1,1,'new')", "DELETE FROM tasks WHERE id=1 RETURNING body"]:
-            a.error("not_allowed", "preview", statements=[add, {"sql":sql, "expect_rows":1}])
-        a.error("invalid_request", "preview", statements=[{"sql":"DELETE FROM tasks WHERE id=1"}])
-        a.error("row_count_mismatch", "preview", statements=[add, {"sql":"DELETE FROM tasks WHERE id=500", "expect_rows":1}])
-        a.error("limit_exceeded", "preview", statements=[add, {"sql":"DELETE FROM tasks WHERE id>0", "expect_rows":1}])
+        add = {"sql": "INSERT INTO tasks VALUES(4,1,'four')"}
+        for sql in [
+            "DROP TABLE tasks",
+            "CREATE TABLE x(x INT)",
+            "UPDATE tasks SET body='all'",
+            "DELETE FROM tasks",
+            "UPDATE teams SET name='hidden' WHERE id=1",
+            "ATTACH 'other' AS files",
+            "BEGIN",
+            "COMMIT",
+            "INSERT INTO tasks SELECT 5,id,name FROM teams",
+            "PRAGMA foreign_keys=OFF",
+            "UPDATE tasks SET body=(SELECT name FROM teams WHERE id=1) WHERE id=1",
+            "INSERT OR REPLACE INTO tasks VALUES(1,1,'new')",
+            "DELETE FROM tasks WHERE id=1 RETURNING body",
+        ]:
+            a.error(
+                "not_allowed",
+                "preview",
+                statements=[add, {"sql": sql, "expect_rows": 1}],
+            )
+        a.error(
+            "invalid_request",
+            "preview",
+            statements=[{"sql": "DELETE FROM tasks WHERE id=1"}],
+        )
+        a.error(
+            "row_count_mismatch",
+            "preview",
+            statements=[
+                add,
+                {"sql": "DELETE FROM tasks WHERE id=500", "expect_rows": 1},
+            ],
+        )
+        a.error(
+            "limit_exceeded",
+            "preview",
+            statements=[add, {"sql": "DELETE FROM tasks WHERE id>0", "expect_rows": 1}],
+        )
         a.error("sql_error", "preview", statements=[add, add])
-        a.error("sql_error", "preview", statements=[add, {"sql":"INSERT INTO tasks VALUES(5,999,'missing')"}])
+        a.error(
+            "sql_error",
+            "preview",
+            statements=[add, {"sql": "INSERT INTO tasks VALUES(5,999,'missing')"}],
+        )
         self.assertEqual(a.result("query", sql=q), before)
         draft = a.result("preview", statements=[add])
         token = draft["preview_id"]
-        self.assertTrue(a.result("discard",preview_id=token)["discarded"])
+        self.assertTrue(a.result("discard", preview_id=token)["discarded"])
         a.error("invalid_preview", "commit", preview_id=token)
         draft = a.result("preview", statements=[add])
         self.assertNotEqual(token, draft["preview_id"])
         a.close()  # EOF also rolls back a live preview.
-        self.assertEqual(self.server().result("query", sql=q),before)
+        self.assertEqual(self.server().result("query", sql=q), before)
 
     def test_host_can_stage_without_granting_commit(self):
         a = self.server("--preview-only")
-        draft = a.result("preview", statements=[{"sql":"DELETE FROM tasks WHERE id=?", "params":[1], "expect_rows":1}])
+        draft = a.result(
+            "preview",
+            statements=[
+                {"sql": "DELETE FROM tasks WHERE id=?", "params": [1], "expect_rows": 1}
+            ],
+        )
         a.error("not_allowed", "commit", preview_id=draft["preview_id"])
-        self.assertTrue(a.result("discard", preview_id=draft["preview_id"])["discarded"])
-        self.assertEqual(a.result("query", sql="SELECT count(*) FROM tasks")["rows"],[[3]])
+        self.assertTrue(
+            a.result("discard", preview_id=draft["preview_id"])["discarded"]
+        )
+        self.assertEqual(
+            a.result("query", sql="SELECT count(*) FROM tasks")["rows"], [[3]]
+        )
 
     def test_new_database_requires_explicit_host_opt_in(self):
         self.db = Path(self.tmp.name) / "new.db"
-        for flags in [["--allow-write"], ["--create"], ["--create", "--allow-write"], ["--allow-write", "--preview-only"],
-                      ["--create", "--allow-write", "--allow-schema", "--table", "t"]]:
-            p = subprocess.run([str(BIN), "--agent", str(self.db), *flags], input=b"", capture_output=True, timeout=5)
-            self.assertNotEqual(p.returncode,0)
+        for flags in [
+            ["--allow-write"],
+            ["--create"],
+            ["--create", "--allow-write"],
+            ["--allow-write", "--preview-only"],
+            ["--create", "--allow-write", "--allow-schema", "--table", "t"],
+        ]:
+            p = subprocess.run(
+                [str(BIN), "--agent", str(self.db), *flags],
+                input=b"",
+                check=False,
+                capture_output=True,
+                timeout=5,
+            )
+            self.assertNotEqual(p.returncode, 0)
             self.assertFalse(self.db.exists())
         flags = ["--create", "--allow-write", "--allow-schema"]
         a = self.server(*flags)
-        draft = a.result("preview", statements=[{"sql":"CREATE TABLE notes(id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT NOT NULL)"},
-                       {"sql":"CREATE UNIQUE INDEX by_body ON notes(body)"},
-                       {"sql":"INSERT INTO notes(body) VALUES(?)", "many":[["first"],["second"]]}])
-        token=draft["preview_id"]
-        self.assertEqual(a.result("schema")["tables"],[])
-        self.assertEqual(a.result("schema",preview_id=token)["tables"][0]["name"],"notes")
-        self.assertEqual(a.result("query",preview_id=token,sql="SELECT * FROM notes ORDER BY id")["rows"],[[1,"first"],[2,"second"]])
-        a.result("commit",preview_id=token)
+        draft = a.result(
+            "preview",
+            statements=[
+                {
+                    "sql": "CREATE TABLE notes(id INTEGER PRIMARY KEY AUTOINCREMENT, body TEXT NOT NULL)"
+                },
+                {"sql": "CREATE UNIQUE INDEX by_body ON notes(body)"},
+                {
+                    "sql": "INSERT INTO notes(body) VALUES(?)",
+                    "many": [["first"], ["second"]],
+                },
+            ],
+        )
+        token = draft["preview_id"]
+        self.assertEqual(a.result("schema")["tables"], [])
+        self.assertEqual(
+            a.result("schema", preview_id=token)["tables"][0]["name"], "notes"
+        )
+        self.assertEqual(
+            a.result("query", preview_id=token, sql="SELECT * FROM notes ORDER BY id")[
+                "rows"
+            ],
+            [[1, "first"], [2, "second"]],
+        )
+        a.result("commit", preview_id=token)
         a.close()
-        again = subprocess.run([str(BIN), "--agent", str(self.db), *flags],input=b"",capture_output=True,timeout=5)
-        self.assertNotEqual(again.returncode,0)
-        self.assertEqual(self.server().result("query",sql="SELECT count(*) FROM notes")["rows"],[[2]])
+        again = subprocess.run(
+            [str(BIN), "--agent", str(self.db), *flags],
+            input=b"",
+            check=False,
+            capture_output=True,
+            timeout=5,
+        )
+        self.assertNotEqual(again.returncode, 0)
+        self.assertEqual(
+            self.server().result("query", sql="SELECT count(*) FROM notes")["rows"],
+            [[2]],
+        )
 
     def test_no_implicit_trigger_or_cascade_changes(self):
         self.sql("""CREATE TABLE event_log(i INT);
                     CREATE TRIGGER audit AFTER INSERT ON tasks BEGIN INSERT INTO event_log VALUES(new.id); END;
                     CREATE TABLE subtask(id INT, task INT REFERENCES tasks(id) ON DELETE CASCADE);
                     INSERT INTO subtask VALUES(1,1)""")
-        a=self.server("--allow-write")
-        for sql in ["INSERT INTO tasks VALUES(6,1,'six')","DELETE FROM tasks WHERE id=1"]:
-            a.error("not_allowed","preview",statements=[{"sql":sql, "expect_rows":1}])
-        self.assertEqual(a.result("query",sql="SELECT count(*) FROM subtask")["rows"],[[1]])
-        self.assertEqual(a.result("query",sql="SELECT count(*) FROM event_log")["rows"],[[0]])
+        a = self.server("--allow-write")
+        for sql in [
+            "INSERT INTO tasks VALUES(6,1,'six')",
+            "DELETE FROM tasks WHERE id=1",
+        ]:
+            a.error(
+                "not_allowed", "preview", statements=[{"sql": sql, "expect_rows": 1}]
+            )
+        self.assertEqual(
+            a.result("query", sql="SELECT count(*) FROM subtask")["rows"], [[1]]
+        )
+        self.assertEqual(
+            a.result("query", sql="SELECT count(*) FROM event_log")["rows"], [[0]]
+        )
 
     def test_existing_only_and_fixed_host_options(self):
         wrong = Path(self.tmp.name) / "typo.db"
-        for args in [[str(wrong)], [str(self.db), "-e", "SELECT 1"],
-                     [str(self.db), "--max-rows", "0"], [str(self.db), "--table", "typo"]]:
-            failure = subprocess.run([str(BIN), "--agent", *args], input=b"", capture_output=True, timeout=5)
+        for args in [
+            [str(wrong)],
+            [str(self.db), "-e", "SELECT 1"],
+            [str(self.db), "--max-rows", "0"],
+            [str(self.db), "--table", "typo"],
+        ]:
+            failure = subprocess.run(
+                [str(BIN), "--agent", *args],
+                input=b"",
+                check=False,
+                capture_output=True,
+                timeout=5,
+            )
             self.assertNotEqual(failure.returncode, 0)
             self.assertFalse(failure.stdout)
         self.assertFalse(list(wrong.parent.glob("typo*")))
@@ -200,43 +476,94 @@ class AgentTest(unittest.TestCase):
         self.assertTrue(a.result("explain", sql=q, params=[1])["rows"])
         self.assertEqual(a.result("query", sql=q, params=[2])["rows"], [["سلام"]])
         self.assertEqual(a.result("query", sql=q, params=[3])["rows"], [["three"]])
-        values = [True, None, 0, -0.125, "'\n; hello", {"blob": "00ff"}, {"integer": "9223372036854775807"}]
+        values = [
+            True,
+            None,
+            0,
+            -0.125,
+            "'\n; hello",
+            {"blob": "00ff"},
+            {"integer": "9223372036854775807"},
+        ]
         r = a.result("query", sql="SELECT ?,?,?,?,?,?,?", params=values)
         self.assertEqual(r["rows"], [values])
-        self.assertEqual(a.result("query", sql="SELECT 1 AS n, 2 AS n")["columns"], ["n", "n"])
+        self.assertEqual(
+            a.result("query", sql="SELECT 1 AS n, 2 AS n")["columns"], ["n", "n"]
+        )
 
     def test_read_policy_and_recoverable_errors(self):
         a = self.server()
-        for text in ["DELETE FROM tasks", "PRAGMA foreign_keys=OFF", "BEGIN", "CREATE TABLE b(x INT)",
-                     "WITH ids AS (SELECT id FROM tasks) UPDATE tasks SET body = 'new' WHERE id IN (SELECT id FROM ids)"]:
+        for text in [
+            "DELETE FROM tasks",
+            "PRAGMA foreign_keys=OFF",
+            "BEGIN",
+            "CREATE TABLE b(x INT)",
+            "WITH ids AS (SELECT id FROM tasks) UPDATE tasks SET body = 'new' WHERE id IN (SELECT id FROM ids)",
+        ]:
             a.error("not_allowed", "query", sql=text)
             a.error("not_allowed", "explain", sql=text)
         a.error("sql_error", "query", sql="SELECT 1; SELECT 2")
         a.error("sql_error", "query", sql="SELECT ?")
         a.error("invalid_request", "query", sql="SELECT 1", path="different.db")
         a.error("invalid_request", "query", sql="SELECT ?", params=[{"blob": "f"}])
-        a.error("invalid_request", "query", sql="SELECT ?", params=[{"integer": "9223372036854775808"}])
+        a.error(
+            "invalid_request",
+            "query",
+            sql="SELECT ?",
+            params=[{"integer": "9223372036854775808"}],
+        )
         a.error("not_allowed", "commit", preview_id="1")
-        for line in ['{', '{"op":"query","op":"schema"}', '{op:"schema"}', '[' * 40 + ']' * 40]:
+        for line in [
+            "{",
+            '{"op":"query","op":"schema"}',
+            '{op:"schema"}',
+            "[" * 40 + "]" * 40,
+        ]:
             self.assertFalse(a.call(line)["ok"])
-        self.assertEqual(a.call("x"*300000)["error"]["code"],"limit_exceeded")
-        self.assertEqual(a.result("query", sql="SELECT count(*) FROM tasks")["rows"], [[3]])
+        self.assertEqual(a.call("x" * 300000)["error"]["code"], "limit_exceeded")
+        self.assertEqual(
+            a.result("query", sql="SELECT count(*) FROM tasks")["rows"], [[3]]
+        )
 
     def test_small_response_stops_a_simple_scan_but_not_aggregate_inputs(self):
-        self.sql("INSERT INTO tasks VALUES " + ",".join(f"({n},1,'job')" for n in range(4,204)))
+        self.sql(
+            "INSERT INTO tasks VALUES "
+            + ",".join(f"({n},1,'job')" for n in range(4, 204))
+        )
         a = self.server("--max-steps", "60")
         r = a.result("query", sql="SELECT id FROM tasks", max_rows=2)
         self.assertEqual(r["rows"], [[1], [2]])
         self.assertTrue(r["truncated"])
-        r = a.result("query", sql="SELECT id FROM tasks LIMIT ? OFFSET ?", params=[2, 2], max_rows=2)
+        r = a.result(
+            "query",
+            sql="SELECT id FROM tasks LIMIT ? OFFSET ?",
+            params=[2, 2],
+            max_rows=2,
+        )
         self.assertEqual(r["rows"], [[3], [4]])
         self.assertFalse(r["truncated"])
         a.error("limit_exceeded", "query", sql="SELECT sum(id) FROM tasks", max_rows=1)
         b = self.server("--max-rows", "1")
-        self.assertEqual(b.result("query", sql="SELECT sum(id) FROM tasks")["rows"], [[20706]])
-        self.assertEqual(b.result("query", sql="SELECT id FROM tasks ORDER BY id DESC")["rows"], [[203]])
-        self.assertEqual(b.result("query", sql="WITH a AS (SELECT id FROM tasks) SELECT max(id) FROM a")["rows"], [[203]])
-        self.assertEqual(b.result("query", sql="SELECT count(*) FROM (SELECT id FROM tasks UNION ALL SELECT 0) AS both_rows")["rows"], [[204]])
+        self.assertEqual(
+            b.result("query", sql="SELECT sum(id) FROM tasks")["rows"], [[20706]]
+        )
+        self.assertEqual(
+            b.result("query", sql="SELECT id FROM tasks ORDER BY id DESC")["rows"],
+            [[203]],
+        )
+        self.assertEqual(
+            b.result(
+                "query", sql="WITH a AS (SELECT id FROM tasks) SELECT max(id) FROM a"
+            )["rows"],
+            [[203]],
+        )
+        self.assertEqual(
+            b.result(
+                "query",
+                sql="SELECT count(*) FROM (SELECT id FROM tasks UNION ALL SELECT 0) AS both_rows",
+            )["rows"],
+            [[204]],
+        )
 
     def test_scoped_catalog_and_resource_budgets(self):
         a = self.server("--table", "tasks", "--max-bytes", "1024")
@@ -244,11 +571,17 @@ class AgentTest(unittest.TestCase):
         self.assertEqual([t["name"] for t in s["tables"]], ["tasks"])
         self.assertEqual(s["views"], [])
         self.assertNotIn("teams", json.dumps(s))
-        for text in ["SELECT * FROM main.teams", "SELECT name FROM names",
-                     "SELECT (SELECT count(*) FROM teams) FROM tasks", "SELECT * FROM tasks JOIN teams ON tasks.team=teams.id"]:
+        for text in [
+            "SELECT * FROM main.teams",
+            "SELECT name FROM names",
+            "SELECT (SELECT count(*) FROM teams) FROM tasks",
+            "SELECT * FROM tasks JOIN teams ON tasks.team=teams.id",
+        ]:
             a.error("sql_error", "query", sql=text)
-        self.assertEqual(a.result("query", sql="SELECT count(*) FROM tasks")["rows"], [[3]])
-        a.error("limit_exceeded", "query", sql="SELECT ?", params=["🌱"*512])
+        self.assertEqual(
+            a.result("query", sql="SELECT count(*) FROM tasks")["rows"], [[3]]
+        )
+        a.error("limit_exceeded", "query", sql="SELECT ?", params=["🌱" * 512])
         b = self.server("--max-steps", "2")
         b.error("limit_exceeded", "query", sql="SELECT sum(id) FROM tasks")
 

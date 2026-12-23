@@ -5,6 +5,49 @@ This guide covers the unreleased branch. Build the local binary with
 these commands. Back up existing databases with the previous version before
 allowing writes. See [file compatibility](DISK.md#file-compatibility-and-migration).
 
+## Connect an MCP client
+
+Use one local subprocess per client. Set the program to an absolute path to the
+built `rusql` executable and pass arguments separately. For clients that accept
+an `mcpServers` object, the following entry exposes just the `tasks` table in
+an existing database. Replace both absolute paths before launching it.
+
+```json
+{
+  "mcpServers": {
+    "rusql": {
+      "command": "/absolute/path/to/rusql",
+      "args": ["--mcp", "/absolute/path/to/demo.db", "--table", "tasks", "--max-rows", "20"]
+    }
+  }
+}
+```
+
+The same host options work with `--mcp` and `--agent`. In MCP, call the named
+tool with only its arguments. For example, call `rusql_query` with
+`{"sql":"SELECT title FROM tasks WHERE id=?","params":[1]}`. For a quick
+local test from a shell use [the JSON lines examples](#start-with-a-shared-reader).
+
+| Granted access | Tools visible to the client |
+| --- | --- |
+| Default | `rusql_schema`, `rusql_query`, `rusql_explain` |
+| `--preview-only` | Also `rusql_preview` and `rusql_discard` |
+| `--allow-write` | Also `rusql_preview`, `rusql_discard` and `rusql_commit` |
+
+MCP runs on standard input/output. There is no network listener. Discovery
+supports the [2026-07-28 protocol](https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning)
+and the legacy [2025-11-25 lifecycle](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle).
+The database worker serializes calls. Cancellation is cooperative and cannot
+undo a commit already made durable. Tool responses include JSON text and,
+for protocol revisions supporting it, `structuredContent`. Check `isError`
+before using a result. The JSON result limit applies before MCP framing and
+duplication into the text representation.
+
+The standard-library test `python3 -B tests/agent_protocol.py` covers both
+transports. With the optional Python `mcp` package installed, run
+`python3 -B tests/mcp_sdk.py` for a full client round trip in a temporary
+database. The SDK is a test dependency only.
+
 ## Start with a shared reader
 
 The host selects the database, grants access and sets limits at startup.

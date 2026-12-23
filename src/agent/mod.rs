@@ -1,5 +1,6 @@
 //! Local, bounded SQL tools for agents. One session owns one host-selected
 //! database. Requests carry values and SQL, never a file path or permissions.
+mod mcp;
 mod schema;
 mod wire;
 mod write;
@@ -196,6 +197,7 @@ pub struct Session {
     policy: Policy,
     source: Source,
     cache: StatementCache,
+    interrupt: crate::CancellationToken,
 }
 enum Source {
     Reader(Box<Snapshot>),
@@ -204,6 +206,7 @@ enum Source {
 impl Session {
     pub fn open(path: impl AsRef<Path>, policy: Policy) -> DatabaseResult<Self> {
         let options = policy.options()?;
+        let interrupt = options.cancellation.clone();
         let source = if policy.access == Access::ReadOnly {
             let mut snapshot = Database::open_read_only_with_options(path, options)?;
             snapshot.restrict_tables(&policy.tables)?;
@@ -219,6 +222,7 @@ impl Session {
             policy,
             source,
             cache: StatementCache::default(),
+            interrupt,
         })
     }
     /// Process one strict JSON request. Errors are machine-readable and do not
@@ -247,40 +251,24 @@ impl Session {
         render_compact(&envelope(id, reply))
     }
     /// Flush exactly one response per input line and stop at EOF.
-    pub fn serve(&mut self, input: impl BufRead, output: impl Write) -> io::Result<()> {
-        self.serve_with(input, output, |session, request| {
-            Some(session.respond(request))
-        })
-    }
-    fn serve_with(
-        &mut self,
-        mut input: impl BufRead,
-        mut output: impl Write,
-        mut handle: impl FnMut(&mut Self, Reply<Json>) -> Option<String>,
-    ) -> io::Result<()> {
+    pub fn serve(&mut self, mut input: impl BufRead, mut output: impl Write) -> io::Result<()> {
         let result = (|| {
             let mut buf = Vec::new();
-            while frame(&mut input, &mut buf)? {
-                let reply = if buf.len() > MAX_INPUT {
-                    Err(limit("request exceeds 256 KiB"))
-                } else {
-                    std::str::from_utf8(&buf)
-                        .map_err(|_| Failure::new("invalid_json", "expected UTF-8"))
-                        .and_then(parse)
-                };
-                if let Some(response) = handle(self, reply) {
-                    writeln!(output, "{response}")?;
-                    output.flush()?;
-                }
+            while let Some(request) = read_message(&mut input, &mut buf)? {
+                writeln!(output, "{}", self.respond(request))?;
+                output.flush()?;
             }
             Ok(())
         })();
-        // The host may reuse this Session for a later client. A disconnected
-        // client's unpublished changes must never transfer to the next one.
+        self.disconnect()?;
+        result
+    }
+    fn disconnect(&mut self) -> io::Result<()> {
+        self.interrupt.reset();
         if let Source::Writer(w) = &mut self.source {
             w.discard().map_err(io::Error::other)?;
         }
-        result
+        Ok(())
     }
     fn dispatch(&mut self, op: &str, args: Fields<'_>) -> Reply<Json> {
         let deadline = Instant::now() + self.policy.timeout;

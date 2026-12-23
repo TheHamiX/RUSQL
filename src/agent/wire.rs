@@ -167,3 +167,20 @@ pub(super) fn frame(input: &mut impl std::io::BufRead, buf: &mut Vec<u8>) -> std
         }
     }
 }
+
+pub(super) fn read_message(
+    input: &mut impl BufRead,
+    buf: &mut Vec<u8>,
+) -> io::Result<Option<Reply<Json>>> {
+    if !frame(input, buf)? {
+        return Ok(None);
+    }
+    let message = if buf.len() > MAX_INPUT {
+        Err(limit("request exceeds 256 KiB"))
+    } else {
+        std::str::from_utf8(buf)
+            .map_err(|_| Failure::new("invalid_json", "expected UTF-8"))
+            .and_then(parse)
+    };
+    Ok(Some(message))
+}

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Expose the same agent policies over local MCP stdio. Advertise only permitted tools, support cancellation and test both discovery and legacy initialization.
+
 - Add opt-in agent write previews, exact row-count guards, batch parameters, create-only schema access and single-use commit receipts. Discard unpublished changes on errors and disconnects.
 
 - Add `rusql --agent DATABASE` and `rusql::agent::Session` for bounded JSON schema discovery, parameterized reads and query plans. Limit visible tables at startup and stop simple scans after the requested prefix.
