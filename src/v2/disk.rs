@@ -44,9 +44,10 @@ const META: i64 = 0;
 const DATA: i64 = 1;
 const INDEX: i64 = 2;
 /// Page-store marker for the collated expression/partial index key layout.
-/// Layout "2" files remain readable (probed by scan) and are rebuilt as "3" on
-/// their first write; older unmarked hash-layout files keep their scan path.
-const INDEX_LAYOUT: &[u8] = b"3";
+/// Layout 4 uses SQLite JSONB in expressions. Earlier ordered layouts are
+/// scanned until the next write rebuilds their keys. Unmarked databases
+/// retain the legacy hash lookup path.
+const INDEX_LAYOUT: &[u8] = b"4";
 fn layout_marker() -> Vec<Value> {
     // Separate keyspace above META/DATA/INDEX keys.
     vec![Value::Integer(3)]
@@ -162,8 +163,10 @@ impl Snapshot {
             .as_deref()
         {
             Some(INDEX_LAYOUT) => IndexLayout::Current,
+            Some(b"3") if !json_dependent_schema(&self.state.catalog) => IndexLayout::Current,
             None => IndexLayout::Hash,
-            Some(_) => IndexLayout::Other,
+            Some(b"2" | b"3") => IndexLayout::Other,
+            Some(_) => return Err(sql_error("unknown disk index layout marker")),
         };
         // Concurrent readers may observe the same immutable marker. Errors
         // are never memoized and a private root gets its own empty cell.
@@ -1246,9 +1249,7 @@ impl Database {
                 bindings: &empty,
                 control: &control,
             };
-            if tx.rows.get(&layout_marker())?.as_deref() != Some(INDEX_LAYOUT) {
-                rebuild_indexes(tx, &self.options, self.spill, &b)?;
-            }
+            upgrade_layout(tx, &self.options, self.spill, &b)?;
             let definitions = super::plan::index_definitions(&tx.state.catalog, &definition);
             let mut batch = PageBatch::default();
             let mut count = 0;
@@ -1419,10 +1420,11 @@ impl Database {
         if g.writer.is_some() {
             return Err(Error::new(ErrorKind::Busy, "writer is active"));
         }
-        let mut state = Self::load(&mut g, self.options.clone(), self.spill)?
-            .state
-            .as_ref()
-            .clone();
+        let snapshot = Self::load(&mut g, self.options.clone(), self.spill)?;
+        // Never modify a database written with an unrecognized index layout.
+        snapshot.index_layout()?;
+        let mut state = (*snapshot.state).clone();
+        drop(snapshot);
         state.catalog.temp = self.temp.clone();
         let rows = g.store.begin()?;
         g.writer = Some(self.connection);
@@ -2588,11 +2590,7 @@ fn mutate(
             return mutate_view(tx, before, s, &view, b, options, spill, depth);
         }
     }
-    // Files written by the old hash-index layout are upgraded once before the
-    // first write so index probes and index maintenance share one layout.
-    if tx.rows.get(&layout_marker()).map_err(sql_error)?.as_deref() != Some(INDEX_LAYOUT) {
-        rebuild_indexes(tx, options, spill, b)?;
-    }
+    upgrade_layout(tx, options, spill, b)?;
     mutate_table(tx, before, s, b, options, spill, depth)
 }
 
@@ -5018,6 +5016,60 @@ fn mutation_rows<'a>(
     let source: &dyn DiskRead = before;
     disk_query::access_rows(source, table, &plan, b, before.spill)
 }
+// Only expression keys, predicates and CHECK clauses can persist a
+// dependency on the earlier JSON representation or scalar semantics.
+fn json_dependent_schema(catalog: &Catalog) -> bool {
+    fn uses_json(expr: &Expr) -> bool {
+        match expr {
+            Expr::Function { name, .. }
+                if crate::json::is_json_function(&name.to_ascii_lowercase()) =>
+            {
+                true
+            }
+            Expr::Binary {
+                op: BinaryOp::JsonArrow | BinaryOp::JsonArrowText,
+                ..
+            } => true,
+            _ => crate::validate::children(expr).into_iter().any(uses_json),
+        }
+    }
+    catalog
+        .tables
+        .values()
+        .flat_map(|t| t.indexes.values())
+        .any(|index| {
+            index.keys.iter().any(|key| uses_json(&key.expr))
+                || index.where_clause.as_ref().is_some_and(uses_json)
+        })
+        || catalog
+            .constraints
+            .values()
+            .flatten()
+            .any(|c| matches!(inner(c), TableConstraint::Check{expr} if uses_json(expr)))
+}
+
+fn upgrade_layout(
+    tx: &mut Transaction,
+    options: &Options,
+    spill: Config,
+    b: &Bindings<'_>,
+) -> crate::Result<()> {
+    match tx.rows.get(&layout_marker()).map_err(sql_error)?.as_deref() {
+        Some(INDEX_LAYOUT) => Ok(()),
+        // Plain layout-3 keys are already current. Avoid a full row scan on
+        // the first write to an unrelated (potentially very large) database.
+        Some(b"3") if !json_dependent_schema(&tx.state.catalog) => tx
+            .rows
+            .put(layout_marker(), INDEX_LAYOUT.to_vec())
+            .map_err(sql_error),
+        None | Some(b"2" | b"3") => {
+            tx.recheck |= json_dependent_schema(&tx.state.catalog);
+            rebuild_indexes(tx, options, spill, b)
+        }
+        _ => Err(sql_error("unknown disk index layout marker")),
+    }
+}
+
 fn rebuild_indexes(
     tx: &mut Transaction,
     options: &Options,

@@ -1,5 +1,8 @@
 //! SQLite-style JSON scalar functions, with a small RFC-8259/JSON5 parser,
-//! JSON path editing and a private JSONB envelope for the `jsonb_*` family.
+//! JSON path editing and SQLite JSONB interchange.
+
+#[path = "jsonb.rs"]
+mod binary;
 
 use crate::ast::Expr;
 use crate::error::{Error, Result};
@@ -7,6 +10,7 @@ use crate::eval::{eval_expr_bound, Scope};
 use crate::params::Bindings;
 use crate::value::Value;
 
+// Read compatibility with the original, text-backed JSONB envelope.
 const JSONB_MAGIC: &[u8] = b"$RUSQL-JSONB-1$";
 
 pub(crate) fn is_json_function(name: &str) -> bool {
@@ -41,12 +45,18 @@ pub(crate) fn is_json_function(name: &str) -> bool {
     )
 }
 
-#[derive(Debug, Clone, PartialEq)]
+const MAX_DEPTH: usize = 1000;
+
+#[derive(Debug, PartialEq)]
 enum Json {
     Null,
     Bool(bool),
     Int(i64),
     Real(f64),
+    // JSON numbers can exceed SQL's integer range and decimal precision.
+    // Retain their validated spelling until conversion to a SQL scalar.
+    IntegerText(String),
+    DecimalText(String),
     String(String),
     Array(Vec<Json>),
     Object(Vec<(String, Json)>),
@@ -147,14 +157,8 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_value(&mut self, depth: usize) -> std::result::Result<Json, ParseError> {
-        if depth > 1000 {
-            return self.error();
-        }
-        self.skip_ws()?;
+    fn parse_scalar(&mut self) -> std::result::Result<Json, ParseError> {
         match self.peek() {
-            Some('{') => self.parse_object(depth + 1),
-            Some('[') => self.parse_array(depth + 1),
             Some('"') => Ok(Json::String(self.parse_string()?)),
             Some('\'') if self.json5 => Ok(Json::String(self.parse_string()?)),
             Some('t') => {
@@ -259,8 +263,11 @@ impl<'a> Parser<'a> {
                     return Ok(Json::Int(if negative { -value } else { value }));
                 }
                 if let Ok(value) = u64::from_str_radix(digits, 16) {
-                    let value = value as f64;
-                    return Ok(Json::Real(if negative { -value } else { value }));
+                    if negative && value == 1u64 << 63 {
+                        return Ok(Json::Int(i64::MIN));
+                    }
+                    let sign = if negative { "-" } else { "" };
+                    return Ok(Json::IntegerText(format!("{sign}{value}")));
                 }
                 return self.error();
             }
@@ -299,7 +306,7 @@ impl<'a> Parser<'a> {
             self.bump();
             integer_digits += 1;
         }
-        if !self.json5 && integer_digits > 1 && first_digit == Some('0') {
+        if integer_digits > 1 && first_digit == Some('0') {
             return self.error();
         }
         if integer_digits == 0 && !(self.json5 && self.peek() == Some('.')) {
@@ -313,7 +320,7 @@ impl<'a> Parser<'a> {
             while self.peek().is_some_and(|ch| ch.is_ascii_digit()) {
                 self.bump();
             }
-            if self.pos == start && !self.json5 {
+            if self.pos == start && (!self.json5 || integer_digits == 0) {
                 return self.error();
             }
         }
@@ -331,28 +338,50 @@ impl<'a> Parser<'a> {
                 return self.error();
             }
         }
-        let text = &self.input[start..self.pos];
+        let text = self.input[start..self.pos].trim_start_matches('+');
         if !real {
-            if let Ok(value) = text.parse::<i64>() {
-                return Ok(Json::Int(value));
+            if text != "-0" {
+                if let Ok(value) = text.parse::<i64>() {
+                    return Ok(Json::Int(value));
+                }
+            }
+            return Ok(Json::IntegerText(text.to_owned()));
+        }
+        let mut text = text.to_owned();
+        if self.json5 {
+            let sign = usize::from(negative);
+            if text.as_bytes()[sign] == b'.' {
+                text.insert(sign, '0');
+            }
+            let exponent = text.find(['e', 'E']).unwrap_or(text.len());
+            if text.as_bytes()[exponent - 1] == b'.' {
+                text.insert(exponent, '0');
             }
         }
-        match json_float(text, self.json5) {
-            Some(value) if value.is_finite() || self.json5 => Ok(Json::Real(value)),
-            _ => self.error(),
-        }
+        Ok(Json::DecimalText(text))
     }
 
     fn parse_string(&mut self) -> std::result::Result<String, ParseError> {
         let quote = self.bump().ok_or_else(|| ParseError {
             position: self.input[..self.pos].chars().count() + 1,
         })?;
+        self.string_body(Some(quote))
+    }
+
+    // SQLite TEXTJ and TEXT5 payloads store the escaped body without delimiters.
+    fn string_body(&mut self, quote: Option<char>) -> std::result::Result<String, ParseError> {
         let mut out = String::new();
         loop {
+            if quote.is_none() && self.pos == self.input.len() {
+                return Ok(out);
+            }
             let ch = self.bump().ok_or_else(|| ParseError {
                 position: self.input[..self.pos].chars().count() + 1,
             })?;
-            if ch == quote {
+            if quote.is_none() && ch == '"' && !self.json5 {
+                return self.error();
+            }
+            if Some(ch) == quote {
                 return Ok(out);
             }
             if ch == '\\' {
@@ -405,7 +434,7 @@ impl<'a> Parser<'a> {
                     _ => return self.error(),
                 }
             } else {
-                if ch < '\u{20}' {
+                if ch < '\u{20}' && !(quote.is_none() && self.json5) {
                     return self.error();
                 }
                 out.push(ch);
@@ -427,65 +456,82 @@ impl<'a> Parser<'a> {
         Ok(value)
     }
 
-    fn parse_object(&mut self, depth: usize) -> std::result::Result<Json, ParseError> {
-        self.bump();
+    fn object_label(&mut self) -> std::result::Result<String, ParseError> {
+        let key = self.parse_key()?;
         self.skip_ws()?;
-        let mut entries = Vec::new();
-        if self.peek() == Some('}') {
-            self.bump();
-            return Ok(Json::Object(entries));
+        if self.bump() != Some(':') {
+            return self.error();
         }
-        loop {
-            self.skip_ws()?;
-            let key = self.parse_key()?;
-            self.skip_ws()?;
-            if self.bump() != Some(':') {
-                return self.error();
-            }
-            let value = self.parse_value(depth)?;
-            entries.push((key, value));
-            self.skip_ws()?;
-            match self.bump() {
-                Some(',') => {
-                    self.skip_ws()?;
-                    if self.peek() == Some('}') {
-                        if !self.json5 {
-                            return self.error();
-                        }
-                        self.bump();
-                        return Ok(Json::Object(entries));
-                    }
-                }
-                Some('}') => return Ok(Json::Object(entries)),
-                _ => return self.error(),
-            }
-        }
+        Ok(key)
     }
 
-    fn parse_array(&mut self, depth: usize) -> std::result::Result<Json, ParseError> {
-        self.bump();
-        self.skip_ws()?;
-        let mut items = Vec::new();
-        if self.peek() == Some(']') {
-            self.bump();
-            return Ok(Json::Array(items));
+    // An explicit stack keeps the documented depth independent of the
+    // platform's thread stack. Count empty containers toward the limit too.
+    fn parse_value(&mut self) -> std::result::Result<Json, ParseError> {
+        enum Frame {
+            Array(Vec<Json>),
+            Object(Vec<(String, Json)>, String),
         }
+        let mut stack = Vec::new();
         loop {
-            items.push(self.parse_value(depth)?);
             self.skip_ws()?;
-            match self.bump() {
-                Some(',') => {
+            let mut value = if let Some(open @ ('[' | '{')) = self.peek() {
+                if stack.len() >= MAX_DEPTH {
+                    return self.error();
+                }
+                self.bump();
+                self.skip_ws()?;
+                let array = open == '[';
+                if self.peek() == Some(if array { ']' } else { '}' }) {
+                    self.bump();
+                    if array {
+                        Json::Array(Vec::new())
+                    } else {
+                        Json::Object(Vec::new())
+                    }
+                } else {
+                    stack.push(if array {
+                        Frame::Array(Vec::new())
+                    } else {
+                        Frame::Object(Vec::new(), self.object_label()?)
+                    });
+                    continue;
+                }
+            } else {
+                self.parse_scalar()?
+            };
+            loop {
+                let Some(parent) = stack.last_mut() else {
+                    return Ok(value);
+                };
+                let close = match parent {
+                    Frame::Array(items) => {
+                        items.push(value);
+                        ']'
+                    }
+                    Frame::Object(entries, key) => {
+                        entries.push((std::mem::take(key), value));
+                        '}'
+                    }
+                };
+                self.skip_ws()?;
+                if self.peek() == Some(',') {
+                    self.bump();
                     self.skip_ws()?;
-                    if self.peek() == Some(']') {
-                        if !self.json5 {
-                            return self.error();
+                    if !self.json5 || self.peek() != Some(close) {
+                        if let Frame::Object(_, key) = parent {
+                            *key = self.object_label()?;
                         }
-                        self.bump();
-                        return Ok(Json::Array(items));
+                        break;
                     }
                 }
-                Some(']') => return Ok(Json::Array(items)),
-                _ => return self.error(),
+                if self.bump() != Some(close) {
+                    return self.error();
+                }
+                value = match stack.pop().unwrap() {
+                    Frame::Array(items) => Json::Array(items),
+                    Frame::Object(entries, _) => Json::Object(entries),
+                };
             }
         }
     }
@@ -515,31 +561,9 @@ fn identifier_continue(ch: char) -> bool {
     identifier_start(ch) || ch.is_ascii_digit()
 }
 
-fn json_float(text: &str, json5: bool) -> Option<f64> {
-    if !json5 {
-        return text.parse::<f64>().ok();
-    }
-    let (sign, rest) = if let Some(rest) = text.strip_prefix('-') {
-        ("-", rest)
-    } else if let Some(rest) = text.strip_prefix('+') {
-        ("", rest)
-    } else {
-        ("", text)
-    };
-    let mut normalized = String::from(sign);
-    if rest.starts_with('.') {
-        normalized.push('0');
-    }
-    normalized.push_str(rest);
-    if normalized.ends_with('.') {
-        normalized.push('0');
-    }
-    normalized.parse::<f64>().ok()
-}
-
 fn parse_json_text(input: &str, json5: bool) -> std::result::Result<Json, ParseError> {
     let mut parser = Parser::new(input, json5);
-    let value = parser.parse_value(0)?;
+    let value = parser.parse_value()?;
     parser.skip_ws()?;
     if parser.pos != input.len() {
         return parser.error();
@@ -561,6 +585,9 @@ fn parse_path_mode(
     let mut index = 1;
     let mut steps = Vec::new();
     while index < bytes.len() {
+        if steps.len() >= MAX_DEPTH {
+            return Err(());
+        }
         match bytes[index] {
             b'.' => {
                 index += 1;
@@ -658,6 +685,35 @@ fn parse_path_index(text: &str) -> std::result::Result<PathIndex, ()> {
     Ok(PathIndex::At(text.parse().map_err(|_| ())?))
 }
 
+// A valid input can become too deep when it is embedded into another
+// document. Keep only one cursor per parent, even for very wide arrays.
+fn check_depth(mut node: &Json, parents: usize) -> Result<()> {
+    let mut stack = Vec::new();
+    let mut index = 0;
+    loop {
+        if index == 0
+            && parents + stack.len() >= MAX_DEPTH
+            && matches!(node, Json::Object(_) | Json::Array(_))
+        {
+            return Err(Error::new("JSON depth limit exceeded"));
+        }
+        let child = match node {
+            Json::Array(a) => a.get(index),
+            Json::Object(o) => o.get(index).map(|entry| &entry.1),
+            _ => None,
+        };
+        if let Some(child) = child {
+            stack.push((node, index + 1));
+            node = child;
+            index = 0;
+        } else if let Some(parent) = stack.pop() {
+            (node, index) = parent;
+        } else {
+            return Ok(());
+        }
+    }
+}
+
 fn render_compact(json: &Json) -> String {
     let mut out = String::new();
     write_compact(json, &mut out);
@@ -669,6 +725,7 @@ fn write_compact(json: &Json, out: &mut String) {
         Json::Null => out.push_str("null"),
         Json::Bool(value) => out.push_str(if *value { "true" } else { "false" }),
         Json::Int(value) => out.push_str(&value.to_string()),
+        Json::IntegerText(text) | Json::DecimalText(text) => out.push_str(text),
         Json::Real(value) => out.push_str(&real_text(*value)),
         Json::String(value) => write_string(value, out),
         Json::Array(items) => {
@@ -771,21 +828,25 @@ fn real_text(value: f64) -> String {
 }
 
 fn jsonb_encode(json: &Json) -> Vec<u8> {
-    let text = render_compact(json);
-    let mut bytes = Vec::with_capacity(JSONB_MAGIC.len() + text.len());
-    bytes.extend_from_slice(JSONB_MAGIC);
-    bytes.extend_from_slice(text.as_bytes());
+    let mut bytes = Vec::new();
+    binary::write(&mut bytes, json);
     bytes
 }
 
+fn jsonb_result(bytes: &[u8]) -> std::result::Result<Json, usize> {
+    if let Some(text) = bytes.strip_prefix(JSONB_MAGIC) {
+        let text = std::str::from_utf8(text).map_err(|_| 1usize)?;
+        return parse_json_text(text, false).map_err(|e| e.position);
+    }
+    binary::decode(bytes)
+}
+
 fn jsonb_decode(bytes: &[u8]) -> Option<Json> {
-    let text = bytes.strip_prefix(JSONB_MAGIC)?;
-    let text = std::str::from_utf8(text).ok()?;
-    parse_json_text(text, false).ok()
+    jsonb_result(bytes).ok()
 }
 
 fn looks_jsonb(bytes: &[u8]) -> bool {
-    bytes.starts_with(JSONB_MAGIC)
+    bytes.starts_with(JSONB_MAGIC) || binary::looks_like(bytes)
 }
 
 fn json_input(value: Value) -> Result<Json> {
@@ -808,7 +869,9 @@ fn json_value(value: Value) -> Result<Json> {
         Value::Real(value) if value.is_nan() => Ok(Json::Null),
         Value::Real(value) => Ok(Json::Real(value)),
         Value::Text(text) => Ok(Json::String(text)),
-        Value::Blob(_) => Err(Error::new("JSON cannot hold BLOB values")),
+        Value::Blob(bytes) => {
+            jsonb_decode(&bytes).ok_or_else(|| Error::new("JSON cannot hold BLOB values"))
+        }
     }
 }
 
@@ -817,6 +880,10 @@ fn sql_value(json: &Json) -> Value {
         Json::Null => Value::Null,
         Json::Bool(value) => Value::Integer(if *value { 1 } else { 0 }),
         Json::Int(value) => Value::Integer(*value),
+        Json::IntegerText(text) if text == "-0" => Value::Integer(0),
+        Json::IntegerText(text) | Json::DecimalText(text) => {
+            Value::Real(text.parse().expect("validated JSON number"))
+        }
         Json::Real(value) => Value::Real(*value),
         Json::String(text) => Value::Text(text.clone()),
         Json::Array(_) | Json::Object(_) => Value::Text(render_compact(json)),
@@ -828,8 +895,8 @@ fn json_type(json: &Json) -> &'static str {
         Json::Null => "null",
         Json::Bool(true) => "true",
         Json::Bool(false) => "false",
-        Json::Int(_) => "integer",
-        Json::Real(_) => "real",
+        Json::Int(_) | Json::IntegerText(_) => "integer",
+        Json::Real(_) | Json::DecimalText(_) => "real",
         Json::String(_) => "text",
         Json::Array(_) => "array",
         Json::Object(_) => "object",
@@ -1008,6 +1075,7 @@ pub(crate) fn eval_function(
                 items.push(value_arg(arg, scope, group, bindings)?);
             }
             let json = Json::Array(items);
+            check_depth(&json, 0)?;
             Ok(if name == "jsonb_array" {
                 Value::Blob(jsonb_encode(&json))
             } else {
@@ -1028,6 +1096,7 @@ pub(crate) fn eval_function(
                 entries.push((label, value));
             }
             let json = Json::Object(entries);
+            check_depth(&json, 0)?;
             Ok(if name == "jsonb_object" {
                 Value::Blob(jsonb_encode(&json))
             } else {
@@ -1056,7 +1125,7 @@ pub(crate) fn eval_function(
             let value = eval_arg(&args[0], scope, group, bindings)?;
             Ok(Value::Integer(match value {
                 Value::Null => 0,
-                Value::Blob(bytes) => i64::from(jsonb_decode(&bytes).is_none()),
+                Value::Blob(bytes) => jsonb_result(&bytes).err().unwrap_or(0) as i64,
                 Value::Text(text) => match parse_json_text(&text, true) {
                     Ok(_) => 0,
                     Err(error) => error.position as i64,
@@ -1067,37 +1136,29 @@ pub(crate) fn eval_function(
         "json_extract" | "jsonb_extract" => {
             let doc = doc_arg(&args[0], scope, group, bindings)?;
             let blob = name == "jsonb_extract";
-            let mut found = Vec::with_capacity(args.len() - 1);
+            if args.len() == 2 {
+                let Some(path) = path_arg(&args[1], scope, group, bindings)? else {
+                    return Ok(Value::Null);
+                };
+                return Ok(match get(&doc, &path) {
+                    None => Value::Null,
+                    Some(json @ (Json::Array(_) | Json::Object(_))) if blob => {
+                        Value::Blob(jsonb_encode(json))
+                    }
+                    Some(json) => sql_value(json),
+                });
+            }
+            let mut out = GroupBuffer::new(false, blob);
             for arg in &args[1..] {
                 let Some(path) = path_arg(arg, scope, group, bindings)? else {
                     return Ok(Value::Null);
                 };
-                found.push(get(&doc, &path).cloned());
+                let size = out.push(None, get(&doc, &path).unwrap_or(&Json::Null))?;
+                bindings
+                    .execution_limits()
+                    .charge_bytes(&mut 0, size, "JSON extraction")?;
             }
-            if found.len() == 1 {
-                match found.pop().unwrap() {
-                    None => Ok(Value::Null),
-                    Some(json) => {
-                        if blob && matches!(&json, Json::Array(_) | Json::Object(_)) {
-                            Ok(Value::Blob(jsonb_encode(&json)))
-                        } else {
-                            Ok(sql_value(&json))
-                        }
-                    }
-                }
-            } else {
-                let json = Json::Array(
-                    found
-                        .into_iter()
-                        .map(|item| item.unwrap_or(Json::Null))
-                        .collect(),
-                );
-                Ok(if blob {
-                    Value::Blob(jsonb_encode(&json))
-                } else {
-                    Value::Text(render_compact(&json))
-                })
-            }
+            Ok(out.close(false))
         }
         "json_insert" | "jsonb_insert" | "json_replace" | "jsonb_replace" | "json_set"
         | "jsonb_set" | "json_array_insert" | "jsonb_array_insert" => {
@@ -1117,7 +1178,8 @@ pub(crate) fn eval_function(
                     return Err(Error::new("JSON path error"));
                 }
                 let value = value_arg(&pair[1], scope, group, bindings)?;
-                doc = edit(doc, &path, value, mode);
+                check_depth(&value, path.len())?;
+                edit(&mut doc, &path, value, mode);
             }
             Ok(if name.starts_with("jsonb_") {
                 Value::Blob(jsonb_encode(&doc))
@@ -1280,163 +1342,159 @@ enum EditMode {
     ArrayInsert,
 }
 
-fn empty_container(step: &PathStep) -> Json {
-    match step {
-        PathStep::Key(_) => Json::Object(Vec::new()),
-        PathStep::Index(_) => Json::Array(Vec::new()),
-    }
-}
-
-fn edit(node: Json, path: &[PathStep], value: Json, mode: EditMode) -> Json {
-    if path.is_empty() {
-        return match mode {
-            EditMode::Replace | EditMode::Set => value,
-            EditMode::Insert | EditMode::ArrayInsert => node,
+// Construct missing ancestors from the inside out. An out-of-range step
+// discards the whole addition, leaving the existing document untouched.
+fn new_branch(path: &[PathStep], mut value: Json) -> Option<Json> {
+    for step in path.iter().rev() {
+        value = match step {
+            PathStep::Key(key) => Json::Object(vec![(key.clone(), value)]),
+            PathStep::Index(PathIndex::At(0) | PathIndex::Append | PathIndex::FromEnd(0)) => {
+                Json::Array(vec![value])
+            }
+            PathStep::Index(_) => return None,
         };
     }
-    match (&path[0], node) {
-        (PathStep::Key(key), Json::Object(mut entries)) => {
-            if let Some(position) = entries.iter().position(|(name, _)| name == key) {
-                if path.len() == 1 {
-                    if mode != EditMode::Insert {
-                        entries[position].1 = value;
+    Some(value)
+}
+
+fn edit(mut node: &mut Json, path: &[PathStep], value: Json, mode: EditMode) {
+    for (i, step) in path.iter().enumerate() {
+        let tail = &path[i + 1..];
+        node = match (step, node) {
+            (PathStep::Key(key), Json::Object(entries)) => {
+                if let Some(pos) = entries.iter().position(|(k, _)| k == key) {
+                    &mut entries[pos].1
+                } else {
+                    if mode != EditMode::Replace {
+                        if let Some(branch) = new_branch(tail, value) {
+                            entries.push((key.clone(), branch));
+                        }
                     }
-                } else {
-                    let old = entries[position].1.clone();
-                    entries[position].1 = edit(old, &path[1..], value, mode);
-                }
-            } else if mode != EditMode::Replace {
-                if path.len() == 1 {
-                    entries.push((key.clone(), value));
-                } else {
-                    let child = empty_container(&path[1]);
-                    let child = edit(child, &path[1..], value, mode);
-                    entries.push((key.clone(), child));
+                    return;
                 }
             }
-            Json::Object(entries)
-        }
-        (PathStep::Key(_), Json::Null) if mode != EditMode::Replace => {
-            edit(Json::Object(Vec::new()), path, value, mode)
-        }
-        (PathStep::Index(index), Json::Array(mut items)) => {
-            let position = match index {
-                PathIndex::Append => Some(items.len()),
-                PathIndex::At(position) => Some(*position),
-                PathIndex::FromEnd(offset) => items.len().checked_sub(*offset),
-            };
-            let Some(position) = position else {
-                return Json::Array(items);
-            };
-            if path.len() == 1 {
-                match mode {
-                    EditMode::ArrayInsert => {
-                        if position <= items.len() {
-                            items.insert(position, value);
-                        }
+            (PathStep::Index(index), Json::Array(items)) => {
+                let pos = match index {
+                    PathIndex::Append => items.len(),
+                    PathIndex::At(pos) => *pos,
+                    PathIndex::FromEnd(back) => {
+                        let Some(pos) = items.len().checked_sub(*back) else {
+                            return;
+                        };
+                        pos
                     }
-                    EditMode::Insert => {
-                        if position == items.len() {
-                            items.push(value);
-                        }
-                    }
-                    EditMode::Set => {
-                        if position < items.len() {
-                            items[position] = value;
-                        } else if position == items.len() {
-                            items.push(value);
-                        }
-                    }
-                    EditMode::Replace => {
-                        if position < items.len() {
-                            items[position] = value;
-                        }
-                    }
+                };
+                if pos > items.len() {
+                    return;
                 }
-            } else if position < items.len() {
-                let old = items[position].clone();
-                items[position] = edit(old, &path[1..], value, mode);
-            } else if position == items.len() && mode != EditMode::Replace {
-                let child = empty_container(&path[1]);
-                let child = edit(child, &path[1..], value, mode);
-                items.push(child);
+                if mode == EditMode::ArrayInsert && tail.is_empty() {
+                    items.insert(pos, value);
+                    return;
+                }
+                if pos == items.len() {
+                    if mode != EditMode::Replace {
+                        if let Some(branch) = new_branch(tail, value) {
+                            items.push(branch);
+                        }
+                    }
+                    return;
+                }
+                &mut items[pos]
             }
-            Json::Array(items)
-        }
-        (PathStep::Index(_), Json::Null) if mode != EditMode::Replace => {
-            edit(Json::Array(Vec::new()), path, value, mode)
-        }
-        (_, node) => node,
+            _ => return,
+        };
+    }
+    if matches!(mode, EditMode::Set | EditMode::Replace) {
+        *node = value;
     }
 }
 
-fn remove(node: Json, path: &[PathStep]) -> Option<Json> {
+fn remove(mut node: Json, path: &[PathStep]) -> Option<Json> {
     if path.is_empty() {
         return None;
     }
-    match (&path[0], node) {
-        (PathStep::Key(key), Json::Object(mut entries)) => {
-            if let Some(position) = entries.iter().position(|(name, _)| name == key) {
-                if path.len() == 1 {
-                    entries.remove(position);
-                } else {
-                    let old = entries[position].1.clone();
-                    match remove(old, &path[1..]) {
-                        Some(new) => entries[position].1 = new,
-                        None => {
-                            entries.remove(position);
-                        }
-                    }
+    let mut current = &mut node;
+    for (i, step) in path.iter().enumerate() {
+        let last = i + 1 == path.len();
+        current = match (step, current) {
+            (PathStep::Key(key), Json::Object(entries)) => {
+                let Some(pos) = entries.iter().position(|(k, _)| k == key) else {
+                    break;
+                };
+                if last {
+                    entries.remove(pos);
+                    break;
                 }
+                &mut entries[pos].1
             }
-            Some(Json::Object(entries))
-        }
-        (PathStep::Index(index), Json::Array(mut items)) => {
-            if let Some(position) = match index {
-                PathIndex::Append => None,
-                PathIndex::At(position) => (*position < items.len()).then_some(*position),
-                PathIndex::FromEnd(offset) => items
-                    .len()
-                    .checked_sub(*offset)
-                    .filter(|p| *p < items.len()),
-            } {
-                if path.len() == 1 {
-                    items.remove(position);
-                } else {
-                    let old = items[position].clone();
-                    match remove(old, &path[1..]) {
-                        Some(new) => items[position] = new,
-                        None => {
-                            items.remove(position);
-                        }
-                    }
+            (PathStep::Index(index), Json::Array(items)) => {
+                let Some(pos) = resolve_index(*index, items.len()) else {
+                    break;
+                };
+                if last {
+                    items.remove(pos);
+                    break;
                 }
+                &mut items[pos]
             }
-            Some(Json::Array(items))
-        }
-        (_, node) => Some(node),
+            _ => break,
+        };
     }
+    Some(node)
 }
 
 fn merge_patch(target: Json, patch: Json) -> Json {
-    let Json::Object(patch_entries) = patch else {
-        return patch;
-    };
-    let mut entries = match target {
-        Json::Object(entries) => entries,
-        _ => Vec::new(),
-    };
-    for (key, value) in patch_entries {
-        if value == Json::Null {
-            entries.retain(|(name, _)| name != &key);
-        } else if let Some(position) = entries.iter().position(|(name, _)| name == &key) {
-            let old = entries[position].1.clone();
-            entries[position].1 = merge_patch(old, value);
-        } else {
-            entries.push((key, merge_patch(Json::Null, value)));
+    struct Parent {
+        entries: Vec<(String, Json)>,
+        pending: std::vec::IntoIter<(String, Json)>,
+        index: usize,
+    }
+    fn parent(target: Json, changes: Vec<(String, Json)>) -> Parent {
+        let entries = match target {
+            Json::Object(entries) => entries,
+            _ => Vec::new(),
+        };
+        Parent {
+            entries,
+            pending: changes.into_iter(),
+            index: 0,
         }
     }
-    Json::Object(entries)
+    let Json::Object(changes) = patch else {
+        return patch;
+    };
+    let mut stack = vec![parent(target, changes)];
+    loop {
+        let current = stack.last_mut().unwrap();
+        if let Some((key, value)) = current.pending.next() {
+            if value == Json::Null {
+                current.entries.retain(|(name, _)| name != &key);
+                continue;
+            }
+            let index = current
+                .entries
+                .iter()
+                .position(|(k, _)| k == &key)
+                .unwrap_or_else(|| {
+                    current.entries.push((key, Json::Null));
+                    current.entries.len() - 1
+                });
+            let slot = &mut current.entries[index].1;
+            if let Json::Object(changes) = value {
+                current.index = index;
+                let old = std::mem::replace(slot, Json::Null);
+                stack.push(parent(old, changes));
+            } else {
+                *slot = value;
+            }
+        } else {
+            let done = Json::Object(stack.pop().unwrap().entries);
+            let Some(current) = stack.last_mut() else {
+                return done;
+            };
+            current.entries[current.index].1 = done;
+        }
+    }
 }
 
 pub(crate) fn is_group(name: &str) -> bool {
@@ -1451,73 +1509,97 @@ pub(crate) fn is_group(name: &str) -> bool {
 pub(crate) struct JsonGroup<'a> {
     expr: &'a Expr,
     object: bool,
-    binary: bool,
-    used: usize,
-    out: String,
-    part: String,
+    out: GroupBuffer,
+}
+#[derive(Clone)]
+enum GroupBuffer {
+    Text(String),
+    Binary(Vec<u8>),
 }
 impl<'a> JsonGroup<'a> {
     pub(crate) fn new(name: &str, args: &'a [Expr], b: &Bindings<'_>) -> Result<Self> {
         let object = name.ends_with("_object");
         let binary = name.starts_with("jsonb_");
-        let mut used = 0;
-        b.execution_limits().charge_bytes(
-            &mut used,
-            2 + if binary { JSONB_MAGIC.len() } else { 0 },
-            "JSON aggregate",
-        )?;
-        let mut out = if binary {
-            String::from_utf8(JSONB_MAGIC.to_vec()).unwrap()
-        } else {
-            String::new()
-        };
-        out.push(if object { '{' } else { '[' });
+        b.execution_limits()
+            .charge_bytes(&mut 0, if binary { 1 } else { 2 }, "JSON aggregate")?;
+        let out = GroupBuffer::new(object, binary);
         Ok(Self {
             expr: &args[usize::from(object)],
             object,
-            binary,
-            used,
             out,
-            part: String::new(),
         })
     }
     pub(crate) fn add(&mut self, args: &[Value], b: &Bindings<'_>) -> Result<()> {
-        self.part.clear();
-        if self.out.len() > 1 + if self.binary { JSONB_MAGIC.len() } else { 0 } {
-            self.part.push(',');
-        }
-        if self.object {
-            match &args[0] {
+        use std::borrow::Cow;
+        let label = if self.object {
+            Some(match &args[0] {
                 Value::Null => return Ok(()),
-                Value::Text(key) => write_string(key, &mut self.part),
-                Value::Blob(bytes) => write_string(
+                Value::Text(key) => Cow::Borrowed(key.as_str()),
+                Value::Blob(bytes) => Cow::Borrowed(
                     std::str::from_utf8(bytes)
                         .map_err(|_| Error::new("invalid UTF-8 in JSON label"))?,
-                    &mut self.part,
                 ),
-                other => write_string(&other.to_text(), &mut self.part),
-            }
-            self.part.push(':');
-        }
-        let item = nested_value(self.expr, args[usize::from(self.object)].clone())?;
-        write_compact(&item, &mut self.part);
-        b.execution_limits()
-            .charge_bytes(&mut self.used, self.part.len(), "JSON aggregate")?;
-        self.out.push_str(&self.part);
-        Ok(())
-    }
-    fn close(mut out: String, object: bool, binary: bool) -> Value {
-        out.push(if object { '}' } else { ']' });
-        if binary {
-            Value::Blob(out.into_bytes())
+                other => Cow::Owned(other.to_text()),
+            })
         } else {
-            Value::Text(out)
-        }
+            None
+        };
+        let item = nested_value(self.expr, args[usize::from(self.object)].clone())?;
+        let size = self.out.push(label.as_deref(), &item)?;
+        b.execution_limits()
+            .charge_bytes(&mut 0, size, "JSON aggregate")
     }
     pub(crate) fn value(&self) -> Value {
-        Self::close(self.out.clone(), self.object, self.binary)
+        self.out.clone().close(self.object)
     }
     pub(crate) fn finish(self) -> Value {
-        Self::close(self.out, self.object, self.binary)
+        self.out.close(self.object)
+    }
+}
+
+impl GroupBuffer {
+    fn new(object: bool, binary: bool) -> Self {
+        if binary {
+            GroupBuffer::Binary(vec![0])
+        } else {
+            GroupBuffer::Text(String::from(if object { '{' } else { '[' }))
+        }
+    }
+    fn push(&mut self, label: Option<&str>, item: &Json) -> Result<usize> {
+        check_depth(item, 1)?;
+        let size = match self {
+            GroupBuffer::Text(out) => {
+                if out.len() > 1 {
+                    out.push(',');
+                }
+                if let Some(key) = label {
+                    write_string(key, out);
+                    out.push(':');
+                }
+                write_compact(item, out);
+                out.len().saturating_add(1)
+            }
+            GroupBuffer::Binary(out) => {
+                if let Some(key) = label {
+                    binary::put_text(out, key);
+                }
+                binary::write(out, item);
+                let payload = out.len() - 1;
+                payload.saturating_add(binary::header_len(payload))
+            }
+        };
+        Ok(size)
+    }
+    fn close(self, object: bool) -> Value {
+        match self {
+            GroupBuffer::Text(mut out) => {
+                out.push(if object { '}' } else { ']' });
+                Value::Text(out)
+            }
+            GroupBuffer::Binary(mut out) => {
+                binary::close(&mut out, 0, object);
+                Value::Blob(out)
+            }
+        }
     }
 }

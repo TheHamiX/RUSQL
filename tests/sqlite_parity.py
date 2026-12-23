@@ -6,6 +6,7 @@ import argparse
 import csv
 import io
 import itertools
+import json
 import math
 import pathlib
 import random
@@ -93,11 +94,56 @@ def verify(binary, path, sqlite, statements):
     print(f"SQLite {sqlite3.sqlite_version}, {len(statements)} queries, {cursor} rows matched")
 
 
+def binary_json(binary, path, sqlite, rng):
+    if sqlite3.sqlite_version_info < (3, 45, 0):
+        print("SQLite predates JSONB, skipping binary interchange")
+        return
+    # Exercise both sides as the producer. Different header widths, escaping
+    # and spellings of the same number can all be valid encodings.
+    values = [None, True, False, -2147483648, 2**63 - 1, -(2**63), 2**64 + 1,
+              9.5e-128, -1.25, "\n\t\"\\", "a\x00b", "تهران 🌊", [], {},
+              {"a.b": [1, True, {}, {"📦": "😊"}], "a'\"b": -1}]
+    for size in (0, 1, 10, 11, 12, 13, 254, 255, 256, 257, 65535, 65536):
+        values.append("z" * size)
+    for _ in range(64):
+        values.append([rng.choice(values[:15]), {"x": rng.choice(values[:15])},
+                       rng.randrange(-(2**63), 2**63)])
+    cases = []
+    for i, value in enumerate(values):
+        text = json.dumps(value, ensure_ascii=i % 2 == 0).replace("'", "''")
+        cases.append((f"jsonb('{text}')", "", value))
+    for expr, source in [
+        ("jsonb_group_array(json_array(g,v))", " FROM t"),
+        ("jsonb_group_object(id,jsonb_array(k,v))", " FROM t"),
+        ("jsonb_set('{\"a\":[1,2]}','$.a[#]',jsonb_object('b',4))", ""),
+        ("jsonb_extract(jsonb('[1,[true,null]]'),'$[1]')", ""),
+    ]:
+        expected = sqlite.execute(f"SELECT json({expr}){source}").fetchone()[0]
+        cases.append((expr, source, json.loads(expected)))
+    send, receive = [], []
+    for expr, source, _ in cases:
+        encoded = sqlite.execute(f"SELECT {expr}{source}").fetchone()[0]
+        receive.append(f"SELECT json(x'{encoded.hex()}'),json_valid(x'{encoded.hex()}',8)")
+        send.append(f"SELECT hex({expr}){source}")
+    data = run(binary, path, ";\n".join(receive + send) + ";\n")
+    assert len(data) == 2 * len(cases)
+    for i, (_, _, expected) in enumerate(cases):
+        actual, valid = data[i]
+        if valid != "1" or json.loads(actual) != expected:
+            raise AssertionError(f"SQLite to RUSQL JSONB case {i}: {actual[:120]!r}")
+        blob = bytes.fromhex(data[len(cases) + i][0])
+        actual, valid = sqlite.execute('SELECT json(?1),json_valid(?1,8)', (blob,)).fetchone()
+        if valid != 1 or json.loads(actual) != expected:
+            raise AssertionError(f"RUSQL to SQLite JSONB case {i}: {actual[:120]!r}")
+    print(f"SQLite {sqlite3.sqlite_version}, {len(cases)} JSONB values matched in both directions")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("binary", nargs="?", default="target/debug/rusql")
     parser.add_argument("--seed", type=int, default=20261222)
     args = parser.parse_args()
+    csv.field_size_limit(1024 * 1024)
     rng = random.Random(args.seed)
     values = []
     for i in range(1, 42):
@@ -115,6 +161,7 @@ def main():
         run(args.binary, path, setup)
         verify(args.binary, path, sqlite, windows())
         verify(args.binary, path, sqlite, aggregates())
+        binary_json(args.binary, path, sqlite, rng)
     sqlite.close()
 
 

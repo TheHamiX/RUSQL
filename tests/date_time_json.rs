@@ -353,8 +353,9 @@ fn json_errors_nulls_and_empty_inputs_match_between_engines() {
         "SELECT json('not json')",
         "SELECT json_extract('{\"a\":1}','a')",
         "SELECT json_extract('{\"a\":1}','$.a[')",
-        "SELECT json_array(x'01')",
-        "SELECT json(x'01')",
+        // 0x01 is a valid SQLite JSONB true value.
+        "SELECT json_array(x'ff')",
+        "SELECT json(x'ff')",
         "SELECT json_object('a')",
         "SELECT json_set('{}','$.a')",
         "SELECT json_patch('{\"a\":1}','not json')",
@@ -506,6 +507,8 @@ fn aggregate_strings_obey_byte_limits_even_inside_scalars() {
         "SELECT length(group_concat('1234567')) FROM s",
         "SELECT length(json_group_array('1234567')) FROM s",
         "SELECT length(json_group_object('abcd',x)) FROM s",
+        "SELECT length(jsonb_group_array('1234567')) FROM s",
+        "SELECT length(jsonb_group_object('abcd',x)) FROM s",
     ] {
         assert!(
             memory
@@ -547,5 +550,169 @@ fn malformed_unicode_identifiers_remain_json_parse_errors() {
             [vec![i(0), Value::Boolean(true)]],
             "{bad}"
         );
+    }
+}
+
+#[test]
+fn sqlite_binary_json_interoperates_and_still_reads_legacy_envelopes() {
+    let dir = temp_dir("binary-json");
+    let disk = Database::open(dir.join("db")).unwrap();
+    let mut memory = MemoryDatabase::new();
+    for (text, hex) in [
+        ("null", "00"),
+        ("true", "01"),
+        ("false", "02"),
+        ("123", "33313233"),
+        ("-44", "332D3434"),
+        ("1.25", "45312E3235"),
+        (r#""Hello""#, "5748656C6C6F"),
+        ("[]", "0B"),
+        ("{}", "0C"),
+        (r#"{"a":1}"#, "4C17611331"),
+        (
+            r#"[true,false,null,123,1.25,"hello"]"#,
+            "CB120102003331323345312E32355768656C6C6F",
+        ),
+    ] {
+        let sql=format!("SELECT upper(hex(jsonb('{text}'))), json(x'{hex}'),json_valid(x'{hex}',8),json_error_position(x'{hex}')");
+        let expected = vec![vec![t(hex), t(text), i(1), i(0)]];
+        assert_eq!(mem_rows(&mut memory, &sql), expected, "{sql}");
+        assert_eq!(disk_rows(&disk, &sql), expected, "{sql}");
+    }
+    for (hex,expected) in [
+        ("EB000000021331","[1]"),("FB00000000000000021331","[1]"),
+        ("CC3E3773747248615C746287756E71756F746564343078461768262E3517673631322E6773696E676C653961226237657363495C783631376172794B13311332",r#"{"str":"a\tb","unquoted":15,"h":0.5,"g":12.0,"single":"a\"b","esc":"a","ary":[1,2]}"#),
+        ("CC211771C80E5C2248695C225C6E5C753033613347646565709B8C376162633778797A",r#"{"q":"\"Hi\"\nΣ","deep":[{"abc":"xyz"}]}"#),
+        ("3A0A225C",r#""\n\"\\""#),
+        ("24525553514c2d4a534f4e422d31245b315d","[1]"),
+    ] {
+        let sql=format!("SELECT json(x'{hex}'), json_valid(x'{hex}',8), json(jsonb(x'{hex}'))");
+        let expected=vec![vec![t(expected),i(1),t(expected)]];
+        assert_eq!(mem_rows(&mut memory,&sql),expected,"{hex}");
+        assert_eq!(disk_rows(&disk,&sql),expected,"{hex}");
+    }
+    for hex in [
+        "",
+        "1C00",
+        "3B1301FF",
+        "1378",
+        "CC00FF",
+        "2C1761",
+        "3C000102",
+        "FF",
+        "0D",
+        "FBFFFFFFFFFFFFFFFF",
+        "7B0000",
+        "1780",
+        "CB0201",
+    ] {
+        let sql = format!("SELECT json_valid(x'{hex}',8), json_error_position(x'{hex}')>0");
+        assert_eq!(
+            disk_rows(&disk, &sql),
+            [vec![i(0), Value::Boolean(true)]],
+            "{hex}"
+        );
+        assert!(
+            disk.query(&format!("SELECT json(x'{hex}')")).is_err(),
+            "{hex}"
+        );
+    }
+    assert_eq!(disk_rows(&disk,"SELECT json_valid(x'1C00',4),json_valid(x'1C00',8), json_error_position(x'1C00'), json_array(x'01'), json(jsonb_set(x'4C17611331','$.a',jsonb('[1,2]')))"),[vec![i(1),i(0),i(2),t("[true]"),t(r#"{"a":[1,2]}"#)]]);
+    drop(disk);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn jsonb_keeps_numeric_tokens_until_sql_extraction() {
+    let mut mem = MemoryDatabase::new();
+    for (input, expected) in [
+        (
+            "[18446744073709551617,-0,-9223372036854775809,1.234567890123456789,9e999]",
+            "[18446744073709551617,-0,-9223372036854775809,1.234567890123456789,9e999]",
+        ),
+        (
+            "[1.e3,.5,+.2,-.3,-0x8000000000000000,0xffffffffffffffff,Inf,-Infinity]",
+            "[1.0e3,0.5,0.2,-0.3,-9223372036854775808,18446744073709551615,9e999,-9e999]",
+        ),
+    ] {
+        let sql =
+            format!("SELECT json('{input}'),json(jsonb('{input}')),json_valid(jsonb('{input}'),8)");
+        assert_eq!(
+            mem_rows(&mut mem, &sql),
+            [vec![t(expected), t(expected), i(1)]]
+        );
+    }
+    assert_eq!(mem_rows(&mut mem,"SELECT json_type(jsonb('18446744073709551617')),jsonb_extract(jsonb('1.2500000'),'$'),json_valid('9e999'),json_valid('-.',2),json_valid('01',2),json_valid(x'362B2E31',8),json_valid(x'36496E66',8),json_valid(x'152E',8)"),[vec![t("integer"),Value::Real(1.25),i(1),i(0),i(0),i(0),i(0),i(0)]]);
+}
+
+#[test]
+fn json_depth_bound_applies_to_empty_containers_text_binary_and_paths() {
+    let mut db = MemoryDatabase::new();
+    for (open, close, step) in [("[", "]", "[0]"), (r#"{"k":"#, "}", ".k")] {
+        let at_limit = format!("{}0{}", open.repeat(1000), close.repeat(1000));
+        let path = format!("{}{}", "$", step.repeat(1000));
+        let sql=format!("SELECT json_valid('{at_limit}'),json_valid(jsonb('{at_limit}'),8),json_extract(jsonb('{at_limit}'),'{path}')");
+        assert_eq!(mem_rows(&mut db, &sql), [vec![i(1), i(1), i(0)]]);
+        let sql=format!("SELECT json_extract(json_set('{at_limit}','{path}',5),'{path}'),json_valid(json_remove('{at_limit}','{path}'))");
+        assert_eq!(mem_rows(&mut db, &sql), [vec![i(5), i(1)]]);
+        for middle in ["[]", "{}", "1"] {
+            let invalid = format!("{}{}{}", open.repeat(1001), middle, close.repeat(1001));
+            let sql = format!("SELECT json_valid('{invalid}'),json_valid('{invalid}',2)");
+            assert_eq!(mem_rows(&mut db, &sql), [vec![i(0), i(0)]]);
+        }
+        let sql = format!("SELECT json_set('{{}}','{path}{step}',5)");
+        assert!(db.execute_sql(&sql).is_err());
+    }
+    let empty = format!("{}{}", "[".repeat(1001), "]".repeat(1001));
+    assert_eq!(
+        mem_rows(&mut db, &format!("SELECT json_valid('{empty}')")),
+        [vec![i(0)]]
+    );
+}
+
+#[test]
+fn json_edits_never_create_partial_paths_or_replace_json_null_ancestors() {
+    let mut db = MemoryDatabase::new();
+    for (input, path, expected) in [
+        ("{}", "$.a[5]", "{}"),
+        ("{}", "$.a[#-1]", "{}"),
+        ("null", "$.a", "null"),
+        ("[null]", "$[0].a", "[null]"),
+        ("[]", "$[0][2]", "[]"),
+        ("[]", "$[#-0]", "[1]"),
+        ("{}", "$.a[#]", r#"{"a":[1]}"#),
+        ("{}", "$.a[0].b", r#"{"a":[{"b":1}]}"#),
+    ] {
+        let sql = format!("SELECT json_set('{input}','{path}',1),json(jsonb_insert('{input}','{path}',1)),json_replace('{input}','{path}',1)");
+        assert_eq!(
+            mem_rows(&mut db, &sql),
+            [vec![t(expected), t(expected), t(input)]],
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn deep_json_round_trip_patch_and_extraction() {
+    let mut db = MemoryDatabase::new();
+    let doc = format!("{}0{}", r#"{"k":"#.repeat(1000), "}".repeat(1000));
+    for expression in [
+        format!("json_extract('{doc}','$')"),
+        format!("json(jsonb_extract('{doc}','$'))"),
+        format!("json_patch('{doc}','{doc}')"),
+        format!("json_patch('{{}}','{doc}')"),
+    ] {
+        assert_eq!(
+            mem_rows(&mut db, &format!("SELECT {expression}")),
+            [vec![t(&doc)]]
+        );
+    }
+    for sql in [
+        format!("SELECT json_set('{{}}','$.nested',json('{doc}'))"),
+        format!("SELECT jsonb_array(json('{doc}'))"),
+        format!("SELECT jsonb_extract('{doc}','$','$.k')"),
+        format!("SELECT json_group_array(json('{doc}'))"),
+    ] {
+        assert!(db.execute_sql(&sql).is_err(), "{}", &sql[..35]);
     }
 }

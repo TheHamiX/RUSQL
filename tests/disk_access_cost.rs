@@ -30,10 +30,6 @@ fn point_and_short_range_probes_do_not_walk_unrelated_indexes() {
     assert_eq!(observed.commit_seq(), snapshot.commit_seq());
     let repeated_reads = visits();
     drop(observed);
-    db.set_metadata("version", vec![7]).unwrap();
-    assert_eq!(snapshot.metadata("version"), None);
-    assert_eq!(peer.metadata("version").unwrap(), Some(vec![7]));
-    drop(peer);
     let lookup = || {
         reset_cache_counters();
         let row = snapshot
@@ -51,6 +47,13 @@ fn point_and_short_range_probes_do_not_walk_unrelated_indexes() {
         initial > repeated,
         "layout probes should be shared per generation, got {initial} then {repeated}"
     );
+    // Starting a writer also checks the layout, so measure the cold lookup
+    // before changing metadata. The pinned generation must stay hot.
+    db.set_metadata("version", vec![7]).unwrap();
+    assert_eq!(snapshot.metadata("version"), None);
+    assert_eq!(peer.metadata("version").unwrap(), Some(vec![7]));
+    drop(peer);
+    assert_eq!(lookup(), repeated);
     let mut costs = Vec::new();
     for (sql, value) in [
         ("SELECT n FROM t WHERE k=1", 2),

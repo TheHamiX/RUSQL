@@ -9,8 +9,13 @@ impl Snapshot {
         let state = &self.state;
         let catalog = &state.catalog;
         let marker = self.pages.get(&layout_marker()).map_err(sql_error)?;
-        if !matches!(marker.as_deref(), None | Some(b"2" | b"3")) {
+        if !matches!(marker.as_deref(), None | Some(b"2" | b"3" | INDEX_LAYOUT)) {
             return Err(sql_error("unknown disk index layout marker"));
+        }
+        if !quick && marker.as_deref() != Some(INDEX_LAYOUT) && json_dependent_schema(catalog) {
+            return Err(sql_error(
+                "legacy JSON expressions require a disk index upgrade on the first write",
+            ));
         }
         let mut tables = BTreeMap::new();
         for (name, table) in &catalog.tables {

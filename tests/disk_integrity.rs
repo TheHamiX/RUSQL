@@ -122,3 +122,71 @@ fn inspection_is_read_only_uses_the_requesting_snapshot_and_respects_limits() {
         assert!(check(&db, name).unwrap_err().contains("work limit"));
     }
 }
+
+#[test]
+fn jsonb_expression_index_uses_scans_until_transactional_upgrade() {
+    let temp = Scratch::new();
+    {
+        let mut db = Database::open(&temp.0).unwrap();
+        db.execute_atomic("CREATE TABLE docs(body TEXT); INSERT INTO docs VALUES('[1]'); CREATE UNIQUE INDEX binary_doc ON docs(jsonb(body))").unwrap();
+    }
+    // Recreate an actual layout-3 index entry, not just the marker.
+    let old = Value::Blob(b"$RUSQL-JSONB-1$[1]".to_vec());
+    let new = Value::Blob(vec![0x2b, 0x13, b'1']);
+    {
+        let mut store = DiskStore::open(&temp.0, PagerOptions::default()).unwrap();
+        let mut tx = store.begin().unwrap();
+        let mut key = tx
+            .scan(Some(vec![Value::Integer(2)]), Some(vec![Value::Integer(3)]))
+            .map(|r| r.unwrap().0)
+            .find(|key| key[3] == new)
+            .unwrap();
+        tx.remove(key.clone()).unwrap();
+        key[3] = old;
+        tx.put(key, vec![]).unwrap();
+        tx.put(vec![Value::Integer(3)], b"3".to_vec()).unwrap();
+        store.commit(tx).unwrap();
+    }
+    let sql = "SELECT body FROM docs WHERE jsonb(body) = jsonb('[1]')";
+    let mut db = Database::open(&temp.0).unwrap();
+    assert_eq!(db.query(sql).unwrap().count(), 1);
+    assert!(check(&db, "quick_check").is_ok());
+    let error = check(&db, "integrity_check").unwrap_err();
+    assert!(error.contains("upgrade"), "{error}");
+    db.begin().unwrap();
+    db.execute_batch("INSERT INTO docs VALUES('[2]')").unwrap();
+    assert!(check(&db, "integrity_check").is_ok());
+    db.rollback().unwrap();
+    assert_eq!(db.query(sql).unwrap().count(), 1);
+    assert!(check(&db, "integrity_check")
+        .unwrap_err()
+        .contains("upgrade"));
+    assert!(db
+        .execute_batch("INSERT INTO docs VALUES('[ 1 ]')")
+        .is_err());
+    db.execute_batch("INSERT INTO docs VALUES('[2]')").unwrap();
+    drop(db);
+    let db = Database::open(&temp.0).unwrap();
+    assert_eq!(db.query(sql).unwrap().count(), 1);
+    assert!(check(&db, "integrity_check").is_ok());
+}
+
+#[test]
+fn unknown_index_layout_is_never_rewritten() {
+    let temp = Scratch::new();
+    alter(&temp.0, 3, |tx, key| tx.put(key, b"99".to_vec()).unwrap());
+    let mut db = Database::open(&temp.0).unwrap();
+    let before = db.snapshot().unwrap().commit_seq();
+    assert!(db.execute_sql("INSERT INTO t VALUES(6,'test')").is_err());
+    assert!(db
+        .bulk_insert(
+            "t",
+            &[],
+            [Ok(vec![Value::Integer(7), Value::Text("another".into())])]
+        )
+        .is_err());
+    assert_eq!(db.snapshot().unwrap().commit_seq(), before);
+    assert!(check(&db, "integrity_check")
+        .unwrap_err()
+        .contains("unknown"));
+}

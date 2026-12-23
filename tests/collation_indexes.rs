@@ -648,7 +648,7 @@ fn disk_collated_expression_partial_indexes_persist_and_migrate_layout() {
         assert!(schema.contains("lower(\"name\")"), "{schema}");
     }
     // Simulate an older ordered-layout file: layout marker "2" remains
-    // readable through scans and is upgraded to "3" on the first write.
+    // readable through scans and is upgraded to "4" on the first write.
     {
         let mut store = DiskStore::open(&path, options.pager_options).unwrap();
         let mut tx = store.begin().unwrap();
@@ -679,7 +679,7 @@ fn disk_collated_expression_partial_indexes_persist_and_migrate_layout() {
         let store = DiskStore::open(&path, options.pager_options).unwrap();
         assert_eq!(
             store.snapshot().get(&[Value::Integer(3)]).unwrap().unwrap(),
-            b"3"
+            b"4"
         );
     }
     {
