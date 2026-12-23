@@ -596,7 +596,10 @@ fn root_record_invariants_are_named() {
     // A nonzero journal frontier with no committed root.
     let scratch = Scratch::new("root-frontier");
     let wal = wal_with(ID, 3, &[]);
-    write_family(scratch.path(), &[("", &wal), (".pages", &page_file(ID, &[]))]);
+    write_family(
+        scratch.path(),
+        &[("", &wal), (".pages", &page_file(ID, &[]))],
+    );
     let report = gather(scratch.path());
     assert_named(&report, "root.frontier");
 }
@@ -676,10 +679,7 @@ fn page_file_and_page_invariants_are_named() {
     // Child page is not older than its parent.
     let scratch = synthetic(
         "page-order",
-        &[
-            leaf_page(&[(1, 0, 0, true)]),
-            branch_page(&[(1, 2)]),
-        ],
+        &[leaf_page(&[(1, 0, 0, true)]), branch_page(&[(1, 2)])],
         2,
     );
     assert_named(&gather(scratch.path()), "page.order");
@@ -820,9 +820,12 @@ fn a_poisoned_store_reports_live_and_owner_invariants_until_reopen() {
     assert_named(&report, "owner.poisoned");
     assert_named(&report, "root.live");
     assert!(
-        !report.violated().iter().any(|name| name.starts_with("page.")
-            || name.starts_with("wal.")
-            || name.starts_with("manifest.")),
+        !report
+            .violated()
+            .iter()
+            .any(|name| name.starts_with("page.")
+                || name.starts_with("wal.")
+                || name.starts_with("manifest.")),
         "{}",
         report.render()
     );
