@@ -173,7 +173,10 @@ domains.
 Only one preview is pending at once. Preview IDs expire after two minutes,
 checked at the next request. Disconnecting or dropping a session rolls back
 any uncommitted transaction. Previews can write private pages, even when
-discarded. Use the default read-only mode when files must stay untouched.
+discarded. Within a session the engine can reuse private pages after a
+rollback if no snapshot is still reading. File size may stay above the
+original size. Discard does not securely erase the staged values. Use the
+default read-only mode when files must stay untouched.
 Commit publishes the staged transaction without rerunning SQL, consumes the ID
 and returns `tx_id` and `commit_seq`. After `outcome_unknown` or loss of the
 commit response, reopen the database and reconcile its actual state before

@@ -793,3 +793,79 @@ fn small_values_stay_in_their_leaves_and_respect_load_limits() {
         "one header and eight immutable leaves, got {bytes} bytes"
     );
 }
+
+#[test]
+fn aborted_page_reuse_respects_pinned_views_and_other_writers() {
+    let temp = Temp::new();
+    let path = temp.file();
+    let mut store = DiskStore::create_new(&path, options()).unwrap();
+    let mut initial = store.begin().unwrap();
+    initial.put(key(1), vec![1; 9000]).unwrap();
+    store.commit(initial).unwrap();
+    store.checkpoint().unwrap();
+    let mut draft = store.begin().unwrap();
+    draft.put(key(1), vec![2; 9000]).unwrap();
+    let pinned = draft.snapshot();
+    drop(draft);
+    for value in 3..10 {
+        let mut scratch = store.begin().unwrap();
+        scratch.put(key(1), vec![value; 9000]).unwrap();
+        assert_eq!(scratch.get(&key(1)).unwrap(), Some(vec![value; 9000]));
+        assert_eq!(pinned.get(&key(1)).unwrap(), Some(vec![2; 9000]));
+        assert_eq!(store.snapshot().get(&key(1)).unwrap(), Some(vec![1; 9000]));
+    }
+    drop(pinned);
+    let mut winner = store.begin().unwrap();
+    winner.put(key(1), vec![11; 9000]).unwrap();
+    let mut length = 0;
+    for value in 12..35 {
+        let mut draft = store.begin().unwrap();
+        let sp = draft.savepoint();
+        draft.put(key(1), vec![value; 9000]).unwrap();
+        draft.restore(&sp).unwrap();
+        draft.put(key(2), vec![value; 9000]).unwrap();
+        drop(draft);
+        assert_eq!(winner.get(&key(1)).unwrap(), Some(vec![11; 9000]));
+        let bytes = std::fs::metadata(sidecar(&path, ".pages")).unwrap().len();
+        if length == 0 {
+            length = bytes;
+        }
+        assert_eq!(bytes, length, "discarded pages were not reused");
+    }
+    store.commit(winner).unwrap();
+    // Pages visible after commit must stay off the rollback free list.
+    let mut second = store.begin().unwrap();
+    second.put(key(2), vec![99; 9000]).unwrap();
+    assert_eq!(store.snapshot().get(&key(1)).unwrap(), Some(vec![11; 9000]));
+    store.commit(second).unwrap();
+    drop(store);
+    let store = DiskStore::open(&path, options()).unwrap();
+    let snapshot = store.snapshot();
+    assert_eq!(snapshot.get(&key(1)).unwrap(), Some(vec![11; 9000]));
+    assert_eq!(snapshot.get(&key(2)).unwrap(), Some(vec![99; 9000]));
+}
+
+#[test]
+fn another_write_transaction_keeps_its_original_read_root_until_drop() {
+    let temp = Temp::new();
+    let mut store = DiskStore::create_new(&temp.file(), options()).unwrap();
+    let mut initial = store.begin().unwrap();
+    initial.put(key(1), vec![1; 9000]).unwrap();
+    store.commit(initial).unwrap();
+    let mut old = store.begin().unwrap();
+    let old_point = old.savepoint();
+    old.put(key(2), vec![2; 9000]).unwrap();
+    for n in 3..8 {
+        let mut current = store.begin().unwrap();
+        current.put(key(1), vec![n; 9000]).unwrap();
+        store.commit(current).unwrap();
+    }
+    assert_eq!(old.get(&key(1)).unwrap(), Some(vec![1; 9000]));
+    old.restore(&old_point).unwrap();
+    assert_eq!(old.get(&key(1)).unwrap(), Some(vec![1; 9000]));
+    assert_eq!(
+        store.commit(old).unwrap_err().kind,
+        StorageErrorKind::NotCommitted
+    );
+    assert_eq!(store.snapshot().get(&key(1)).unwrap(), Some(vec![7; 9000]));
+}

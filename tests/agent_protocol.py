@@ -290,6 +290,30 @@ class AgentTest(unittest.TestCase):
         b = self.server()
         self.assertEqual(b.result("query", sql=q)["rows"], reviewed["rows"])
 
+    def test_discarded_previews_reuse_private_pages(self):
+        a = self.server("--allow-write", "--table", "tasks", "--max-changes", "30")
+        path = Path(str(self.db) + ".pages")
+        before = a.result("query", sql="SELECT count(*) FROM tasks")
+        sizes = [path.stat().st_size]
+        for i in range(24):
+            batch = [[n, 1, f"draft-{i}-{n}" + "x" * 4200] for n in range(10, 34)]
+            p = a.result(
+                "preview",
+                statements=[{"sql": "INSERT INTO tasks VALUES(?,?,?)", "many": batch}],
+            )
+            token = p["preview_id"]
+            self.assertEqual(
+                a.result(
+                    "query", sql="SELECT body FROM tasks WHERE id=10", preview_id=token
+                )["rows"],
+                [[batch[0][2]]],
+            )
+            a.result("discard", preview_id=token)
+            sizes.append(path.stat().st_size)
+        self.assertEqual(a.result("query", sql="SELECT count(*) FROM tasks"), before)
+        a.close()
+        self.assertLessEqual(sizes[-1] - sizes[0], 3 * (sizes[1] - sizes[0]), sizes)
+
     def test_guarded_failures_are_atomic(self):
         a = self.server("--allow-write", "--table", "tasks", "--max-changes", "2")
         q = "SELECT count(*) FROM tasks"

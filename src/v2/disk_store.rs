@@ -257,7 +257,7 @@ impl DiskStore {
         txn: DiskTxn,
         sequence: u64,
     ) -> StorageResult<CommitReceipt> {
-        let pages = txn
+        let mut pages = txn
             .pages
             .into_inner()
             .map_err(|_| error(StorageErrorKind::NotCommitted, "page writer poisoned"))?;

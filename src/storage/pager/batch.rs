@@ -46,7 +46,7 @@ impl PagerWrite {
         let mut batch = Batch {
             inner: &mut inner,
             root: self.current,
-            garbage: &mut self.garbage,
+            pages: &mut self.edits,
             edits: changes.into_iter().peekable(),
         };
         let result = batch.apply();
@@ -69,7 +69,7 @@ impl PagerWrite {
 struct Batch<'a> {
     inner: &'a mut Inner,
     root: PagerRoot,
-    garbage: &'a mut Vec<PageId>,
+    pages: &'a mut super::ShadowPages,
     edits: Pending,
 }
 impl Batch<'_> {
@@ -95,7 +95,7 @@ impl Batch<'_> {
         let node = if id == 0 {
             Node::Leaf(Vec::new())
         } else {
-            self.garbage.push(id);
+            self.pages.garbage.push(id);
             self.inner.node(id)?
         };
         match node {
@@ -121,9 +121,13 @@ impl Batch<'_> {
                         merged.push(old.next().unwrap());
                     }
                     if old.peek().is_some_and(|(k, _)| k == &key) {
-                        free_value_chain(self.inner, &old.next().unwrap().1, self.garbage)?;
+                        free_value_chain(
+                            self.inner,
+                            &old.next().unwrap().1,
+                            &mut self.pages.garbage,
+                        )?;
                     }
-                    merged.push((key, write_value(self.inner, bytes, self.root)?));
+                    merged.push((key, write_value(self.inner, bytes, self.root, self.pages)?));
                 }
                 merged.extend(old);
                 // A completely empty child retains one separator tombstone so
@@ -194,7 +198,7 @@ impl Batch<'_> {
                 min,
                 self.root.generation,
                 self.root.lsn,
-                true,
+                Some(self.pages),
             )?;
             children.push((entries[first].0.clone(), page));
             first = end;

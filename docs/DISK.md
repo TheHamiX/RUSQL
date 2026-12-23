@@ -74,7 +74,14 @@ outer statement's sequence.
 A failed implicit write releases its writer lease. Reopen the store after a
 pager I/O failure before attempting another write.
 `connect` shares the coordinator; `snapshot` pins an immutable disk root.
-One writer is admitted at a time while earlier snapshots remain readable.
+One SQL writer is admitted at a time while earlier snapshots remain readable.
+The lower-level `DiskStore` permits competing private transactions. They pin
+their original base pages, and only a transaction on the current root can
+commit. For a full rollback, the pager tracks up to 8,192 private page IDs
+per transaction for reuse within the same open store. Unpublished snapshots
+suppress this reuse. The pager clears the list before synchronizing pages
+for publication, so an unknown commit outcome cannot make those pages
+available for reuse. Rollback never truncates the file or erases data.
 Statement and atomic rollback restore private roots and schema frontiers.
 Metadata is bounded and transactional; snapshot metadata borrows its bounded
 schema snapshot. Column/table identities and live row IDs survive reopen.
