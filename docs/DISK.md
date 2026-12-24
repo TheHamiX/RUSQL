@@ -191,10 +191,20 @@ exclude free pages, unreachable generations and cross-table foreign keys.
 
 `Database::open_read_only(path)` returns an immutable `v2::Snapshot`.
 `Database::open_read_only_with_options(path, options)` also accepts query and
-execution budgets. Both use shared OS locks on the existing `.lock` and
-`.pages.lock` sidecars. Readers can coexist across processes. Close all readers
-before starting a writer. To serve readers alongside an existing writer in one
-process, share `db.snapshot()?` from that writer instead.
+execution budgets. Read snapshots can coexist across connections and processes,
+and can stay open while one writable connection commits and checkpoints. Each
+snapshot pins one committed root; a writer keeps later roots separate and skips
+in-place page reuse while any read snapshot holds the shared `.pages.lock`.
+Pages that would have been reused stay on disk until `vacuum`. Within one
+process, `db.snapshot()?` remains the cheap way to serve readers from a writer.
+
+A reader holds the shared `.pages.lock` for its snapshot lifetime and takes the
+shared `.gate.lock` only while scanning the checkpoint and journal at open, so
+it never sees a partial WAL frame or a half-rotated pair. The writer keeps the
+exclusive `.lock`; only one writer is admitted at a time. A database without
+`.gate.lock` (written by an older binary) keeps the legacy mode: a read-only
+open takes shared `.lock` and `.pages.lock` and therefore excludes writers.
+Read-only opens never create `.gate.lock` or any other file.
 
 A shared open reads the checkpoint and complete journal frames, skips a torn
 trailing frame or partial page and leaves the files as found. It never creates

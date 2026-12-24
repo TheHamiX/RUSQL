@@ -244,9 +244,11 @@ install this callback. Use `--preview-only` to disable commit entirely.
 
 ## Access and budgets
 
-By default the session holds shared locks on an existing database, including
-its lock files. It never creates, truncates or repairs database files. Multiple
-readers may coexist. Close them before opening a writer. For details see
+By default the session opens a read snapshot on an existing database with
+shared lock files. It never creates, truncates or repairs database files.
+Multiple readers may coexist, and on disk databases they can stay open while a
+writer commits and checkpoints. Older databases without `.gate.lock` fall back
+to excluding writers. For details see
 [shared read-only access](DISK.md#shared-read-only-access).
 
 - With neither `--table` nor `--write-table`, all tables and views in that

@@ -9,8 +9,8 @@ use crate::storage::{
         PagerWrite, RangeCursor,
     },
     wal::{
-        sidecar, CommitReceipt, DurableLog, Observer, OpenMode, StorageError, StorageErrorKind,
-        StorageResult,
+        reject_symlink, sidecar, CommitReceipt, DurableLog, Observer, OpenMode, StorageError,
+        StorageErrorKind, StorageResult,
     },
 };
 use crate::Value;
@@ -125,6 +125,31 @@ impl DiskStore {
         wal_observer: Option<Observer>,
         page_observer: Option<PagerObserver>,
     ) -> StorageResult<Self> {
+        let page_path = sidecar(path, ".pages");
+        let page_lock = sidecar(&page_path, ".lock");
+        let gate_path = sidecar(path, ".gate.lock");
+        // Disk databases created with a commit gate support read snapshots that
+        // coexist with a writer. Older databases without the gate keep the
+        // legacy shared-owner-lock read mode. A writer holds the exclusive
+        // journal lock before creating the gate, so the check has no unsafe race.
+        let effective = if mode == OpenMode::ReadOnly {
+            reject_symlink(&gate_path)?;
+            if gate_path.try_exists()? {
+                reject_symlink(&page_lock)?;
+                OpenMode::ReadOnlyCoexist
+            } else {
+                mode
+            }
+        } else {
+            mode
+        };
+        // Register reader presence before scanning the journal so a concurrent
+        // commit cannot reclaim pages the snapshot is about to pin.
+        let reader_presence = if effective == OpenMode::ReadOnlyCoexist {
+            Some(effective.lock(&page_lock)?)
+        } else {
+            None
+        };
         let mut latest: Option<PagerRoot> = None;
         let mut replay = |_tx, seq, _lsn, payload: &[u8]| {
             let root = decode(payload)?;
@@ -146,7 +171,7 @@ impl DiskStore {
             Ok(())
         };
         let (log, recovery) =
-            DurableLog::open_replay(path, RECORD_BYTES, mode, &mut replay, wal_observer)?;
+            DurableLog::open_replay(path, RECORD_BYTES, effective, &mut replay, wal_observer)?;
         let checkpoint = recovery
             .checkpoint
             .map(|bytes| {
@@ -169,8 +194,9 @@ impl DiskStore {
             }
         }
         let root = latest.or(checkpoint);
-        let page_path = sidecar(path, ".pages");
-        let mut pages = PagedMap::open_shadow(&page_path, options, mode, root, page_observer)?;
+        let mut pages = PagedMap::open_shadow(&page_path, options, effective, root, page_observer)?;
+        // The page map holds its own shared page lock for the snapshot lifetime.
+        drop(reader_presence);
         let root = root.unwrap_or(pages.root_descriptor()?);
         if let Some(checkpoint) = checkpoint {
             pages.validate_root_page(checkpoint)?;
@@ -185,7 +211,7 @@ impl DiskStore {
         // before replacing the page manifest. This only repins a root; no rows
         // or indexes are reconstructed at open.
         pages.snapshot_at(root)?;
-        if mode != OpenMode::ReadOnly {
+        if !effective.is_read_only() {
             pages.install_shadow(root)?;
         }
         Ok(Self {
@@ -360,6 +386,7 @@ impl DiskSnapshot {
             ".pages",
             ".pages.root",
             ".pages.lock",
+            ".gate.lock",
             ".migration-incomplete",
             ".journal",
         ] {

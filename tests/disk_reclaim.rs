@@ -149,7 +149,13 @@ fn reader_pinned_reuse_preserves_snapshots_and_reuses_after_release() {
         snapshot_rows(&clone, "SELECT id, v FROM r ORDER BY id"),
         old_rows
     );
-    assert!(Database::open(&path).is_err());
+    // A writer may open while the old snapshot is still alive; page reuse is
+    // skipped until the snapshot releases its shared page lock.
+    drop(Database::open(&path).unwrap());
+    assert_eq!(
+        snapshot_rows(&clone, "SELECT id, v FROM r ORDER BY id"),
+        old_rows
+    );
     drop(clone);
     let mut db = Database::open(&path).unwrap();
     assert_eq!(

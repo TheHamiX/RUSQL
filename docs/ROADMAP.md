@@ -83,6 +83,11 @@ SQLite JSONB interchange, and the local agent interface behind
 write previews and optional host approval before a commit).
 SQLite import now converts rowid and `WITHOUT ROWID` tables to native rows and preserves `user_version`.
 The disk CLI supports multiline interactive input and filtered schema and SQL dumps.
+Disk read snapshots now coexist with one live writer across connections and
+processes: snapshots hold a shared page lock, opens and commits serialize only
+through the short `.gate.lock` gate, and in-place page reuse is skipped while
+any snapshot is alive so pinned versions stay intact (legacy databases without
+the gate keep the shared-owner-lock read mode).
 See [DISK.md](DISK.md#file-compatibility-and-migration) before upgrading.
 
 Known SQLite gaps include native `WITHOUT ROWID` storage, hidden JSON table columns,

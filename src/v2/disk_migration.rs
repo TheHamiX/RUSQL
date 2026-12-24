@@ -97,6 +97,7 @@ fn fresh(path: &Path) -> Result<()> {
         ".pages",
         ".pages.root",
         ".pages.lock",
+        ".gate.lock",
         ".migration-incomplete",
     ] {
         if std::fs::symlink_metadata(side(path, suffix)).is_ok() {
@@ -123,9 +124,10 @@ fn normalize_leaf(path: &Path) -> Result<PathBuf> {
     Ok(parent.join(name))
 }
 fn reject_overlap(source: &Path, destination: &Path) -> Result<()> {
-    const SOURCE: [&str; 11] = [
+    const SOURCE: [&str; 12] = [
         "",
         ".lock",
+        ".gate.lock",
         ".checkpoint",
         ".journal",
         ".wal",
@@ -136,9 +138,10 @@ fn reject_overlap(source: &Path, destination: &Path) -> Result<()> {
         "-wal",
         "-journal",
     ];
-    const DESTINATION: [&str; 7] = [
+    const DESTINATION: [&str; 8] = [
         "",
         ".lock",
+        ".gate.lock",
         ".checkpoint",
         ".pages",
         ".pages.root",
