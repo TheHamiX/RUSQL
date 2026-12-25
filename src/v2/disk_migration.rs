@@ -1066,6 +1066,7 @@ fn migrate_with_hook(
         shared: Arc::new(Mutex::new(Shared {
             store,
             catalog_cache: None,
+            checked_references_at: None,
             writer: None,
             next_connection: 1,
         })),

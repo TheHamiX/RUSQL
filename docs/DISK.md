@@ -131,16 +131,29 @@ write buffer targets 1 MiB plus an individual large record. Single-row inserts
 of literals or bound values can share a private batch inside transactions,
 atomic scripts and SQL restores. The writer checks unique keys, partial and
 expression indexes, CHECK constraints and AUTOINCREMENT before acknowledging
-each row. For immediate foreign keys, the first write validates the transaction
-and later plain inserts check their own references using the current index
-and staged entries. Lossy keys still require full-value comparison. A rollback,
-a deferred write or a write with foreign keys disabled invalidates that earlier
-validation. Triggers, conflict clauses and RETURNING use the general statement
-path. A snapshot, read, savepoint, other DML or commit
-first makes staged rows visible to the writer. Rolling back a script or
-savepoint discards both staged entries and later pages. Peer connections
-keep reading the committed root. A failed physical flush requires rollback. Small internal relations stay in RAM up to the lesser
-of 128 KiB and the sort run budget, then switch to checksummed scratch files.
+each row. A snapshot, read, savepoint, other DML or commit first makes staged
+rows visible to the writer. Rolling back a script or savepoint discards both
+staged entries and later pages. Peer connections keep reading the committed
+root. A failed physical flush requires rollback.
+
+With immediate foreign keys and no triggers, attached databases or temporary
+objects, the first plain insert after opening a file checks existing child
+rows against parent keys and skips unrelated tables. A successful commit
+with enforcement enabled lets connections sharing the same database reuse
+that check for the exact commit sequence. Eligible single-row inserts then
+check only the new row's references against the index and staged entries.
+This also applies to autocommits and repeated agent previews. Lossy keys
+still require full-value comparison.
+
+Rolling back to a savepoint, deferring checks or writing with enforcement
+disabled invalidates the transaction's check. Deferred changes get a full
+check at the transaction or script boundary. Discarding a preview leaves the
+committed state unchanged. Reopening the file or committing with enforcement
+disabled clears the shared check. Triggers, conflict clauses and RETURNING
+use the general statement path.
+
+Small internal relations stay in RAM up to the lesser of 128 KiB and the
+sort run budget, then switch to checksummed scratch files.
 
 Schema changes retain index entries when the table ID, ordinal and index
 specification stay the same. Inserting or dropping a named index can shift

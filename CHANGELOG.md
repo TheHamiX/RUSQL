@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Reuse foreign key checks across connections, autocommits and agent previews on the same verified disk generation. Plain inserts skip unrelated tables on first use. Deferred changes still get a full check before commit.
+
 - Add `Session::open_reviewed` for host approval of the exact staged changes. Inspect scoped before and after snapshots and reject a commit across JSON lines and MCP. Include a runnable MCP host example.
 
 - Separate readable and writable tables for agent sessions with `--write-table` and limit mutations to plain inserts with `--insert-only`. Expose the grants in JSON and MCP schema results.
