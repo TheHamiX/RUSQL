@@ -2,21 +2,25 @@
 
 ## Storage wave: MVCC, concurrent writers and crash recovery (2026-12-24)
 
-Implementation was written in the in-app workspace; the combined tree has not
-yet been compiled or executed on this device, and no CI run is recorded for
-this tree yet. Pending checks on the exact resulting tree:
+The storage wave is integrated on the `storage-wave` branch together with the
+read-snapshot coexistence work from `main` (`.gate.lock` commit gate and shared
+`.pages.lock` reader presence) and the shared verified-foreign-key generation
+cache from `TheHamiX/rusql-engine`. Coordinator integration fixed the combined
+tree's deferred-manifest call and column-id borrow, bounded gate waits to ten
+seconds, validated the gate as a regular non-hardlinked file, gave shared
+presence an explicit unlock and a pager-descriptor fallback, retried legacy
+read-only opens racing gate creation, advanced the version-GC watermark only
+after a successful prune, shared the MVC1 marker cache across snapshots of one
+generation, and reported transient statement pins in the oldest-pinned PRAGMA.
 
-```sh
-cargo fmt --all -- --check
-cargo clippy --all-targets -- -D warnings
-cargo test --test disk_mvcc --test disk_writers --test recovery_report \
-  --test torn_recovery --test wal_recovery --test storage_contract \
-  --test wal_crash --test fuzz_storage --test fuzz_stress
-cargo test --all-targets
-cargo test --release --all-targets
-cargo test --doc
-cargo +1.89.0 check --all-targets
-```
+GitHub Actions verified the branch tree: `cargo fmt --all -- --check`,
+`cargo clippy --all-targets -- -D warnings`, `cargo test --all-targets`,
+`cargo test --doc`, `cargo test --release --all-targets`, Rust 1.89
+`cargo check --all-targets`, the deterministic fuzz jobs and all four optional
+crates on Ubuntu, macOS and Windows. The debug suite and Clippy also ran
+through the temporary `wave-check` workflow, which is removed from the final
+branch tree. The branch is pushed for the user to review and merge; `main` was
+not rewritten.
 
 Added tests: `tests/disk_mvcc.rs` (versioned rows/indexes, long-lived
 snapshots, rollback/savepoints, checkpoint/reopen, pinned-sequence API/PRAGMA,

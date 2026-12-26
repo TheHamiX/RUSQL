@@ -5,13 +5,13 @@ tree at the same time. This file is the single coordination contract for that
 wave. It does not replace the ticket descriptions; it fixes boundaries,
 interfaces and reporting so the three changes compose.
 
-Wave status (updated 2026-12-24):
+Wave status (updated 2026-12-25):
 
 | Short name | Ticket | Status | Worker report |
 | --- | --- | --- | --- |
-| MVCC | 8b04dc45 | implemented; combined verification pending | [mvcc.md](mvcc.md) |
-| Writers | 6b0983ba | implemented; combined verification pending | [writers.md](writers.md) |
-| Recovery | e0c38995 | implemented; combined verification pending | [recovery.md](recovery.md) |
+| MVCC | 8b04dc45 | done — verified on `storage-wave` | [mvcc.md](mvcc.md) |
+| Writers | 6b0983ba | done — verified on `storage-wave` | [writers.md](writers.md) |
+| Recovery | e0c38995 | done — verified on `storage-wave` | [recovery.md](recovery.md) |
 
 Coordinator: this separate chat. It owns this file, `STATE.md`, the shared
 canonical docs and the final combined verification. Workers propose shared-doc
@@ -60,11 +60,15 @@ All three implementations and worker reports are in the shared working tree:
   single-writer lease are unchanged. `StorageErrorKind::Conflict` maps to
   `v2::ErrorKind::RetryConflict`; `PRAGMA oldest_pinned_commit_seq` and
   `PRAGMA active_writers` are separate read-only rows.
-- Verification status: combined compile, tests, Clippy and rustfmt have **not**
-  been run on this device (no shell/compiler); CI or a host must run the
-  commands listed in `docs/VALIDATION.md` on the exact combined tree before any
-  green claim. All changes remain uncommitted in the working tree; no branch,
-  commit or push was made.
+- Verification status: the combined tree was verified on branch
+  `storage-wave` in GitHub Actions (fmt, denied-warning Clippy, debug and
+  release tests, doc tests, Rust 1.89, deterministic fuzz seeds and optional
+  crates across Ubuntu, macOS and Windows) after merging `origin/main`
+  (read-snapshot coexistence) and `origin/TheHamiX/rusql-engine` (verified
+  foreign-key cache) and applying the coordinator review fixes. The temporary
+  `wave-check` workflow was removed from the final branch tree. All changes
+  are committed and pushed on the `storage-wave` branch for the user to review
+  and merge; local `main` was not modified.
 
 ## Working-tree rules
 
