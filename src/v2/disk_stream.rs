@@ -33,6 +33,7 @@ pub(super) fn simple(
     plan: &crate::exec::SelectPlan<'_>,
     b: &Bindings<'_>,
     prefix: Option<usize>,
+    covering: Option<&crate::v2::plan::CoveringChoice>,
 ) -> Result<Option<Relation>> {
     let Some(from) = &select.from else {
         return Ok(None);
@@ -52,9 +53,13 @@ pub(super) fn simple(
         if prefix.is_none() && select.limit.is_none() {
             return Ok(None);
         }
-        let Some((_, rows)) = context.primary_page(select, plan, b)? else {
+        let Some((page, rows)) = context.primary_page(select, plan, b)? else {
             return Ok(None);
         };
+        let partial = covering.is_some_and(|choice| choice.index.where_clause.is_some());
+        if covering.is_some() && (!page.key_only || partial) {
+            return Ok(None);
+        }
         Some(rows)
     };
     let table = context.source_table(&from.name, from.arguments.as_deref())?;
@@ -115,7 +120,7 @@ pub(super) fn simple(
     let mut filter_error = None;
     let candidates = match ordered {
         Some(rows) => rows,
-        None => base_candidates(context, select, from, &label, b)?,
+        None => base_candidates(context, select, from, &label, b, covering)?,
     };
     for (index, row) in candidates.enumerate() {
         b.step(2)?;

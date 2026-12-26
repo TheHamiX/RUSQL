@@ -326,6 +326,7 @@ fn manifest_failure_after_wal_success_keeps_receipt_and_live_state() {
             .unwrap();
         let receipt = store.commit(tx).unwrap();
         assert_eq!(receipt.commit_seq, 1);
+        store.checkpoint().unwrap();
         assert!(store.is_poisoned());
         assert!(store.manifest_error().is_some());
         assert!(store.begin().is_err());
@@ -401,6 +402,9 @@ fn disk_store_crash_driver() {
     tx.put(key(1), b"new-one".to_vec()).unwrap();
     tx.put(key(2), b"new-two".to_vec()).unwrap();
     store.commit(tx).unwrap();
+    if std::env::var("RUSQL_DISK_STORE_CRASH_STAGE").as_deref() == Ok("manifest") {
+        store.checkpoint().unwrap();
+    }
     panic!("crash stage was not reached");
 }
 
@@ -710,6 +714,7 @@ fn manifest_swap_faults_preserve_wal_receipt_and_repin_on_reopen() {
         tx.put(key(1), b"new".to_vec()).unwrap();
         let receipt = store.commit(tx).unwrap();
         assert_eq!(receipt.commit_seq, 2, "{boundary:?}");
+        store.checkpoint().unwrap();
         assert!(store.is_poisoned(), "{boundary:?}");
         assert!(store.manifest_error().is_some(), "{boundary:?}");
         assert!(store.begin().is_err(), "{boundary:?}");

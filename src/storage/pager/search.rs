@@ -183,6 +183,67 @@ impl Flat {
     }
 }
 impl ReadNode {
+    /// Heap payload owned by this decoded node, excluding the enclosing
+    /// `Arc<ReadNode>` allocation. Vector capacities and inline byte buffers
+    /// are counted at their real allocation sizes.
+    pub(super) fn heap_bytes(&self) -> usize {
+        fn value_payload(value: &Value) -> usize {
+            match value {
+                Value::Text(text) => text.capacity(),
+                Value::Blob(bytes) => bytes.capacity(),
+                _ => 0,
+            }
+        }
+        fn key_bytes(key: &Key) -> usize {
+            key.capacity()
+                .saturating_mul(std::mem::size_of::<Value>())
+                .saturating_add(
+                    key.iter()
+                        .fold(0usize, |n, value| n.saturating_add(value_payload(value))),
+                )
+        }
+        fn inline_bytes(value: &ValueRef) -> usize {
+            value.inline.as_ref().map_or(0, |bytes| {
+                bytes
+                    .len()
+                    .saturating_add(2 * std::mem::size_of::<usize>())
+            })
+        }
+        match self {
+            Self::Full(Node::Leaf(entries)) => entries
+                .capacity()
+                .saturating_mul(std::mem::size_of::<(Key, ValueRef)>())
+                .saturating_add(entries.iter().fold(0usize, |n, (key, value)| {
+                    n.saturating_add(key_bytes(key))
+                        .saturating_add(inline_bytes(value))
+                })),
+            Self::Full(Node::Branch(entries)) => entries
+                .capacity()
+                .saturating_mul(std::mem::size_of::<(Key, PageId)>())
+                .saturating_add(entries.iter().fold(0usize, |n, (key, _)| {
+                    n.saturating_add(key_bytes(key))
+                })),
+            Self::Flat(page) => key_bytes(&page.prefix)
+                .saturating_add(
+                    page.suffix
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<(i64, u64)>()),
+                )
+                .saturating_add(
+                    page.values
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<ValueRef>()),
+                )
+                .saturating_add(page.values.iter().fold(0usize, |n, value| {
+                    n.saturating_add(inline_bytes(value))
+                }))
+                .saturating_add(
+                    page.children
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<PageId>()),
+                ),
+        }
+    }
     pub(super) fn decode(id: PageId, kind: u8, data: &[u8]) -> StorageResult<Self> {
         Ok(match Flat::decode(id, kind, data)? {
             Some(page) => Self::Flat(page),

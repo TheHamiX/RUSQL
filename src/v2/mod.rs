@@ -2,6 +2,7 @@
 //! snapshots. `Database` and `Snapshot` use authoritative disk roots. The explicit
 //! `MemoryDatabase` and `MemorySnapshot` reference adapter uses resident catalogs.
 mod codec;
+mod disk_delta;
 pub mod disk;
 pub use disk::{Database, Snapshot};
 pub mod disk_query;
@@ -10,10 +11,12 @@ pub(crate) mod identity_tracking;
 mod ids;
 pub mod paged;
 pub(crate) mod plan;
+pub mod resources;
 pub mod spill;
 mod write_batch;
 
 pub use crate::storage::wal::CommitReceipt;
+pub use resources::{ResourceLimits, ResourceStats};
 use crate::storage::{wal::DurableLog, StorageError, StorageErrorKind};
 use crate::{
     ast::Statement,
@@ -70,7 +73,7 @@ impl Error {
             CommitOutcome::NotCommitted
         }
     }
-    fn transaction(mut self, id: u64) -> Self {
+    pub(crate) fn transaction(mut self, id: u64) -> Self {
         self.tx_id = Some(id);
         self
     }
@@ -83,7 +86,12 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {}
 impl From<crate::Error> for Error {
     fn from(e: crate::Error) -> Self {
-        Self::new(ErrorKind::Sql, e.message)
+        let kind = if resources::is_budget_error(&e.message) {
+            ErrorKind::ResourceLimit
+        } else {
+            ErrorKind::Sql
+        };
+        Self::new(kind, e.message)
     }
 }
 impl From<StorageError> for Error {
@@ -95,6 +103,7 @@ impl From<StorageError> for Error {
                 StorageErrorKind::Corruption => ErrorKind::Corruption,
                 StorageErrorKind::Busy => ErrorKind::Busy,
                 StorageErrorKind::Limit => ErrorKind::ResourceLimit,
+                StorageErrorKind::Conflict => ErrorKind::RetryConflict,
             },
             e.message,
         )
@@ -109,12 +118,17 @@ pub struct Options {
     pub execution_limits: crate::ExecutionLimits,
     pub cancellation: crate::CancellationToken,
     pub pager_options: crate::storage::pager::PagerOptions,
+    /// Explicit per-connection byte, spill and temp-directory budgets.
+    pub resource_limits: ResourceLimits,
     pub max_wal_payload_bytes: usize,
     pub max_metadata_bytes: usize,
     /// Conservative estimate of complete pinned catalog versions, not RSS.
     pub max_retained_bytes: usize,
     /// Old readers retain their view, but block admission of a new writer.
     pub max_snapshot_age: Duration,
+    /// Opt-in concurrent writers on the disk engine. Default false keeps the
+    /// single-writer lease and its Busy admission behavior.
+    pub multi_writer: bool,
 }
 impl Default for Options {
     fn default() -> Self {
@@ -128,10 +142,12 @@ impl Default for Options {
             execution_limits: crate::ExecutionLimits::default(),
             cancellation: crate::CancellationToken::new(),
             pager_options: crate::storage::pager::PagerOptions::default(),
+            resource_limits: ResourceLimits::default(),
             max_wal_payload_bytes: 64 * 1024 * 1024,
             max_metadata_bytes: 16 * 1024 * 1024,
             max_retained_bytes: 256 * 1024 * 1024,
             max_snapshot_age: Duration::from_secs(300),
+            multi_writer: false,
         }
     }
 }

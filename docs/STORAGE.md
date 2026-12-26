@@ -140,7 +140,8 @@ must coordinate access and recovery themselves.
 The primary disk engine's storage layer (`storage::wal` and `storage::pager`)
 is specified in [DISK.md](DISK.md). WAL frames and checkpoint descriptors are
 versioned and checksummed; recovery validates them before publication, treats
-only an incomplete final frame as a torn tail, rejects corrupt complete frames,
+only a torn final frame (incomplete, or ending at EOF with an invalid header,
+commit marker or checksum) as a torn tail, rejects corrupt non-final frames,
 duplicate or gapped commit sequences and corrupt/oversized checkpoints, and
 truncates the tail with a synced, repeatable recovery. A durable WAL root is
 authoritative over the redundant `.pages.root` manifest: a manifest failure
@@ -161,12 +162,19 @@ stay unchanged, and removes its temporary snapshot and sidecars on success,
 cancellation or error. See `tests/pager.rs` and `tests/disk_reclaim.rs`.
 
 Observer callbacks and injected I/O faults deterministically exercise every
-write, sync, rename and directory-sync publication boundary, short writes,
+write, sync, rename and directory-sync publication boundary, short/zero writes,
 disk-full failures, outcome-unknown retries, corrupt/duplicate/torn decoding and
 process kills at each recovery step, including repeated crashes during
-recovery. On Unix durability uses directory sync; Windows uses file flushes and
-NTFS metadata journaling. The whole-file legacy journal protocol below remains
-the resident catalog format and keeps its own repeated-recovery tests.
+recovery. Fault plans can simulate partial-sector (torn) writes, dropped and
+reordered fsyncs, and recovery-time process exits at every publication
+boundary; tests compare recovered state with a clean run and with
+`verify_storage`. `Database::recovery_report_file`, `Database::recovery_report`
+and `rusql DATABASE --recovery-report` provide a read-only account of replay
+frames, commit sequences, torn tails, page truncation and checkpoint frontier
+without taking owner locks. On Unix durability uses directory sync; Windows
+uses file flushes and NTFS metadata journaling. The whole-file legacy journal
+protocol below remains the resident catalog format and keeps its own
+repeated-recovery tests.
 
 ## Evidence and limits
 

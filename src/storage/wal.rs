@@ -27,6 +27,7 @@ pub enum StorageErrorKind {
     Busy,
     Limit,
     Io,
+    Conflict,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StorageError {
@@ -213,8 +214,8 @@ impl DurableLog {
         )
     }
     /// Replay records one at a time without retaining the log in memory. The
-    /// checkpoint remains bounded by `max_payload_bytes`; disk-root journals use
-    /// a constant-size descriptor for both it and every transaction record.
+    /// checkpoint remains bounded by `max_payload_bytes`; disk-root journals
+    /// also bound row-level delta frames by the same payload limit.
     pub(crate) fn open_replay(
         path: &Path,
         max_payload_bytes: usize,
@@ -298,16 +299,23 @@ impl DurableLog {
                 .saturating_mul(64)
                 .clamp(1024 * 1024, 256 * 1024 * 1024);
             while offset < length {
-                if length - offset < FRAME as u64 {
+                let remaining = length - offset;
+                if remaining < (FRAME + TRAILER) as u64 {
                     break;
                 }
                 let mut h = [0; FRAME];
                 file.read_exact(&mut h)?;
-                if &h[..4] != b"TXN2"
-                    || u32_at(&h, 4) != 1
-                    || u32_at(&h, 32) != checksum(&h[..32])
-                    || u32_at(&h, 36) != 0
-                {
+                if !valid_frame_header(&h) {
+                    // A torn final frame can carry a full-length header whose
+                    // fields no longer validate; drop it only when its declared
+                    // extent ends at EOF so corruption before the tail still
+                    // fails closed.
+                    if frame_extent(&h, max_payload_bytes)
+                        .and_then(|full| offset.checked_add(full))
+                        .is_some_and(|end| end == length)
+                    {
+                        break;
+                    }
                     return Err(corrupt("invalid WAL frame header"));
                 }
                 let n =
@@ -322,7 +330,7 @@ impl DurableLog {
                     .checked_add(n as u64)
                     .and_then(|v| v.checked_add(TRAILER as u64))
                     .ok_or_else(|| corrupt("frame size overflow"))?;
-                if length - offset < full {
+                if remaining < full {
                     break;
                 }
                 let tx_id = u64_at(&h, 16);
@@ -330,10 +338,11 @@ impl DurableLog {
                 if seq.checked_add(1) != Some(commit_seq) {
                     return Err(corrupt("noncontiguous WAL commit sequence"));
                 }
-                recovered_bytes = recovered_bytes.checked_add(full as usize).ok_or_else(|| {
-                    StorageError::new(StorageErrorKind::Limit, "recovery size overflow")
-                })?;
-                if replay.is_none() && recovered_bytes > recovery_limit {
+                let next_recovered =
+                    recovered_bytes.checked_add(full as usize).ok_or_else(|| {
+                        StorageError::new(StorageErrorKind::Limit, "recovery size overflow")
+                    })?;
+                if replay.is_none() && next_recovered > recovery_limit {
                     return Err(StorageError::new(
                         StorageErrorKind::Limit,
                         "WAL recovery budget exceeded; checkpoint more frequently",
@@ -348,8 +357,12 @@ impl DurableLog {
                     || u64_at(&tail, 12) != commit_seq
                     || u32_at(&tail, 20) != checksum_parts(&[&h, &payload])
                 {
+                    if offset.checked_add(full) == Some(length) {
+                        break;
+                    }
                     return Err(corrupt("invalid WAL commit marker/checksum"));
                 }
+                recovered_bytes = next_recovered;
                 if commit_seq > recovery.checkpoint_seq {
                     if let Some(replay) = replay.as_mut() {
                         let lsn = base_lsn
@@ -645,6 +658,8 @@ pub(crate) struct WalVerifyFacts {
     pub database_id: [u8; 16],
     pub base_seq: u64,
     pub frames: Vec<WalFrameFacts>,
+    pub valid_end: u64,
+    pub torn_bytes: u64,
 }
 
 /// One complete, checksummed journal frame.
@@ -732,14 +747,15 @@ pub(crate) fn verify_wal_file(
     let mut offset = HEADER as u64;
     let mut seq = base_seq;
     let mut frames = Vec::new();
-    let torn = |report: &mut StorageReport, offset: u64| {
-        report.note(format!(
-            "journal tail at offset {offset} is torn; recovery truncates it"
-        ));
-    };
+    let mut valid_end = offset;
+    let mut torn_bytes = 0u64;
     while offset < length {
-        if length - offset < FRAME as u64 {
-            torn(report, offset);
+        let remaining = length - offset;
+        if remaining < (FRAME + TRAILER) as u64 {
+            report.note(format!(
+                "journal tail at offset {offset} is torn; recovery truncates it"
+            ));
+            torn_bytes = remaining;
             break;
         }
         let mut h = [0u8; FRAME];
@@ -747,11 +763,17 @@ pub(crate) fn verify_wal_file(
             report.record("wal.unreadable", "journal frame header read failed");
             break;
         }
-        if &h[..4] != b"TXN2"
-            || u32_at(&h, 4) != 1
-            || u32_at(&h, 32) != checksum(&h[..32])
-            || u32_at(&h, 36) != 0
-        {
+        if !valid_frame_header(&h) {
+            if frame_extent(&h, max_payload)
+                .and_then(|full| offset.checked_add(full))
+                .is_some_and(|end| end == length)
+            {
+                report.note(format!(
+                    "journal tail at offset {offset} is torn; recovery truncates it"
+                ));
+                torn_bytes = remaining;
+                break;
+            }
             report.record(
                 "wal.frame.header",
                 format!("frame header at offset {offset} is invalid"),
@@ -783,8 +805,11 @@ pub(crate) fn verify_wal_file(
             );
             break;
         };
-        if length - offset < full {
-            torn(report, offset);
+        if remaining < full {
+            report.note(format!(
+                "journal tail at offset {offset} is torn; recovery truncates it"
+            ));
+            torn_bytes = remaining;
             break;
         }
         let tx_id = u64_at(&h, 16);
@@ -802,22 +827,29 @@ pub(crate) fn verify_wal_file(
             report.record("wal.unreadable", "journal frame read failed");
             break;
         }
-        let mut valid = true;
-        if &tail[..4] != b"CMIT" || u64_at(&tail, 4) != tx_id || u64_at(&tail, 12) != commit_seq {
-            report.record(
-                "wal.frame.trailer",
-                format!("frame at offset {offset} commit marker disagrees with its header"),
-            );
-            valid = false;
-        }
-        if u32_at(&tail, 20) != checksum_parts(&[&h, &payload]) {
-            report.record(
-                "wal.frame.checksum",
-                format!("frame at offset {offset} payload checksum mismatch"),
-            );
-            valid = false;
-        }
-        if !valid {
+        let marker_ok =
+            &tail[..4] == b"CMIT" && u64_at(&tail, 4) == tx_id && u64_at(&tail, 12) == commit_seq;
+        let checksum_ok = u32_at(&tail, 20) == checksum_parts(&[&h, &payload]);
+        if !marker_ok || !checksum_ok {
+            if offset.checked_add(full) == Some(length) {
+                report.note(format!(
+                    "journal tail at offset {offset} is torn; recovery truncates it"
+                ));
+                torn_bytes = remaining;
+                break;
+            }
+            if !marker_ok {
+                report.record(
+                    "wal.frame.trailer",
+                    format!("frame at offset {offset} commit marker disagrees with its header"),
+                );
+            }
+            if !checksum_ok {
+                report.record(
+                    "wal.frame.checksum",
+                    format!("frame at offset {offset} payload checksum mismatch"),
+                );
+            }
             break;
         }
         let Some(lsn) = base_lsn.checked_add(offset + full - HEADER as u64) else {
@@ -837,12 +869,15 @@ pub(crate) fn verify_wal_file(
         });
         seq = commit_seq;
         offset = end;
+        valid_end = end;
     }
     report.stats.wal_frames = frames.len() as u64;
     Some(WalVerifyFacts {
         database_id,
         base_seq,
         frames,
+        valid_end,
+        torn_bytes,
     })
 }
 
@@ -958,6 +993,21 @@ fn decode_header(b: &[u8; HEADER]) -> StorageResult<([u8; 16], u64, u64)> {
     let mut id = [0; 16];
     id.copy_from_slice(&b[16..32]);
     Ok((id, u64_at(b, 32), u64_at(b, 40)))
+}
+fn valid_frame_header(h: &[u8; FRAME]) -> bool {
+    &h[..4] == b"TXN2"
+        && u32_at(h, 4) == 1
+        && u32_at(h, 32) == checksum(&h[..32])
+        && u32_at(h, 36) == 0
+}
+fn frame_extent(h: &[u8; FRAME], max_payload: usize) -> Option<u64> {
+    let n = usize::try_from(u64_at(h, 8)).ok()?;
+    if n > max_payload {
+        return None;
+    }
+    (FRAME as u64)
+        .checked_add(n as u64)
+        .and_then(|v| v.checked_add(TRAILER as u64))
 }
 fn u32_at(b: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(b[at..at + 4].try_into().expect("checked frame layout"))

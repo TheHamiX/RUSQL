@@ -7,8 +7,11 @@
 use super::*;
 use crate::storage::pager::verify::{verify_page_file, PageRootSpec};
 use crate::storage::pager::PagerRoot;
-use crate::storage::verify::StorageReport;
-use crate::storage::wal::{checksum, sidecar, verify_checkpoint_file, verify_wal_file};
+use crate::storage::recovery::{RecoveryReport, ReplayedFrame};
+use crate::storage::verify::{StorageReport, Violation};
+use crate::storage::wal::{
+    checksum, sidecar, verify_checkpoint_file, verify_wal_file, WalVerifyFacts,
+};
 use crate::v2::disk_store;
 use std::collections::BTreeSet;
 use std::fs::File;
@@ -18,6 +21,7 @@ use std::path::Path;
 /// Facts the file walk hands to the live connection checks.
 pub(super) struct FileWalk {
     pub report: StorageReport,
+    pub wal: Option<WalVerifyFacts>,
     pub reachable: BTreeSet<u64>,
     pub root: Option<PagerRoot>,
     pub page_slots: u64,
@@ -34,7 +38,7 @@ fn u64_le(bytes: &[u8], at: usize) -> u64 {
 /// Walk the journal, checkpoint, page file and root manifest of `path`.
 pub(super) fn walk_files(path: &Path) -> FileWalk {
     let mut report = StorageReport::default();
-    let wal = verify_wal_file(path, disk_store::ROOT_RECORD_BYTES, &mut report);
+    let wal = verify_wal_file(path, disk_store::MAX_FRAME_BYTES, &mut report);
     let checkpoint = verify_checkpoint_file(
         &sidecar(path, ".checkpoint"),
         disk_store::ROOT_RECORD_BYTES,
@@ -100,6 +104,15 @@ pub(super) fn walk_files(path: &Path) -> FileWalk {
                     continue;
                 }
             };
+            if let Err(detail) = disk_store::validate_delta_frame(&frame.payload) {
+                report.record(
+                    "root.delta",
+                    format!(
+                        "frame at offset {} has a malformed row-delta record: {detail}",
+                        frame.offset
+                    ),
+                );
+            }
             if record.generation != frame.commit_seq {
                 report.record(
                     "root.generation",
@@ -223,6 +236,7 @@ pub(super) fn walk_files(path: &Path) -> FileWalk {
     };
     FileWalk {
         report,
+        wal,
         reachable,
         root,
         page_slots,
@@ -336,7 +350,178 @@ fn check_manifest(
     }
 }
 
+fn manifest_action(path: &Path, live: Option<&PagerRoot>) -> String {
+    let manifest_path = sidecar(path, ".pages.root");
+    let file = match File::open(&manifest_path) {
+        Ok(file) => file,
+        Err(_) => return "needs re-pin".to_string(),
+    };
+    let mut data = Vec::with_capacity(53);
+    if file.take(53).read_to_end(&mut data).is_err()
+        || data.len() != 52
+        || &data[..8] != b"RUSQLP2\0"
+        || u32_le(&data, 48) != checksum(&data[..48])
+    {
+        return "needs re-pin".to_string();
+    }
+    let root_page = u64_le(&data, 24);
+    let generation = u64_le(&data, 32);
+    let lsn = u64_le(&data, 40);
+    let current = match live {
+        Some(root) => {
+            generation == root.generation && root_page == root.root && lsn == root.lsn
+        }
+        None => generation == 0 && root_page == 0 && lsn == 0,
+    };
+    if current {
+        "up to date".to_string()
+    } else {
+        "needs re-pin".to_string()
+    }
+}
+
+fn build_recovery_report(path: &Path, walk: &FileWalk) -> RecoveryReport {
+    let checkpoint_seq = walk.report.stats.checkpoint_seq;
+    let mut replayed = Vec::new();
+    let mut skipped_frames = 0u64;
+    let mut truncate_offset = None;
+    let mut truncated_journal_bytes = 0u64;
+    if let Some(wal) = &walk.wal {
+        let frontier = checkpoint_seq.unwrap_or(0);
+        for frame in &wal.frames {
+            if frame.commit_seq > frontier {
+                replayed.push(ReplayedFrame {
+                    offset: frame.offset,
+                    commit_seq: frame.commit_seq,
+                    tx_id: frame.tx_id,
+                    lsn: frame.lsn,
+                });
+            } else {
+                skipped_frames += 1;
+            }
+        }
+        if wal.torn_bytes != 0 {
+            truncate_offset = Some(wal.valid_end);
+            truncated_journal_bytes = wal.torn_bytes;
+        }
+    }
+    let truncated_page_bytes = std::fs::metadata(sidecar(path, ".pages"))
+        .map_or(0, |meta| meta.len() % 4096);
+    RecoveryReport {
+        checkpoint_seq,
+        journal_base_seq: walk.wal.as_ref().map_or(0, |wal| wal.base_seq),
+        journal_frames: walk
+            .wal
+            .as_ref()
+            .map_or(0, |wal| wal.frames.len() as u64),
+        skipped_frames,
+        replayed,
+        truncate_offset,
+        truncated_journal_bytes,
+        truncated_page_bytes,
+        manifest_action: manifest_action(path, walk.root.as_ref()),
+        root_generation: walk.root.as_ref().map(|root| root.generation),
+        root_page: walk.root.as_ref().map(|root| root.root),
+        root_lsn: walk.root.as_ref().map(|root| root.lsn),
+        live_generation: None,
+        live_page: None,
+        live_lsn: None,
+        live_poisoned: false,
+        live_free_pages: 0,
+        violations: walk.report.violations.clone(),
+    }
+}
+
 impl Database {
+    /// Inspect what recovery would replay or truncate for this open database.
+    ///
+    /// The file walk is read-only and never creates, truncates, repairs or
+    /// rewrites a file or takes owner locks. Live facts cover the open handle's
+    /// root, poison state and in-memory free list.
+    pub fn recovery_report(&self) -> Result<RecoveryReport> {
+        let shared = self.shared.lock().map_err(|_| {
+            Error::new(
+                ErrorKind::OutcomeUnknown,
+                "commit coordinator poisoned; reopen required",
+            )
+        })?;
+        let store = &shared.store;
+        let walk = walk_files(store.path());
+        let mut report = build_recovery_report(store.path(), &walk);
+        let free = store.live_free_pages();
+        report.live_free_pages = free.len() as u64;
+        for id in &free {
+            if *id == 0 || *id > walk.page_slots {
+                report.violations.push(Violation {
+                    invariant: "free.range",
+                    detail: format!(
+                        "free list page {id} is outside the 1..={} page slots",
+                        walk.page_slots
+                    ),
+                });
+            } else if walk.reachable.contains(id) {
+                report.violations.push(Violation {
+                    invariant: "free.overlap",
+                    detail: format!("free list page {id} is reachable from the committed root"),
+                });
+            }
+        }
+        report.live_poisoned = store.is_poisoned();
+        if store.is_poisoned() {
+            let detail = match store.manifest_error() {
+                Some(error) => format!("store requires reopen: {}", error.message),
+                None => "store requires reopen after an interrupted write".to_string(),
+            };
+            report.violations.push(Violation {
+                invariant: "owner.poisoned",
+                detail,
+            });
+        }
+        if let Ok(live) = store.live_root() {
+            report.live_generation = Some(live.generation);
+            report.live_page = Some(live.root);
+            report.live_lsn = Some(live.lsn);
+            match &walk.root {
+                Some(root) => {
+                    if live.id != root.id
+                        || live.root != root.root
+                        || live.generation != root.generation
+                        || live.lsn != root.lsn
+                    {
+                        report.violations.push(Violation {
+                            invariant: "root.live",
+                            detail: format!(
+                                "live root page {} generation {} lsn {} differs from the committed root page {} generation {} lsn {}",
+                                live.root, live.generation, live.lsn, root.root, root.generation, root.lsn
+                            ),
+                        });
+                    }
+                }
+                None => {
+                    if live.root != 0 || live.generation != 0 {
+                        report.violations.push(Violation {
+                            invariant: "root.live",
+                            detail: format!(
+                                "live root page {} generation {} has no committed root on disk",
+                                live.root, live.generation
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+        Ok(report)
+    }
+
+    /// Inspect what recovery would replay or truncate at `path` without
+    /// opening, locking, repairing or modifying the files. Missing, unreadable
+    /// or corrupt files are reported as violations instead of panicking.
+    pub fn recovery_report_file(path: impl AsRef<Path>) -> Result<RecoveryReport> {
+        let path = path.as_ref();
+        let walk = walk_files(path);
+        Ok(build_recovery_report(path, &walk))
+    }
+
     /// Verify the storage contract of this database.
     ///
     /// The walk covers the journal, checkpoint, page file, root manifest and

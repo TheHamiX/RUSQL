@@ -36,7 +36,7 @@ pub(crate) struct Lookup<'a> {
 impl<'a> Lookup<'a> {
     pub(crate) fn new(rows: &'a buffered::Relation) -> Result<Self> {
         let file = match rows {
-            buffered::Relation::Memory(..) => None,
+            buffered::Relation::Memory(_) => None,
             buffered::Relation::File(file) => Some(RefCell::new(Reader::open(file.lease.clone())?)),
         };
         Ok(Self { rows, file })
@@ -44,9 +44,7 @@ impl<'a> Lookup<'a> {
     /// Capture the next record's byte offset, or its in-memory slot.
     pub(crate) fn address(&self, iter: &buffered::RowIter) -> u64 {
         match (self.rows, iter) {
-            (buffered::Relation::Memory(..), buffered::RowIter::Memory(_, _, index)) => {
-                *index as u64
-            }
+            (buffered::Relation::Memory(_), buffered::RowIter::Memory(_, index)) => *index as u64,
             (buffered::Relation::File(file), buffered::RowIter::File(cursor)) => {
                 file.bytes - cursor.bytes_left
             }
@@ -55,11 +53,11 @@ impl<'a> Lookup<'a> {
     }
     pub(crate) fn get(&self, address: u64) -> Result<Row> {
         match self.rows {
-            buffered::Relation::Memory(rows, token) => {
-                check_cancel(token)?;
+            buffered::Relation::Memory(rows) => {
+                check_cancel(&rows.token)?;
                 usize::try_from(address)
                     .ok()
-                    .and_then(|i| rows.get(i))
+                    .and_then(|i| rows.rows.get(i))
                     .cloned()
                     .ok_or_else(|| Error::new("invalid memory row address"))
             }
@@ -98,11 +96,13 @@ impl IndexBuilder {
             let (lease, file) = temporary()?;
             let mut writer = BufWriter::new(file);
             for pair in std::mem::take(&mut self.small) {
+                lease.charge(RECORD as u64)?;
                 Self::write(&mut writer, pair)?;
             }
             self.file = Some((writer, lease));
         }
-        if let Some((writer, _)) = &mut self.file {
+        if let Some((writer, lease)) = &mut self.file {
+            lease.charge(RECORD as u64)?;
             Self::write(writer, (a, b))?;
         } else {
             self.small.push((a, b));

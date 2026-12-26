@@ -1,3 +1,19 @@
+# Current wave — storage concurrency and recovery (2026-12-24)
+
+Three roadmap tickets were implemented concurrently in this shared working
+tree: MVCC versioned rows and snapshots (8b04dc45), multiple concurrent writers
+(6b0983ba) and crash recovery for torn/reordered writes (e0c38995). All three
+implementations and their worker reports are in the working tree; canonical
+documentation has been integrated and combined compile/test verification is
+pending (no shell in this app; see docs/VALIDATION.md). The coordination
+contract, ownership map, integration fixes and verification status are in
+[STORAGE-WAVE.md](STORAGE-WAVE.md); per-ticket reports are
+[mvcc.md](mvcc.md), [writers.md](writers.md) and [recovery.md](recovery.md).
+The historical ledger below is unchanged; the coordinator integrates shared
+documentation and combined verification when the wave completes.
+
+---
+
 # Current task — disk execution and primary API (2026-12-12)
 
 The earlier integrated-profile completion below was superseded by the user's

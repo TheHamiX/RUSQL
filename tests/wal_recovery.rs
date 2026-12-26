@@ -73,16 +73,32 @@ fn every_torn_tail_reopens_to_the_last_complete_transaction() {
 #[test]
 fn complete_corrupt_frame_and_wrong_file_fail_closed() {
     let t = Temp::new();
-    let (mut log, _) = DurableLog::open(&t.file(), 1024).unwrap();
-    log.append(1, b"value").unwrap();
-    drop(log);
-    let mut data = std::fs::read(t.file()).unwrap();
-    let i = data.len() - 1;
-    data[i] ^= 1;
-    std::fs::write(t.file(), data).unwrap();
+    let complete = {
+        let (mut log, _) = DurableLog::open(&t.file(), 1024).unwrap();
+        log.append(1, b"first").unwrap();
+        log.append(2, b"value").unwrap();
+        drop(log);
+        std::fs::read(t.file()).unwrap()
+    };
+    let starts = frame_starts(&complete);
+    let mut data = complete.clone();
+    data[starts[0] + 41] ^= 1;
+    std::fs::write(t.file(), &data).unwrap();
     assert_eq!(
         DurableLog::open(&t.file(), 1024).err().unwrap().kind,
         StorageErrorKind::Corruption
+    );
+    // A corrupt final frame is a torn tail and truncates to the prefix.
+    let mut data = complete;
+    let last = data.len() - 1;
+    data[last] ^= 1;
+    std::fs::write(t.file(), &data).unwrap();
+    let (_, recovery) = DurableLog::open(&t.file(), 1024).unwrap();
+    assert_eq!(recovery.commits.len(), 1);
+    assert_eq!(recovery.commits[0].payload, b"first");
+    assert_eq!(
+        std::fs::metadata(t.file()).unwrap().len() as usize,
+        starts[1]
     );
     std::fs::write(t.file(), b"RUSQL\n").unwrap();
     assert!(DurableLog::open(&t.file(), 1024).is_err());
@@ -297,8 +313,8 @@ fn duplicate_gap_trailing_and_corrupt_frames_fail_closed() {
         StorageErrorKind::Limit
     );
 
-    // Every single-byte mutation of a committed frame fails closed.
-    for at in 64..complete.len() {
+    // Every single-byte mutation of a non-final committed frame fails closed.
+    for at in 64..starts[1] {
         let mut changed = complete.clone();
         changed[at] ^= 1;
         std::fs::write(t.file(), &changed).unwrap();
@@ -324,7 +340,7 @@ fn duplicate_gap_trailing_and_corrupt_frames_fail_closed() {
 
     // A complete garbage frame is corruption, not a torn tail.
     let mut garbage = complete.clone();
-    garbage.extend_from_slice(&[0xAA; 40]);
+    garbage.extend_from_slice(&[0xAA; 64]);
     std::fs::write(t.file(), &garbage).unwrap();
     assert_eq!(
         DurableLog::open(&t.file(), 1024).unwrap_err().kind,

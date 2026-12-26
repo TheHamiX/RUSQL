@@ -63,6 +63,24 @@ pub(crate) fn source_table<'a>(
     }
 }
 
+/// Whether a statement-local CTE or disk-query definition shadows `name`.
+pub(crate) fn has_local_relation(bindings: &Bindings<'_>, name: &str) -> bool {
+    let key = name.to_ascii_lowercase();
+    let mut context = bindings.query_context();
+    while let Some(current) = context {
+        if current.tables.contains_key(&key) {
+            return true;
+        }
+        context = current.parent;
+    }
+    if let Some(context) = bindings.disk_context() {
+        if !matches!(context.local_table(name), Ok(None)) {
+            return true;
+        }
+    }
+    false
+}
+
 pub(crate) fn table<'a>(
     cat: &'a Catalog,
     bindings: &'a Bindings<'_>,
@@ -800,7 +818,39 @@ fn run(statement: &Statement, bindings: &Bindings<'_>) -> Result<QueryResult> {
         Statement::Explain {
             query_plan,
             statement,
-        } => crate::explain::explain(context.catalog, statement, *query_plan, bindings, false),
+        } => {
+            let mut actual = None;
+            if *query_plan
+                && !matches!(statement.as_ref(), Statement::Explain { .. })
+                && is_read(statement)
+            {
+                let control = crate::execution::ExecutionControl::new(
+                    bindings.execution_limits(),
+                    bindings.cancellation_token(),
+                );
+                control.set_pragmas(bindings.pragma_settings());
+                let trace_bindings = Bindings::Controlled {
+                    bindings,
+                    control: &control,
+                };
+                if schema(statement, &trace_bindings).is_ok() {
+                    if let Ok(QueryResult::Select { rows, .. }) = run(statement, &trace_bindings) {
+                        actual = Some(crate::explain::ExplainActual {
+                            total_rows: rows.len() as u64,
+                            plan_rows: BTreeMap::new(),
+                        });
+                    }
+                }
+            }
+            crate::explain::explain(
+                context.catalog,
+                statement,
+                *query_plan,
+                bindings,
+                false,
+                actual.as_ref(),
+            )
+        }
         _ => Err(Error::new("subquery and WITH bodies must be read queries")),
     }
 }

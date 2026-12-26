@@ -12,6 +12,7 @@ pub mod fault;
 pub mod io;
 pub(crate) mod packed;
 pub mod pager;
+pub mod recovery;
 pub mod verify;
 pub mod wal;
 pub use wal::{StorageError, StorageErrorKind, StorageResult};

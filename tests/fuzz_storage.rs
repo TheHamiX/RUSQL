@@ -38,7 +38,7 @@ fn wal_decoder_fuzz_target() {
         }
     }
     for case in 0..count {
-        let (mutated, mutation) = match rng.below(4) {
+        let (mutated, mutation) = match rng.below(5) {
             0 => {
                 let cut = rng.below(bytes.len());
                 let mut mutated = bytes.clone();
@@ -61,7 +61,7 @@ fn wal_decoder_fuzz_target() {
                 }
                 (mutated, format!("append {extra} random bytes at {start}"))
             }
-            _ => {
+            3 => {
                 let mut mutated = bytes.clone();
                 let flips = 1 + rng.below(3);
                 let mut offsets = Vec::with_capacity(flips);
@@ -72,6 +72,16 @@ fn wal_decoder_fuzz_target() {
                     offsets.push((offset, bit));
                 }
                 (mutated, format!("flip bits {offsets:?}"))
+            }
+            _ => {
+                let start = rng.below(bytes.len());
+                let length = 1 + rng.below(bytes.len() - start);
+                let mut mutated = bytes.clone();
+                mutated[start..start + length].fill(0);
+                (
+                    mutated,
+                    format!("zero torn sector {start}..{}", start + length),
+                )
             }
         };
         let diag = diagnostic(seed, target, case, &format!("mutation={mutation}"));

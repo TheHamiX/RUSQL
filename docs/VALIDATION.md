@@ -1,5 +1,33 @@
 # Validation record
 
+## Storage wave: MVCC, concurrent writers and crash recovery (2026-12-24)
+
+Implementation was written in the in-app workspace; the combined tree has not
+yet been compiled or executed on this device, and no CI run is recorded for
+this tree yet. Pending checks on the exact resulting tree:
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --all-targets -- -D warnings
+cargo test --test disk_mvcc --test disk_writers --test recovery_report \
+  --test torn_recovery --test wal_recovery --test storage_contract \
+  --test wal_crash --test fuzz_storage --test fuzz_stress
+cargo test --all-targets
+cargo test --release --all-targets
+cargo test --doc
+cargo +1.89.0 check --all-targets
+```
+
+Added tests: `tests/disk_mvcc.rs` (versioned rows/indexes, long-lived
+snapshots, rollback/savepoints, checkpoint/reopen, pinned-sequence API/PRAGMA,
+reference-engine differential parity), `tests/disk_writers.rs` (concurrent
+disjoint commits, typed conflicts, single-writer lease, active-writer count,
+snapshot isolation), `tests/recovery_report.rs` (read-only report API/CLI
+contract and malformed inputs), `tests/torn_recovery.rs` (torn sectors,
+dropped/reordered fsyncs, recovery-boundary crashes compared with a clean run),
+plus `concurrent_writers_stress_target` in `tests/fuzz_stress.rs` and updated
+`tests/wal_recovery.rs`, `tests/storage_contract.rs` and `tests/fuzz_storage.rs`.
+
 ## Merged main history
 
 The agent branch that produced the entries below was merged into `main` as a

@@ -72,8 +72,12 @@ bytes and a 24-byte trailer.
 | 12 | 8 | commit sequence, equal to the frame header |
 | 20 | 4 | CRC-32C of frame header and payload |
 
-The disk engine writes one 44-byte disk-root record (`DPR1`) per frame; the
-journal payload limit for a disk database is therefore 44 bytes.
+The disk engine accepts two journal payload forms: a 44-byte legacy
+disk-root record (`DPR1`) and a variable-size row-level delta frame (`DPR2`,
+at most 65536 bytes). Both carry the same root fields at offsets `4..44` and
+differ only in magic and the optional delta section. A transaction whose
+changed keys or values do not fit the frame budget, or that changes no rows,
+writes the plain 44-byte `DPR1` record.
 
 | Root record offset | Size | Field |
 | ---: | ---: | --- |
@@ -83,10 +87,32 @@ journal payload limit for a disk database is therefore 44 bytes.
 | 28 | 8 | generation, equal to the frame commit sequence |
 | 36 | 8 | LSN of the page lineage, nondecreasing across commits |
 
+A `DPR2` frame has the same root prefix with magic `DPR2`, followed by:
+
+| Delta frame offset | Size | Field |
+| ---: | ---: | --- |
+| 0 | 4 | magic `DPR2` |
+| 4 | 16 | page identity |
+| 20 | 8 | root page id |
+| 28 | 8 | generation, equal to the frame commit sequence |
+| 36 | 8 | LSN of the page lineage |
+| 44 | 4 | number of row-level deltas |
+| 48 | ... | entries, sorted strictly by canonical key |
+
+Each entry is one byte kind (`0` tombstone, `1` live value), a `u32` key
+length and the canonical key encoding (a `u32` arity, then each part as a
+`u32` length and its UTF-8 `Value` encoding); a live entry adds a `u32` value
+length and the value bytes. A malformed DPR2 entry, key encoding, ordering or
+trailing bytes violates `root.delta`. Deltas describe the net logical record
+changes of the commit and are advisory to the page-root replay; the root
+record remains authoritative.
+
 The first frame has commit sequence `base sequence + 1`; each later frame is
 the previous sequence plus one. Recovery may find a torn final frame (fewer
-bytes than a header, or an incomplete frame): that tail is truncated on a
-writable open and left untouched on a read-only open. Any other malformed
+bytes than a header, an incomplete frame, or a trailing frame whose declared
+extent ends at EOF with an invalid header, commit marker or checksum): that tail
+is truncated on a writable open and left untouched on a read-only open, and the
+verifier reports it as a note instead of a violation. Any malformed non-final
 frame fails the open.
 
 ## Checkpoint record (`NAME.checkpoint`)
@@ -123,7 +149,14 @@ Page `p` (`p >= 1`) starts at byte offset `p * 4096`. Page ids are therefore
 slot numbers; page 0 can never be referenced.
 
 Every data page is 4096 bytes with a fixed 48-byte header and a payload of at
-most 4048 bytes (`PAYLOAD`):
+most 4048 bytes (`PAYLOAD`). Shadow-page writes update only the changed header
+and payload regions: an appended page is extended to a full page slot and its
+header plus used payload bytes are written, while a reused page writes only the
+differing spans of its header and payload. The checksum always covers the full
+4096-byte page, and bytes outside the written spans are either the zero-filled
+file extension or the unchanged bytes of the previous page.
+
+The fixed page header is:
 
 | Offset | Size | Field |
 | ---: | ---: | --- |
@@ -185,6 +218,28 @@ missing manifest is recreated the same way. A manifest ahead of the journal
 root, or one disagreeing with the journal at the same generation, is a
 violation.
 
+## Logical row and index versions
+
+- At the SQL record layer, each row and index entry value may be a version
+  record (magic `MVC1`): 4-byte magic, little-endian `u32` entry count, then
+  entries of little-endian `u64 commit_seq`, one kind byte (`0` tombstone,
+  `1` live) and, for live entries, little-endian `u64` payload length plus
+  payload. Row live payloads use the existing row encoding; index live payloads
+  are empty. Page and node framing are unchanged; journal frames may carry
+  row-level deltas as described under "Journal".
+- Metadata key `[5]` = `m1` declares that row and index values are version
+  records; key `[6]` = `1` marks that multi-version chains exist and cleanup is
+  required when the watermark advances. These keys share the reserved marker
+  keyspace with the layout marker `[3]` and index digest flags `[4, ..]`.
+- Visibility: at snapshot sequence `S`, the newest version with
+  `commit_seq <= S` is visible; a newest tombstone or no eligible version means
+  absent. A live transaction sees its own staged writes.
+- Files without the marker keep the legacy unversioned encoding. The first
+  versioned write converts row values and wraps/rebuilds index entries as one
+  live version at that commit sequence and writes the marker; migrated files
+  are upgraded before the migration commit. Earlier binaries cannot read files
+  after that upgrade.
+
 ## Ownership and locks
 
 - `NAME.lock` is the journal owner lock; `NAME.pages.lock` is the page file
@@ -198,16 +253,43 @@ violation.
   are rejected: the owner lock relies on one path per inode.
 - The database and page file must be regular files. A page file shorter than
   one page is invalid.
+- Separate connections created by `Database::connect` on one owner share the
+  same store and coordinator. By default one write transaction is admitted at
+  a time (the single-writer lease). With `Options.multi_writer` (or
+  `Database::open_multi_writer` / `create_new_multi_writer`), independent
+  connections may stage transactions concurrently on private roots with a
+  shared monotonic identity allocator; `Database::begin_single_writer()` still
+  requests the exclusive lease. Multi-writer adds no sidecar, lock mode or
+  on-disk format.
+- Concurrent commits serialize on the coordinator publication lock. A commit
+  whose base root is still current publishes directly; otherwise it rebases
+  onto the current root. Row and index keys are compared logically against
+  their base values (cleanup pruning alone is not a conflict); overlapping
+  logical changes, divergent schema/metadata changes, or schema changes
+  concurrent with row changes in that table return `StorageErrorKind::Conflict`
+  (mapped to `v2::ErrorKind::RetryConflict`, never waiting, with the
+  transaction id attached) and publish nothing, leaving the transaction active
+  for rollback. Disjoint changes merge three-way, are tagged with the final
+  assigned commit sequence, and are validated on the merged snapshot before
+  publication. `Database::active_writers()` and `PRAGMA active_writers` report
+  the number of active write transactions (read-only snapshots report 0). An
+  explicit `Database::checkpoint` rejects the calling connection's active
+  transaction and returns `Busy` while another connection has an active writer;
+  an internal commit checkpoint runs under the publication lock against the
+  committed root only, keeping pinned writer bases and versions readable.
 
 ## Authority, commit and recovery
 
 1. A writer stages pages in private shadow roots: new pages are appended to
    the page file and never overlap pages reachable from the published root.
+   Only changed page regions are written; page checksums still cover full pages.
 2. Commit syncs the page file, appends one journal frame carrying the new root
-   record and syncs the journal. That journal sync is the commit decision.
-3. The root manifest is then replaced atomically (temporary file, sync,
-   rename, directory sync where supported). A crash before it leaves the
-   manifest one generation behind, never the commit lost.
+   record plus row-level delta entries when they fit the frame budget, and
+   syncs the journal. That journal sync is the commit decision.
+3. Ordinary commits do not rewrite the root manifest: the journal root record
+   is authoritative and the manifest is a redundant cache updated at
+   checkpoints, clean close and the next writable open. A crash leaves the
+   manifest older than the journal root, never the commit lost.
 4. A checkpoint atomically installs `NAME.checkpoint` first and then atomically
    replaces the journal with a fresh header at the checkpoint sequence. After
    an interruption either the old or the new pair is usable.
@@ -242,6 +324,41 @@ checkpointed root. A torn journal tail is truncated only on writable opens.
   and checksum are checked, not its tree.
 - Unreachable page slots are normal: they are older versions or shadow pages of
   uncommitted transactions. The verifier counts them and never flags them.
+- At the SQL record layer, each row and index entry value carries version
+  records keyed by commit sequence (see "Logical row and index versions"). A
+  read at snapshot sequence `S` selects the newest live version with
+  `commit_seq <= S`; updates and deletes append versions/tombstones.
+- Every live read handle pins its commit sequence in the store's pin registry:
+  snapshot clones, range cursors, read-only snapshots and every active writer
+  transaction base. The GC watermark is the minimum pinned sequence, or the
+  committing sequence when none.
+- Version cleanup runs under the coordinator publication lock before
+  publication: it releases the committing transaction's own base pin, re-reads
+  the watermark, keeps the newest live version at or below it plus every newer
+  version, drops a base tombstone and everything older, and removes records
+  with no remaining versions. Pruning writes only private COW pages covered by
+  the existing page-sync and root-WAL paths, so a crash leaves either the old
+  root with all versions or the new root with the pruned set.
+- `PRAGMA oldest_pinned_commit_seq` reports the oldest pinned sequence, or
+  `NULL` when none is pinned. `Database::oldest_pinned_commit_seq()`,
+  `Snapshot::oldest_pinned_commit_seq()` and `Database::snapshot_metrics()`
+  expose the same state.
+
+## Recovery report
+
+`Database::recovery_report_file(path)` performs a read-only file walk (no open,
+no owner locks, no creation, truncation, repair or rewrite) and returns a
+`RecoveryReport` naming: checkpoint frontier; journal base sequence, complete
+frame count, skipped and to-be-replayed frames with commit sequences, tx ids,
+LSNs and offsets; torn tail offset and bytes; trailing page-file bytes; manifest
+action; and authoritative root. `Database::recovery_report()` adds live-handle
+facts (live root, poison state, free-list count) and live invariant violations.
+`rusql DATABASE --recovery-report` prints `report.render()` to stdout and exits
+0 when the report has no violations (pending replay or truncation is not a
+violation), nonzero otherwise; it is mutually exclusive with `--verify-storage`
+and SQL/import/export/vacuum/`--atomic`/`--checkpoint`/`-cmd` modes. A torn
+final frame is a note, not a violation; the report introduces no new invariant
+names beyond those listed in "Verification".
 
 ## Verification
 
@@ -279,7 +396,7 @@ invariant name and a detail naming the page id, frame offset or file involved.
 | `wal.header` | journal header magic, version, size, checksum, padding or LSN arithmetic is wrong |
 | `wal.frame.header` | a frame header is malformed or its checksum fails |
 | `wal.frame.length` | a frame length is unrepresentable or overflows |
-| `wal.frame.limit` | a frame declares more payload bytes than the 44-byte disk limit |
+| `wal.frame.limit` | a frame declares more payload bytes than the 65536-byte disk frame limit |
 | `wal.frame.sequence` | a frame commit sequence is not the previous sequence plus one |
 | `wal.frame.trailer` | a frame commit marker disagrees with its header |
 | `wal.frame.checksum` | a frame payload checksum fails |
@@ -294,6 +411,7 @@ invariant name and a detail naming the page id, frame offset or file involved.
 | `checkpoint.record` | the checkpoint payload is not a disk-root record |
 | `checkpoint.sequence` | the checkpoint root generation differs from its sequence |
 | `root.record` | a journal frame payload is not a disk-root record |
+| `root.delta` | a `DPR2` row-level delta payload is malformed, unordered or has trailing bytes |
 | `root.generation` | a root record generation differs from its frame commit sequence |
 | `root.identity` | a root record names another page identity than the page file |
 | `root.monotonic` | a later root record changes the page identity or lowers the LSN |

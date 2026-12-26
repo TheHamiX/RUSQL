@@ -7,8 +7,10 @@ use super::{
         buffered::{Relation, RelationBuilder},
         Config,
     },
+    resources::{self, ConnectionResources, ResourceLimits, ResourceStats},
     write_batch::{Identity, State},
-    ColumnId, CommitReceipt, Error, ErrorKind, Options, Result, RowId, TableId, WriteBatch,
+    ColumnId, CommitReceipt, Error, ErrorKind, Options, Result, RowId, SnapshotMetrics, TableId,
+    WriteBatch,
 };
 use crate::{
     ast::*,
@@ -21,7 +23,10 @@ use crate::{
 use std::{
     path::Path,
     rc::Rc,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex, OnceLock,
+    },
 };
 
 #[path = "disk_insert.rs"]
@@ -41,6 +46,11 @@ pub mod sqlite;
 mod validation;
 #[path = "disk_verify.rs"]
 mod verify;
+#[path = "disk_versions.rs"]
+mod versions;
+use versions::Versioning;
+#[path = "disk_writers.rs"]
+mod writers;
 
 const META: i64 = 0;
 const DATA: i64 = 1;
@@ -122,7 +132,10 @@ fn inserted_rowid(tx: &Transaction, table: &str, internal: u64) -> i64 {
         .get(&row_key(identity.id, RowId(internal)))
         .ok()
         .flatten()
-        .and_then(|bytes| decode_row(&bytes).ok())
+        .and_then(|bytes| {
+            versions::decode_row_value(Some(&bytes), tx.versioned, tx.rows.sequence()).ok()
+        })
+        .flatten()
         .and_then(|row| match row.get(index) {
             Some(Value::Integer(id)) => Some(*id),
             _ => None,
@@ -139,13 +152,48 @@ fn next(n: &mut u64) -> crate::Result<u64> {
 #[derive(Clone)]
 pub struct Snapshot {
     layout: Arc<OnceLock<IndexLayout>>,
+    versioned: Arc<OnceLock<bool>>,
     state: Arc<State>,
     pages: DiskSnapshot,
     options: Options,
     spill: Config,
     pragmas: crate::execution::PragmaSettings,
+    active_writers: Arc<AtomicUsize>,
+    resources: Arc<ConnectionResources>,
 }
 impl Snapshot {
+    fn versioned(&self) -> crate::Result<bool> {
+        if let Some(versioned) = self.versioned.get() {
+            return Ok(*versioned);
+        }
+        let versioned = match self
+            .pages
+            .get(&versions::mvcc_marker_key())
+            .map_err(sql_error)?
+            .as_deref()
+        {
+            None => false,
+            Some(versions::MVCC_MARKER) => true,
+            Some(_) => return Err(sql_error("unknown disk MVCC marker")),
+        };
+        let _ = self.versioned.set(versioned);
+        Ok(versioned)
+    }
+    /// Oldest commit sequence still pinned by any live snapshot handle.
+    pub fn oldest_pinned_commit_seq(&self) -> Option<u64> {
+        self.pages.oldest_pinned_commit_seq()
+    }
+    /// Live decode-cache, sort, spill and temporary-directory accounting for
+    /// this snapshot's connection.
+    pub fn resource_stats(&self) -> ResourceStats {
+        self.resources
+            .stats_with_pager(self.pages.pager_stats())
+    }
+    /// Update the budgets enforced for subsequent reads on this snapshot.
+    pub fn set_resource_limits(&self, limits: ResourceLimits) {
+        self.resources.set_limits(limits);
+        self.pages.set_pager_limits(limits.pager_limits());
+    }
     pub(crate) fn set_deadline(&mut self, deadline: std::time::Instant) {
         self.options.cancellation.set_deadline(deadline);
     }
@@ -267,6 +315,7 @@ impl Snapshot {
         Ok(self.scan(name)?)
     }
     pub fn execute_sql(&self, sql: &str) -> Result<Vec<QueryResult>> {
+        let _resources = resources::enter(&self.resources);
         super::check_sql(sql, &self.options)?;
         let statements = crate::parser::parse_statements(sql)?;
         let control = ExecutionControl::new(
@@ -330,6 +379,7 @@ impl Snapshot {
         self.execute_bound(&prepared.inner.statement, &bindings)
     }
     fn execute_bound(&self, statement: &Statement, values: &Bindings<'_>) -> Result<QueryResult> {
+        let _resources = resources::enter(&self.resources);
         if !crate::query::is_read(statement) {
             return Err(Error::new(ErrorKind::Sql, "snapshot accepts only reads"));
         }
@@ -386,6 +436,7 @@ impl Snapshot {
         values: &Bindings<'_>,
         prefix: Option<usize>,
     ) -> Result<Cursor> {
+        let _resources = resources::enter(&self.resources);
         if !crate::query::is_read(statement) {
             return Err(Error::new(ErrorKind::Sql, "cursor requires one read"));
         }
@@ -438,21 +489,44 @@ impl Snapshot {
     }
     fn scan_main(&self, name: &str) -> crate::Result<disk_query::RowScan<'_>> {
         let key = Self::main_name(name);
-        let t = self
+        let tid = self
             .state
             .identities
             .get(&key)
             .ok_or_else(|| sql_error(format!("no such table: {name}")))?
             .id;
-        let (lo, hi) = row_bounds(t);
-        let iter = self.pages.scan(Some(lo), Some(hi));
-        Ok(Box::new(iter.map(|r| {
-            let (k, v) = r.map_err(sql_error)?;
+        let (lo, hi) = row_bounds(tid);
+        let versioned = self.versioned()?;
+        let sequence = self.pages.commit_seq();
+        let mut cursor = self.pages.scan(Some(lo), Some(hi));
+        let rows = std::iter::from_fn(move || loop {
+            let item = cursor.next()?;
+            let (k, v) = match item {
+                Ok(pair) => pair,
+                Err(e) => return Some(Err(sql_error(e))),
+            };
             if k.len() != 3 {
-                return Err(sql_error("invalid disk row key"));
+                return Some(Err(sql_error("invalid disk row key")));
             }
-            Ok((id(&k[2])?, decode_row(&v)?))
-        })))
+            let rid = match id(&k[2]) {
+                Ok(rid) => rid,
+                Err(e) => return Some(Err(e)),
+            };
+            let payload = if versioned {
+                match versions::visible_payload(&v, sequence) {
+                    Ok(Some(payload)) => payload,
+                    Ok(None) => continue,
+                    Err(e) => return Some(Err(e)),
+                }
+            } else {
+                v.as_slice()
+            };
+            match decode_row(payload) {
+                Ok(row) => return Some(Ok((rid, row))),
+                Err(e) => return Some(Err(e)),
+            }
+        });
+        Ok(Box::new(rows))
     }
 }
 pub(crate) fn attached_catalog_from_paged(
@@ -586,7 +660,7 @@ impl Snapshot {
         let expected_len = 3 + candidate.keys.len() + 1;
         let base = index_prefix(tid, index_number, wanted);
         let width = table.columns.len();
-        let cursor = self.ordered_entries(base, expected_len, lower, upper);
+        let cursor = self.ordered_entries(base, expected_len, lower, upper)?;
         Ok(Some(Box::new(cursor.map(move |item| {
             let k = item?;
             let rid = id(k.last().expect("index key has a row id"))?;
@@ -598,6 +672,67 @@ impl Snapshot {
         }))))
     }
 
+    /// Resolve an index-only scan request to its key width and prefix. Returns
+    /// `None` when the layout, digest flags or bounds cannot provide exact key
+    /// values without touching table rows.
+    fn index_only_target(
+        &self,
+        name: &str,
+        scan: &disk_query::IndexScan,
+    ) -> crate::Result<Option<(usize, Vec<Value>)>> {
+        if self.temp_table(name).is_some()
+            || (name.contains('.') && Catalog::main_qualified(name).is_none())
+            || self.index_layout()? != IndexLayout::Current
+        {
+            return Ok(None);
+        }
+        let table = self.state.catalog.get_table(name)?;
+        let definitions = super::plan::index_definitions(&self.state.catalog, table);
+        let Some(index) = definitions.get(scan.position) else {
+            return Ok(None);
+        };
+        if super::plan::index_plain_columns(index, table).is_none() {
+            return Ok(None);
+        }
+        let key_count = index.keys.len();
+        let short = scan
+            .prefix
+            .iter()
+            .all(|value| value.encoded_len() <= super::plan::INLINE_KEY_BYTES)
+            && scan
+                .lower
+                .as_ref()
+                .is_none_or(|(value, _)| value.encoded_len() <= super::plan::INLINE_KEY_BYTES)
+            && scan
+                .upper
+                .as_ref()
+                .is_none_or(|(value, _)| value.encoded_len() <= super::plan::INLINE_KEY_BYTES);
+        if scan.prefix.len() > key_count || !short {
+            return Ok(None);
+        }
+        let has_bounds = scan.lower.is_some() || scan.upper.is_some();
+        match scan.range_offset {
+            Some(offset) => {
+                if offset != scan.prefix.len() || offset >= key_count {
+                    return Ok(None);
+                }
+            }
+            None if has_bounds => return Ok(None),
+            None => {}
+        }
+        let tid = table_id(&self.state, &Self::main_name(name))?;
+        if self
+            .pages
+            .get(&index_flag_key(tid, scan.position))
+            .map_err(sql_error)?
+            .is_some()
+        {
+            return Ok(None);
+        }
+        let base = index_prefix(tid, scan.position, &scan.prefix);
+        Ok(Some((key_count, base)))
+    }
+
     /// Stop the underlying pager at the first nonmatching key. Filtering the
     /// rest of the tree would turn a single equality probe into a suffix scan.
     fn ordered_entries(
@@ -606,16 +741,19 @@ impl Snapshot {
         width: usize,
         lower: Option<&(Value, bool)>,
         upper: Option<&(Value, bool)>,
-    ) -> impl Iterator<Item = crate::Result<Vec<Value>>> + use<> {
+    ) -> crate::Result<impl Iterator<Item = crate::Result<Vec<Value>>> + use<>> {
         let mut start = prefix.clone();
         if let Some((value, _)) = lower {
             start.push(value.clone());
         }
         let (lower, upper) = (lower.cloned(), upper.cloned());
+        let versioned = self.versioned()?;
+        let sequence = self.pages.commit_seq();
         let mut cursor = self.pages.scan(Some(start), None);
-        std::iter::from_fn(move || loop {
-            let k = match cursor.next()? {
-                Ok((key, _)) => key,
+        Ok(std::iter::from_fn(move || loop {
+            let item = cursor.next()?;
+            let (k, v) = match item {
+                Ok(pair) => pair,
                 Err(e) => return Some(Err(sql_error(e))),
             };
             if !k.starts_with(&prefix) {
@@ -623,6 +761,13 @@ impl Snapshot {
             }
             if k.len() != width || k.len() <= prefix.len() {
                 return Some(Err(sql_error("invalid disk index key")));
+            }
+            if versioned {
+                match versions::visible_payload(&v, sequence) {
+                    Ok(Some(_)) => {}
+                    Ok(None) => continue,
+                    Err(e) => return Some(Err(e)),
+                }
             }
             let value = &k[prefix.len()];
             if lower
@@ -639,7 +784,7 @@ impl Snapshot {
             }
             return Some(Ok(k));
         })
-        .fuse()
+        .fuse())
     }
 
     fn fetch_entries<'a>(
@@ -677,6 +822,15 @@ fn selected_index(
 }
 
 impl DiskRead for Snapshot {
+    fn oldest_pinned_commit_seq(&self) -> Option<u64> {
+        self.pages.oldest_pinned_commit_seq()
+    }
+    fn active_writers(&self) -> usize {
+        self.active_writers.load(Ordering::SeqCst)
+    }
+    fn resource_stats(&self) -> ResourceStats {
+        Snapshot::resource_stats(self)
+    }
     fn ordered_primary(
         &self,
         name: &str,
@@ -716,29 +870,47 @@ impl DiskRead for Snapshot {
             || index_prefix(tid, index + 1, &[]),
             |(n, incl)| bound(n, incl),
         );
+        let versioned = self.versioned()?;
+        let sequence = self.pages.commit_seq();
         let mut cursor = if descending {
             self.pages.scan_reverse(Some(lo), Some(hi))
         } else {
             self.pages.scan(Some(lo), Some(hi))
         };
-        let rows = std::iter::from_fn(move || {
-            cursor
-                .next_size(|key, _| match key {
-                    [_, _, _, Value::Integer(n), row_id] => Ok((*n, id(row_id)?)),
-                    _ => Err(sql_error("invalid integer primary key entry")),
-                })
-                .map(|entry| {
-                    let (n, rid) = entry.map_err(sql_error)??;
-                    let row = if key_only {
-                        let mut row = vec![Value::Null; width];
-                        row[primary] = Value::Integer(n);
-                        row
-                    } else {
-                        get_row(self, tid, RowId(rid))?
-                            .ok_or_else(|| sql_error("dangling disk index"))?
-                    };
-                    Ok((rid, row))
-                })
+        let rows = std::iter::from_fn(move || loop {
+            let item = cursor.next()?;
+            let (key, value) = match item {
+                Ok(pair) => pair,
+                Err(e) => return Some(Err(sql_error(e))),
+            };
+            if versioned {
+                match versions::visible_payload(&value, sequence) {
+                    Ok(Some(_)) => {}
+                    Ok(None) => continue,
+                    Err(e) => return Some(Err(e)),
+                }
+            }
+            let (n, rid) = match key.as_slice() {
+                [_, _, _, Value::Integer(n), row_id] => match id(row_id) {
+                    Ok(rid) => (*n, rid),
+                    Err(e) => return Some(Err(e)),
+                },
+                _ => return Some(Err(sql_error("invalid integer primary key entry"))),
+            };
+            let row = if key_only {
+                let mut row = vec![Value::Null; width];
+                row[primary] = Value::Integer(n);
+                row
+            } else {
+                match get_row(self, tid, RowId(rid)) {
+                    Ok(Some(row)) => row,
+                    Ok(None) => {
+                        return Some(Err(sql_error("dangling disk index")));
+                    }
+                    Err(e) => return Some(Err(e)),
+                }
+            };
+            return Some(Ok((rid, row)));
         });
         Ok(Some(Box::new(rows)))
     }
@@ -759,7 +931,7 @@ impl DiskRead for Snapshot {
         let prefix = index_prefix(tid, position, values);
         let width = prefix.len() + 1;
         Ok(Some(
-            self.ordered_entries(prefix, width, None, None)
+            self.ordered_entries(prefix, width, None, None)?
                 .next()
                 .transpose()?
                 .is_some(),
@@ -767,6 +939,59 @@ impl DiskRead for Snapshot {
     }
     fn check_integrity(&self, inspection: &disk_query::Inspection<'_>) -> crate::Result<()> {
         self.verify_storage(inspection.bindings, inspection.quick)
+    }
+    fn index_only_supported(
+        &self,
+        name: &str,
+        scan: &disk_query::IndexScan,
+    ) -> crate::Result<bool> {
+        Ok(self.index_only_target(name, scan)?.is_some())
+    }
+    fn index_only_batches<'a>(
+        &'a self,
+        name: &str,
+        scan: &disk_query::IndexScan,
+    ) -> crate::Result<Option<disk_query::IndexBatches<'a>>> {
+        let Some((keys, base)) = self.index_only_target(name, scan)? else {
+            return Ok(None);
+        };
+        let width = 4 + keys;
+        let mut entries = self
+            .ordered_entries(base, width, scan.lower.as_ref(), scan.upper.as_ref())?
+            .map(move |entry| {
+                let mut key = entry?;
+                if key.len() != width {
+                    return Err(sql_error("invalid disk index key"));
+                }
+                let rid = key
+                    .pop()
+                    .ok_or_else(|| sql_error("invalid disk index key"))?;
+                let row_id = id(&rid)?;
+                let values = key.split_off(3);
+                Ok(disk_query::IndexEntry { id: row_id, values })
+            });
+        let mut stopped = false;
+        let batches = std::iter::from_fn(move || {
+            if stopped {
+                return None;
+            }
+            let mut batch = Vec::with_capacity(disk_query::INDEX_BATCH_ROWS);
+            while batch.len() < disk_query::INDEX_BATCH_ROWS {
+                match entries.next() {
+                    Some(Ok(entry)) => batch.push(entry),
+                    Some(Err(error)) => {
+                        stopped = true;
+                        return Some(Err(error));
+                    }
+                    None => {
+                        stopped = true;
+                        break;
+                    }
+                }
+            }
+            (!batch.is_empty()).then_some(Ok(batch))
+        });
+        Ok(Some(Box::new(batches)))
     }
     fn covering_probe(
         &self,
@@ -805,21 +1030,36 @@ impl DiskRead for Snapshot {
         }
         let tid = table_id(&self.state, &Self::main_name(name))?;
         let (lo, hi) = row_bounds(tid);
+        let versioned = self.versioned()?;
+        let sequence = self.pages.commit_seq();
         let mut cursor = self.pages.scan(Some(lo), Some(hi));
         let max = self.options.pager_options.max_value_bytes;
-        Ok(Some(Box::new(std::iter::from_fn(move || {
-            cursor
-                .next_size(|key, size| {
-                    if key.len() != 3 {
-                        return Err(sql_error("invalid disk row key"));
-                    }
-                    let len = usize::try_from(size)
-                        .ok()
-                        .filter(|&n| n <= max)
-                        .ok_or_else(|| sql_error("stored value exceeds load budget"))?;
-                    Ok((id(&key[2])?, len))
-                })
-                .map(|item| item.map_err(sql_error).and_then(|v| v))
+        Ok(Some(Box::new(std::iter::from_fn(move || loop {
+            let item = cursor.next()?;
+            let (key, value) = match item {
+                Ok(pair) => pair,
+                Err(e) => return Some(Err(sql_error(e))),
+            };
+            if key.len() != 3 {
+                return Some(Err(sql_error("invalid disk row key")));
+            }
+            let rid = match id(&key[2]) {
+                Ok(rid) => rid,
+                Err(e) => return Some(Err(e)),
+            };
+            let len = if versioned {
+                match versions::visible_payload(&value, sequence) {
+                    Ok(Some(payload)) => payload.len(),
+                    Ok(None) => continue,
+                    Err(e) => return Some(Err(e)),
+                }
+            } else {
+                value.len()
+            };
+            if len > max {
+                return Some(Err(sql_error("stored value exceeds load budget")));
+            }
+            return Some(Ok((rid, len)));
         }))))
     }
     fn index_hits(
@@ -860,7 +1100,7 @@ impl DiskRead for Snapshot {
             return Ok(None);
         }
         let prefix = index_prefix(tid, position, values);
-        let entries = self.ordered_entries(prefix, 4 + index.keys.len(), lower, upper);
+        let entries = self.ordered_entries(prefix, 4 + index.keys.len(), lower, upper)?;
         Ok(Some(disk_query::IndexHits {
             ids: Box::new(entries.map(|entry| id(entry?.last().expect("index key has a row id")))),
             fetch: Box::new(move |rid| {
@@ -925,22 +1165,25 @@ impl DiskRead for Snapshot {
             let cursor = self.pages.scan(Some(prefix), Some(upper));
             let wanted = wanted.to_vec();
             let pages = self.pages.clone();
+            let versioned = self.versioned()?;
+            let sequence = self.pages.commit_seq();
             return Ok(Some(Box::new(cursor.filter_map(move |item| {
-                let result = (|| {
-                    let (k, _) = item.map_err(sql_error)?;
+                let result = (|| -> crate::Result<Option<(u64, Row)>> {
+                    let (k, stored) = item.map_err(sql_error)?;
+                    if versioned && !versions::index_live(&stored, true, sequence)? {
+                        return Ok(None);
+                    }
                     if k.len() != 5 {
                         return Err(sql_error("invalid disk index key"));
                     }
                     let rid = id(&k[4])?;
-                    let bytes = pages
-                        .get(&row_key(tid, RowId(rid)))
-                        .map_err(sql_error)?
+                    let raw = pages.get(&row_key(tid, RowId(rid))).map_err(sql_error)?;
+                    let row = versions::decode_row_value(raw.as_deref(), versioned, sequence)?
                         .ok_or_else(|| sql_error("dangling disk index"))?;
-                    let row = decode_row(&bytes)?;
-                    Ok((rid, row))
+                    Ok(Some((rid, row)))
                 })();
                 match result {
-                    Ok((rid, row)) if key(&row, &positions) == wanted => Some(Ok((rid, row))),
+                    Ok(Some((rid, row))) if key(&row, &positions) == wanted => Some(Ok((rid, row))),
                     Ok(_) => None,
                     Err(e) => Some(Err(e)),
                 }
@@ -949,7 +1192,7 @@ impl DiskRead for Snapshot {
         // Ordered layout: keys are [INDEX, table, index, key..., rowid], so a
         // leading column prefix is a contiguous range in Value order.
         let prefix = index_prefix(tid, index, wanted);
-        let entries = self.ordered_entries(prefix, 4 + candidate.keys.len(), None, None);
+        let entries = self.ordered_entries(prefix, 4 + candidate.keys.len(), None, None)?;
         Ok(Some(self.fetch_entries(tid, entries)))
     }
     fn range_probe(
@@ -1019,7 +1262,7 @@ impl DiskRead for Snapshot {
             return Ok(None);
         }
         let prefix = index_prefix(tid, index, wanted);
-        let entries = self.ordered_entries(prefix, 4 + candidate.keys.len(), lower, upper);
+        let entries = self.ordered_entries(prefix, 4 + candidate.keys.len(), lower, upper)?;
         Ok(Some(self.fetch_entries(tid, entries)))
     }
     fn catalog(&self) -> &Catalog {
@@ -1107,8 +1350,12 @@ pub(crate) enum GuardedChange {
 }
 
 struct Transaction {
+    id: u64,
     state: State,
+    base_state: Arc<State>,
+    base_generation: u64,
     rows: DiskTxn,
+    ids: Arc<writers::IdAllocator>,
     inserts: Mutex<insert::InsertBuffer>,
     savepoints: Vec<SavepointEntry>,
     // A partial FAIL statement can leave changes pending even after an error.
@@ -1117,8 +1364,42 @@ struct Transaction {
     // Set only after the private root passes full FK validation. Plain
     // inserts can then check only their new references until the next change.
     references_checked: bool,
+    versioned: bool,
 }
 impl Transaction {
+    fn allocate_row(&mut self) -> crate::Result<u64> {
+        let id = self
+            .ids
+            .allocate_row()
+            .ok_or_else(|| sql_error("identity space exhausted"))?;
+        self.state.next_row = self.state.next_row.max(id);
+        Ok(id)
+    }
+    fn allocate_table(&mut self) -> crate::Result<u64> {
+        let id = self
+            .ids
+            .allocate_table()
+            .ok_or_else(|| sql_error("identity space exhausted"))?;
+        self.state.next_table = self.state.next_table.max(id);
+        Ok(id)
+    }
+    fn allocate_column(&mut self) -> crate::Result<u64> {
+        let id = self
+            .ids
+            .allocate_column()
+            .ok_or_else(|| sql_error("identity space exhausted"))?;
+        self.state.next_column = self.state.next_column.max(id);
+        Ok(id)
+    }
+    fn versioning(&self) -> crate::Result<Option<Versioning>> {
+        if !self.versioned {
+            return Ok(None);
+        }
+        Ok(Some(Versioning::new(
+            self.rows.sequence(),
+            self.rows.staging_oldest_pinned(),
+        )))
+    }
     /// Each of these savepoints was taken with an empty insert buffer. A
     /// rollback must discard the in-memory suffix as well as the pages.
     fn restore(&mut self, save: &super::disk_store::DiskSavepoint, state: State) -> Result<()> {
@@ -1149,8 +1430,15 @@ struct Shared {
     store: DiskStore,
     // Only decoded, committed state. Caching a DiskSnapshot would pin old pages.
     catalog_cache: Option<CachedCatalog>,
-    writer: Option<u64>,
+    writers: writers::WriterRegistry,
+    ids: Arc<writers::IdAllocator>,
     next_connection: u64,
+    next_tx: u64,
+}
+impl Drop for Shared {
+    fn drop(&mut self) {
+        self.store.flush_manifest();
+    }
 }
 pub struct Database {
     shared: Arc<Mutex<Shared>>,
@@ -1165,6 +1453,8 @@ pub struct Database {
     changes: u64,
     /// Rowid of the last row inserted on this connection.
     last_insert_rowid: i64,
+    active_writers: Arc<AtomicUsize>,
+    resources: Arc<ConnectionResources>,
 }
 impl Drop for Database {
     fn drop(&mut self) {
@@ -1182,8 +1472,24 @@ impl Database {
     }
     pub fn open_with_options(path: impl AsRef<Path>, options: Options) -> Result<Self> {
         migration::ensure_complete(path.as_ref())?;
-        let store = DiskStore::open(path.as_ref(), options.pager_options)?;
+        let store = DiskStore::open_with_limits(
+            path.as_ref(),
+            options.pager_options,
+            options.resource_limits.pager_limits(),
+        )?;
         Self::from_store(store, options)
+    }
+    /// Open an existing database for concurrent write connections created by
+    /// [`Self::connect`]. Single-writer defaults are unchanged by
+    /// [`Self::open`].
+    pub fn open_multi_writer(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_with_options(
+            path,
+            Options {
+                multi_writer: true,
+                ..Options::default()
+            },
+        )
     }
     /// Create a fresh database. Never adopt a database already at the path.
     pub fn create_new(path: impl AsRef<Path>) -> Result<Self> {
@@ -1192,8 +1498,22 @@ impl Database {
     /// Like [`Self::create_new`], with explicit per-connection limits.
     pub fn create_new_with_options(path: impl AsRef<Path>, options: Options) -> Result<Self> {
         migration::ensure_complete(path.as_ref())?;
-        let store = DiskStore::create_new(path.as_ref(), options.pager_options)?;
+        let store = DiskStore::create_new_with_limits(
+            path.as_ref(),
+            options.pager_options,
+            options.resource_limits.pager_limits(),
+        )?;
         Self::from_store(store, options)
+    }
+    /// Create a fresh database with concurrent writer admission enabled.
+    pub fn create_new_multi_writer(path: impl AsRef<Path>) -> Result<Self> {
+        Self::create_new_with_options(
+            path,
+            Options {
+                multi_writer: true,
+                ..Options::default()
+            },
+        )
     }
     pub(crate) fn set_deadline(&mut self, deadline: std::time::Instant) {
         self.options.cancellation.set_deadline(deadline);
@@ -1205,7 +1525,11 @@ impl Database {
     /// Like [`Self::open_existing`], with explicit per-connection limits.
     pub fn open_existing_with_options(path: impl AsRef<Path>, options: Options) -> Result<Self> {
         migration::ensure_complete(path.as_ref())?;
-        let store = DiskStore::open_existing(path.as_ref(), options.pager_options)?;
+        let store = DiskStore::open_existing_with_limits(
+            path.as_ref(),
+            options.pager_options,
+            options.resource_limits.pager_limits(),
+        )?;
         Self::from_store(store, options)
     }
     /// Get an immutable snapshot of an existing database with shared file locks.
@@ -1220,23 +1544,37 @@ impl Database {
         options: Options,
     ) -> Result<Snapshot> {
         migration::ensure_complete(path.as_ref())?;
-        let pages = DiskStore::open_read_only(path.as_ref(), options.pager_options)?;
+        let limits = options.resource_limits;
+        let resources = Arc::new(ConnectionResources::new(limits));
+        let pages = DiskStore::open_read_only_with_limits(
+            path.as_ref(),
+            options.pager_options,
+            limits.pager_limits(),
+        )?;
         Ok(Snapshot {
             state: Arc::new(Self::decode_catalog(&pages, &options)?),
             layout: Arc::default(),
+            versioned: Arc::default(),
             pages,
             options,
             spill: Config::default(),
             pragmas: Default::default(),
+            active_writers: Arc::new(AtomicUsize::new(0)),
+            resources,
         })
     }
     fn from_store(store: DiskStore, options: Options) -> Result<Self> {
+        let writers = writers::WriterRegistry::default();
+        let active_writers = writers.counter();
+        let resources = Arc::new(ConnectionResources::new(options.resource_limits));
         let db = Self {
             shared: Arc::new(Mutex::new(Shared {
                 store,
                 catalog_cache: None,
-                writer: None,
+                writers,
+                ids: Arc::new(writers::IdAllocator::default()),
                 next_connection: 1,
+                next_tx: 1,
             })),
             tx: None,
             temp: crate::catalog::TempCatalog::default(),
@@ -1247,6 +1585,8 @@ impl Database {
             statement_cache: Mutex::default(),
             changes: 0,
             last_insert_rowid: 0,
+            active_writers,
+            resources,
         };
         db.snapshot()?;
         Ok(db)
@@ -1338,7 +1678,7 @@ impl Database {
             .shared
             .lock()
             .map_err(|_| Error::new(ErrorKind::Sql, "coordinator poisoned"))?;
-        if shared.writer.is_some() {
+        if !shared.writers.is_empty() {
             return Err(Error::new(ErrorKind::Busy, "writer is active"));
         }
         shared.store.set_backend_factory(factory)?;
@@ -1425,6 +1765,25 @@ impl Database {
     pub fn set_spill_config(&mut self, config: Config) {
         self.spill = config;
     }
+    /// Live decode-cache, sort, spill and temporary-directory accounting for
+    /// this connection.
+    pub fn resource_stats(&self) -> ResourceStats {
+        let pager = self
+            .shared
+            .lock()
+            .map(|shared| shared.store.pager_stats())
+            .unwrap_or_default();
+        self.resources.stats_with_pager(pager)
+    }
+    /// Change byte budgets and free-page reclamation thresholds for this
+    /// connection and its pager.
+    pub fn set_resource_limits(&mut self, limits: ResourceLimits) {
+        self.options.resource_limits = limits;
+        self.resources.set_limits(limits);
+        if let Ok(shared) = self.shared.lock() {
+            shared.store.set_pager_limits(limits.pager_limits());
+        }
+    }
     /// Stream an arbitrarily large input through one private transaction root.
     /// Rows never collect into a transaction-sized Vec; final constraints run
     /// before publication. Existing transactions retain a statement savepoint.
@@ -1432,6 +1791,7 @@ impl Database {
     where
         I: IntoIterator<Item = crate::Result<Row>>,
     {
+        let _resources = resources::enter(&self.resources);
         let entry_control = ExecutionControl::new(
             self.options.execution_limits,
             self.options.cancellation.clone(),
@@ -1472,6 +1832,7 @@ impl Database {
             if tid.is_some() {
                 upgrade_layout(tx, &self.options, self.spill, &b)?;
             }
+            let versioning = tx.versioning()?;
             let auto = definition.columns.iter().position(|c| c.autoincrement);
             let mut auto_base = match (tid, auto) {
                 (_, None) => 0,
@@ -1511,7 +1872,7 @@ impl Database {
                     _ => None,
                 });
                 if let Some(tid) = tid {
-                    let rid = RowId(next(&mut tx.state.next_row)?);
+                    let rid = RowId(tx.allocate_row()?);
                     batch_indexes(
                         &mut batch,
                         &mut tx.rows,
@@ -1520,12 +1881,13 @@ impl Database {
                         &definition,
                         definitions.iter().enumerate(),
                         &row,
+                        versioning,
                     )?;
-                    batch.put(
-                        &mut tx.rows,
-                        row_key(tid, rid),
-                        encode_row(&row, self.options.pager_options.max_value_bytes)?,
-                    )?;
+                    let key = row_key(tid, rid);
+                    let encoded = encode_row(&row, self.options.pager_options.max_value_bytes)?;
+                    let value = write_value(&mut tx.rows, &key, Some(encoded.as_slice()), versioning)?
+                        .ok_or_else(|| sql_error("disk row version disappeared"))?;
+                    batch.put(&mut tx.rows, key, value)?;
                     last = Some(explicit.unwrap_or(rid.0 as i64));
                 } else {
                     let target = tx.state.catalog.get_table_mut(table)?;
@@ -1577,6 +1939,7 @@ impl Database {
             .lock()
             .map_err(|_| Error::new(ErrorKind::Sql, "coordinator poisoned"))?;
         g.next_connection += 1;
+        let resources = Arc::new(ConnectionResources::new(self.options.resource_limits));
         Ok(Self {
             shared: self.shared.clone(),
             tx: None,
@@ -1588,9 +1951,16 @@ impl Database {
             statement_cache: Mutex::default(),
             changes: 0,
             last_insert_rowid: 0,
+            active_writers: self.active_writers.clone(),
+            resources,
         })
     }
-    fn load(shared: &mut Shared, options: Options, spill: Config) -> Result<Snapshot> {
+    fn load(
+        shared: &mut Shared,
+        options: Options,
+        spill: Config,
+        resources: Arc<ConnectionResources>,
+    ) -> Result<Snapshot> {
         let pages = shared.store.snapshot();
         let seq = pages.commit_seq();
         if shared
@@ -1608,10 +1978,13 @@ impl Database {
         Ok(Snapshot {
             state: cached.state.clone(),
             layout: cached.layout.clone(),
+            versioned: Arc::default(),
             pages,
             options,
             spill,
             pragmas: Default::default(),
+            active_writers: shared.writers.counter(),
+            resources,
         })
     }
     fn decode_catalog(pages: &DiskSnapshot, options: &Options) -> Result<State> {
@@ -1642,16 +2015,24 @@ impl Database {
                 state: Arc::new(tx.state.clone()),
                 pages: tx.rows.snapshot(),
                 layout: Arc::default(),
+                versioned: Arc::default(),
                 options: self.options.clone(),
                 spill: self.spill,
                 pragmas: self.pragmas,
+                active_writers: self.active_writers.clone(),
+                resources: self.resources.clone(),
             });
         }
         let mut g = self
             .shared
             .lock()
             .map_err(|_| Error::new(ErrorKind::Sql, "coordinator poisoned"))?;
-        let mut snapshot = Self::load(&mut g, self.options.clone(), self.spill)?;
+        let mut snapshot = Self::load(
+            &mut g,
+            self.options.clone(),
+            self.spill,
+            self.resources.clone(),
+        )?;
         snapshot.pragmas = self.pragmas;
         if self.temp.is_empty() {
             return Ok(snapshot);
@@ -1662,12 +2043,58 @@ impl Database {
             state: Arc::new(state),
             pages: snapshot.pages,
             layout: snapshot.layout,
+            versioned: snapshot.versioned,
             options: snapshot.options,
             spill: snapshot.spill,
             pragmas: self.pragmas,
+            active_writers: snapshot.active_writers,
+            resources: snapshot.resources,
         })
     }
+    /// Oldest commit sequence still pinned by any live snapshot handle.
+    pub fn oldest_pinned_commit_seq(&self) -> Result<Option<u64>> {
+        let g = self
+            .shared
+            .lock()
+            .map_err(|_| Error::new(ErrorKind::Sql, "coordinator poisoned"))?;
+        Ok(g.store.oldest_pinned_commit_seq())
+    }
+    /// Current committed sequence, oldest pinned sequence, pin age and count.
+    pub fn snapshot_metrics(&self) -> Result<SnapshotMetrics> {
+        let g = self
+            .shared
+            .lock()
+            .map_err(|_| Error::new(ErrorKind::Sql, "coordinator poisoned"))?;
+        let current = g.store.live_root()?.generation;
+        let oldest = g.store.oldest_pinned_commit_seq();
+        let age = g.store.oldest_pinned_age();
+        Ok(SnapshotMetrics {
+            current_commit_seq: current,
+            oldest_snapshot_seq: oldest,
+            oldest_snapshot_age: age,
+            retained_bytes: if oldest.is_some_and(|sequence| sequence < current) {
+                g.store.storage_bytes()
+            } else {
+                0
+            },
+            pinned_snapshots: g.store.pinned_snapshots(),
+        })
+    }
+    /// Active write transactions/connections on this shared coordinator.
+    pub fn active_writers(&self) -> usize {
+        self.active_writers.load(Ordering::SeqCst)
+    }
     pub fn begin(&mut self) -> Result<()> {
+        self.begin_with(false)
+    }
+    /// Begin a transaction holding the single-writer lease. In default mode
+    /// this is the same as `begin`; in multi-writer mode it succeeds only when
+    /// no other writer is active and blocks new writers with `Busy` until
+    /// commit, rollback or drop.
+    pub fn begin_single_writer(&mut self) -> Result<()> {
+        self.begin_with(true)
+    }
+    fn begin_with(&mut self, exclusive: bool) -> Result<()> {
         if self.tx.is_some() {
             return Err(Error::new(ErrorKind::Sql, "transaction already active"));
         }
@@ -1675,26 +2102,55 @@ impl Database {
             .shared
             .lock()
             .map_err(|_| Error::new(ErrorKind::Sql, "coordinator poisoned"))?;
-        if g.writer.is_some() {
-            return Err(Error::new(ErrorKind::Busy, "writer is active"));
+        g.writers
+            .begin(self.connection, self.options.multi_writer, exclusive)
+            .map_err(Error::from)?;
+        let result = (|| -> Result<Transaction> {
+            let snapshot = Self::load(
+                &mut g,
+                self.options.clone(),
+                self.spill,
+                self.resources.clone(),
+            )?;
+            // Never modify a database written with an unrecognized index layout.
+            snapshot.index_layout()?;
+            let versioned = snapshot.versioned()?;
+            let base_generation = snapshot.pages.commit_seq();
+            let base_state = snapshot.state.clone();
+            g.ids.observe(base_state.as_ref());
+            let mut state = (*base_state).clone();
+            drop(snapshot);
+            state.catalog.temp = self.temp.clone();
+            let rows = g.store.begin()?;
+            let id = g.next_tx;
+            g.next_tx = g.next_tx.checked_add(1).ok_or_else(|| {
+                Error::new(ErrorKind::ResourceLimit, "transaction identity exhausted")
+            })?;
+            let ids = g.ids.clone();
+            Ok(Transaction {
+                id,
+                state,
+                base_state,
+                base_generation,
+                rows,
+                ids,
+                inserts: Mutex::default(),
+                savepoints: Vec::new(),
+                recheck: false,
+                references_checked: false,
+                versioned,
+            })
+        })();
+        match result {
+            Ok(tx) => {
+                self.tx = Some(tx);
+                Ok(())
+            }
+            Err(error) => {
+                g.writers.end(self.connection);
+                Err(error)
+            }
         }
-        let snapshot = Self::load(&mut g, self.options.clone(), self.spill)?;
-        // Never modify a database written with an unrecognized index layout.
-        snapshot.index_layout()?;
-        let mut state = (*snapshot.state).clone();
-        drop(snapshot);
-        state.catalog.temp = self.temp.clone();
-        let rows = g.store.begin()?;
-        g.writer = Some(self.connection);
-        self.tx = Some(Transaction {
-            state,
-            rows,
-            inserts: Mutex::default(),
-            savepoints: Vec::new(),
-            recheck: false,
-            references_checked: false,
-        });
-        Ok(())
     }
     /// Create a named savepoint inside the active transaction. A savepoint
     /// issued outside a transaction starts one; COMMIT or ROLLBACK ends it.
@@ -1753,14 +2209,14 @@ impl Database {
         self.tx.is_some()
     }
     pub fn rollback(&mut self) -> Result<()> {
-        self.tx = None;
+        let old = self.tx.take();
         let mut g = self
             .shared
             .lock()
             .map_err(|_| Error::new(ErrorKind::Sql, "coordinator poisoned"))?;
-        if g.writer == Some(self.connection) {
-            g.writer = None
-        }
+        g.writers.end(self.connection);
+        drop(g);
+        drop(old);
         Ok(())
     }
     fn validate_boundary(&self, view: &Snapshot, bindings: &Bindings<'_>) -> Result<()> {
@@ -1786,6 +2242,7 @@ impl Database {
         }
     }
     pub fn commit(&mut self) -> Result<CommitReceipt> {
+        let _resources = resources::enter(&self.resources);
         let view = self.snapshot()?;
         let control = ExecutionControl::new(
             self.options.execution_limits,
@@ -1805,23 +2262,72 @@ impl Database {
             .tx
             .as_mut()
             .ok_or_else(|| Error::new(ErrorKind::Sql, "no active transaction"))?;
+        let id = tx.id;
         let temp = tx.state.catalog.temp.clone();
-        let encoded = codec::checkpoint(&tx.state, 0, self.options.max_wal_payload_bytes)?;
-        // Incremental commit: only rewrite the catalog checkpoint when the
-        // schema/metadata state changed; row-only commits add just data pages.
-        if tx.rows.get(&[Value::Integer(META)])?.as_deref() != Some(encoded.as_slice()) {
-            tx.rows.put(vec![Value::Integer(META)], encoded)?;
-        }
-        let tx = self.tx.take().unwrap();
+        // The coordinator lock serializes publication, fast-path checkpoints
+        // and the multi-writer commit sequencer.
         let mut g = self
             .shared
             .lock()
             .map_err(|_| Error::new(ErrorKind::Sql, "coordinator poisoned"))?;
-        let receipt = g.store.commit(tx.rows);
-        g.writer = None;
-        let receipt = receipt?;
-        self.temp = temp;
-        Ok(receipt)
+        if !g.writers.contains(self.connection) {
+            return Err(
+                Error::new(ErrorKind::RetryConflict, "writer lease is not held").transaction(id),
+            );
+        }
+        let live = g.store.live_root().map_err(Error::from)?;
+        if live.generation == tx.base_generation {
+            let encoded = codec::checkpoint(&tx.state, 0, self.options.max_wal_payload_bytes)?;
+            // Incremental commit: only rewrite the catalog checkpoint when the
+            // schema/metadata state changed; row-only commits add just data pages.
+            if tx.rows.get(&[Value::Integer(META)])?.as_deref() != Some(encoded.as_slice()) {
+                tx.rows.put(vec![Value::Integer(META)], encoded)?;
+            }
+            let mut taken = self.tx.take().unwrap();
+            if let Err(error) = gc_versions(&mut taken) {
+                g.writers.end(self.connection);
+                return Err(Error::from(error));
+            }
+            let receipt = g.store.commit(taken.rows);
+            g.writers.end(self.connection);
+            let receipt = receipt.map_err(Error::from)?;
+            drop(g);
+            self.temp = temp;
+            return Ok(receipt);
+        }
+        // Another connection committed since this transaction began. Rebase
+        // under the coordinator lock; conflicts publish nothing and leave the
+        // transaction active for rollback/drop.
+        let current_snapshot = Self::load(
+            &mut g,
+            self.options.clone(),
+            self.spill,
+            self.resources.clone(),
+        )?;
+        let current_state = current_snapshot.state.clone();
+        let current_pages = current_snapshot.pages.clone();
+        let result = writers::rebase_commit(
+            &mut g.store,
+            &*tx,
+            &current_state,
+            &current_pages,
+            &self.options,
+            self.spill,
+            self.pragmas,
+        );
+        drop(current_pages);
+        drop(current_snapshot);
+        match result {
+            Ok(receipt) => {
+                let taken = self.tx.take().unwrap();
+                g.writers.end(self.connection);
+                drop(g);
+                drop(taken);
+                self.temp = temp;
+                Ok(receipt)
+            }
+            Err(error) => Err(Error::from(error).transaction(id)),
+        }
     }
     pub fn checkpoint(&self) -> Result<()> {
         if self.tx.is_some() {
@@ -1830,11 +2336,14 @@ impl Database {
                 "cannot checkpoint active transaction",
             ));
         }
-        self.shared
+        let mut g = self
+            .shared
             .lock()
-            .map_err(|_| Error::new(ErrorKind::Sql, "coordinator poisoned"))?
-            .store
-            .checkpoint()?;
+            .map_err(|_| Error::new(ErrorKind::Sql, "coordinator poisoned"))?;
+        if !g.writers.is_empty() {
+            return Err(Error::new(ErrorKind::Busy, "writer is active"));
+        }
+        g.store.checkpoint()?;
         Ok(())
     }
     pub fn execute_sql(&mut self, sql: &str) -> Result<Vec<QueryResult>> {
@@ -2042,6 +2551,7 @@ impl Database {
         defer: bool,
         guard: Option<&mut MatchGuard>,
     ) -> Result<QueryResult> {
+        let _resources = resources::enter(&self.resources);
         if let Statement::Pragma { name, argument } = s {
             if argument.is_some() && crate::pragma::is_session_setter(name) {
                 return crate::pragma::set_session(name, argument.as_ref(), &mut self.pragmas)
@@ -2224,9 +2734,12 @@ fn view(tx: &Transaction, options: &Options, spill: Config) -> Snapshot {
         state: Arc::new(tx.state.clone()),
         pages: tx.rows.snapshot(),
         layout: Arc::default(),
+        versioned: Arc::default(),
         options: options.clone(),
         spill,
         pragmas: crate::execution::PragmaSettings::default(),
+        active_writers: Arc::new(AtomicUsize::new(0)),
+        resources: resources::current_or_new(options.resource_limits),
     }
 }
 fn table_id(state: &State, name: &str) -> crate::Result<TableId> {
@@ -2237,12 +2750,12 @@ fn table_id(state: &State, name: &str) -> crate::Result<TableId> {
         .ok_or_else(|| sql_error(format!("no such table: {name}")))
 }
 fn get_row(snapshot: &Snapshot, t: TableId, r: RowId) -> crate::Result<Option<Row>> {
-    snapshot
-        .pages
-        .get(&row_key(t, r))
-        .map_err(sql_error)?
-        .map(|b| decode_row(&b))
-        .transpose()
+    let raw = snapshot.pages.get(&row_key(t, r)).map_err(sql_error)?;
+    versions::decode_row_value(
+        raw.as_deref(),
+        snapshot.versioned()?,
+        snapshot.pages.commit_seq(),
+    )
 }
 /// Stage the row and all of its changed secondary entries together. The
 /// statement snapshot supplies the old values for trigger-free mutations.
@@ -2251,14 +2764,21 @@ struct RowWriter<'a> {
     tid: TableId,
     indexes: Vec<super::plan::IndexInfo>,
     batch: PageBatch,
+    versioning: Option<Versioning>,
 }
 impl<'a> RowWriter<'a> {
-    fn new(catalog: &Catalog, table: &'a Table, tid: TableId) -> Self {
+    fn new(
+        catalog: &Catalog,
+        table: &'a Table,
+        tid: TableId,
+        versioning: Option<Versioning>,
+    ) -> Self {
         Self {
             table,
             tid,
             indexes: super::plan::index_definitions(catalog, table),
             batch: PageBatch::default(),
+            versioning,
         }
     }
     fn change(
@@ -2287,13 +2807,15 @@ impl<'a> RowWriter<'a> {
                 {
                     continue;
                 }
-                self.batch
-                    .set(rows, index_key(self.tid, index, rid, &old_key).0, None)
-                    .map_err(sql_error)?;
+                let key = index_key(self.tid, index, rid, &old_key).0;
+                let value = write_value(rows, &key, None, self.versioning)?;
+                self.batch.set(rows, key, value).map_err(sql_error)?;
             }
             if let Some(values) = new_key {
                 let (key, digested) = index_key(self.tid, index, rid, &values);
-                self.batch.put(rows, key, Vec::new()).map_err(sql_error)?;
+                let value = write_value(rows, &key, Some(versions::EMPTY), self.versioning)?
+                    .ok_or_else(|| sql_error("disk index version disappeared"))?;
+                self.batch.put(rows, key, value).map_err(sql_error)?;
                 if digested {
                     self.batch
                         .put(rows, index_flag_key(self.tid, index), vec![1])
@@ -2301,13 +2823,89 @@ impl<'a> RowWriter<'a> {
                 }
             }
         }
-        self.batch
-            .set(rows, row_key(self.tid, rid), encoded)
-            .map_err(sql_error)
+        let key = row_key(self.tid, rid);
+        let value = write_value(rows, &key, encoded.as_deref(), self.versioning)?;
+        self.batch.set(rows, key, value).map_err(sql_error)
     }
     fn finish(mut self, rows: &mut DiskTxn) -> crate::Result<()> {
         self.batch.flush(rows).map_err(sql_error)
     }
+}
+
+fn write_value(
+    rows: &mut DiskTxn,
+    key: &[Value],
+    value: Option<&[u8]>,
+    versioning: Option<Versioning>,
+) -> crate::Result<Option<Vec<u8>>> {
+    match versioning {
+        Some(versioning) => versions::write_record(rows, key, value, versioning),
+        None => Ok(value.map(<[u8]>::to_vec)),
+    }
+}
+
+fn get_row_tx(tx: &Transaction, tid: TableId, rid: RowId) -> crate::Result<Option<Row>> {
+    let raw = tx.rows.get(&row_key(tid, rid)).map_err(sql_error)?;
+    versions::decode_row_value(raw.as_deref(), tx.versioned, tx.rows.sequence())
+}
+
+/// Discard versions no live snapshot can reach once the oldest pin advances.
+/// Called with the coordinator publication lock held; the transaction's own
+/// base pin is released before the watermark is re-read.
+fn gc_versions(tx: &mut Transaction) -> crate::Result<()> {
+    gc_pages(&mut tx.rows)
+}
+
+/// Version cleanup hook shared with the multi-writer rebase path. The caller
+/// must hold the coordinator publication lock. It releases the transaction's
+/// own base pin, then re-reads the watermark from the shared pin registry.
+pub(super) fn gc_pages(rows: &mut DiskTxn) -> crate::Result<()> {
+    rows.release_base_pin();
+    let versioned = match rows
+        .get(&versions::mvcc_marker_key())
+        .map_err(sql_error)?
+        .as_deref()
+    {
+        None => false,
+        Some(versions::MVCC_MARKER) => true,
+        Some(_) => return Err(sql_error("unknown disk MVCC marker")),
+    };
+    if !versioned {
+        return Ok(());
+    }
+    let history = rows
+        .get(&versions::history_marker_key())
+        .map_err(sql_error)?
+        .is_some();
+    let watermark = Versioning::new(rows.sequence(), rows.oldest_pinned_commit_seq()).watermark;
+    if !rows.should_gc_versions(watermark, history) {
+        return Ok(());
+    }
+    let mut batch = PageBatch::default();
+    let mut any_history = false;
+    for (area, minimum_key_len) in [(DATA, 3usize), (INDEX, 4usize)] {
+        let mut cursor = rows.scan(
+            Some(vec![Value::Integer(area)]),
+            Some(vec![Value::Integer(area + 1)]),
+        );
+        for item in &mut cursor {
+            let (key, raw) = item.map_err(sql_error)?;
+            if key.len() < minimum_key_len || key[0] != Value::Integer(area) {
+                return Err(sql_error("invalid disk key in version cleanup"));
+            }
+            let pruned = versions::prune_record(&raw, watermark)?;
+            any_history |= pruned.history;
+            if pruned.changed {
+                batch.set(rows, key, pruned.encoded).map_err(sql_error)?;
+            }
+        }
+    }
+    if !any_history {
+        batch
+            .set(rows, versions::history_marker_key(), None)
+            .map_err(sql_error)?;
+    }
+    batch.flush(rows).map_err(sql_error)
 }
 
 fn write_one(
@@ -2325,13 +2923,9 @@ fn write_one(
         .map(|(name, _)| name)
         .ok_or_else(|| sql_error("missing table identity"))?;
     let table = tx.state.catalog.get_table(name)?;
-    let old = tx
-        .rows
-        .get(&row_key(tid, rid))
-        .map_err(sql_error)?
-        .map(|b| decode_row(&b))
-        .transpose()?;
-    let mut writer = RowWriter::new(&tx.state.catalog, table, tid);
+    let old = get_row_tx(tx, tid, rid)?;
+    let versioning = tx.versioning()?;
+    let mut writer = RowWriter::new(&tx.state.catalog, table, tid, versioning);
     writer.change(&mut tx.rows, rid, old.as_ref(), new, max)?;
     writer.finish(&mut tx.rows)
 }
@@ -2378,18 +2972,20 @@ fn autoincrement_base(tx: &Transaction, table: &Table, tid: TableId) -> crate::R
         .ok_or_else(|| sql_error("missing AUTOINCREMENT primary index"))?;
     let lower = index_prefix(tid, index, &[Value::Integer(base)]);
     let upper = index_prefix(tid, index + 1, &[]);
+    let versioned = tx.versioned;
+    let sequence = tx.rows.sequence();
     let mut cursor = tx.rows.snapshot().scan_reverse(Some(lower), Some(upper));
-    match cursor
-        .next_size(|key, _| match key {
-            [_, _, _, Value::Integer(value), _] => Ok(*value),
-            _ => Err(sql_error("invalid AUTOINCREMENT index key")),
-        })
-        .transpose()
-        .map_err(sql_error)?
-    {
-        Some(value) => value,
-        None => Ok(base),
+    for item in &mut cursor {
+        let (key, value) = item.map_err(sql_error)?;
+        if versioned && !versions::index_live(&value, true, sequence)? {
+            continue;
+        }
+        match key.as_slice() {
+            [_, _, _, Value::Integer(value), _] => return Ok(*value),
+            _ => return Err(sql_error("invalid AUTOINCREMENT index key")),
+        }
     }
+    Ok(base)
 }
 fn store_autoincrement(tx: &mut Transaction, table: &str, base: i64) {
     tx.state.metadata.insert(
@@ -2443,12 +3039,9 @@ fn mutation_record(
     let rid = id(record
         .get(key_count)
         .ok_or_else(|| sql_error("missing mutation identity"))?)?;
-    let bytes = before
-        .pages
-        .get(&row_key(tid, RowId(rid)))
-        .map_err(sql_error)?
+    let row = get_row(before, tid, RowId(rid))?
         .ok_or_else(|| sql_error("missing statement row"))?;
-    Ok((rid, decode_row(&bytes)?))
+    Ok((rid, row))
 }
 
 fn extend_from_scope(
@@ -2551,11 +3144,16 @@ fn disk_conflicts(
         }
         let mut upper = prefix.clone();
         upper.extend([number(u64::MAX), Value::Null]);
+        let versioned = tx.versioned;
+        let sequence = tx.rows.sequence();
         for item in tx.rows.scan(Some(prefix.clone()), Some(upper)) {
             b.step(1)?;
-            let (stored, _) = item.map_err(sql_error)?;
+            let (stored, value) = item.map_err(sql_error)?;
             if stored.len() != prefix_len + 1 || stored[..prefix_len] != prefix[..] {
                 break;
+            }
+            if versioned && !versions::index_live(&value, true, sequence)? {
+                continue;
             }
             let rid = id(&stored[prefix_len])?;
             if skip == Some(rid) {
@@ -2567,9 +3165,9 @@ fn disk_conflicts(
                 Some(batch) => batch.get(&tx.rows, &row_key),
                 None => tx.rows.get(&row_key),
             }
-            .map_err(sql_error)?
-            .ok_or_else(|| sql_error("dangling disk index"))?;
-            let row = decode_row(&bytes)?;
+            .map_err(sql_error)?;
+            let row = versions::decode_row_value(bytes.as_deref(), versioned, sequence)?
+                .ok_or_else(|| sql_error("dangling disk index"))?;
             if crate::conflict::matches(table, key, candidate, &row)? {
                 out.push((index, rid, row));
             }
@@ -2648,7 +3246,7 @@ fn insert_disk_candidate(
     };
     if matches.is_empty() {
         if let Some(writer) = writer {
-            let rid = RowId(next(&mut tx.state.next_row)?);
+            let rid = RowId(tx.allocate_row()?);
             writer.change(
                 &mut tx.rows,
                 rid,
@@ -2677,7 +3275,7 @@ fn insert_disk_candidate(
             spill,
             depth,
         )?;
-        let rid = RowId(next(&mut tx.state.next_row)?);
+        let rid = RowId(tx.allocate_row()?);
         put_row(tx, tid, rid, &row, options)?;
         let after = crate::exec::matching_triggers(
             &tx.state.catalog,
@@ -2833,7 +3431,7 @@ fn insert_disk_candidate(
             for rid in rids {
                 remove_row(tx, tid, RowId(rid))?;
             }
-            let rid = RowId(next(&mut tx.state.next_row)?);
+            let rid = RowId(tx.allocate_row()?);
             put_row(tx, tid, rid, &row, options)?;
             let after = crate::exec::matching_triggers(
                 &tx.state.catalog,
@@ -2964,11 +3562,12 @@ fn mutate_table(
                 )?)
             };
             let algorithm = or_conflict.unwrap_or(ConflictAlgorithm::Abort);
+            let versioning = tx.versioning()?;
             let mut writer = (tx.state.catalog.triggers.is_empty()
                 && upsert.is_none()
                 && algorithm == ConflictAlgorithm::Abort
                 && returning.is_empty())
-            .then(|| RowWriter::new(&tx.state.catalog, &definition, tid));
+            .then(|| RowWriter::new(&tx.state.catalog, &definition, tid, versioning));
             let mut failure = None;
             let mut returned_rows = Vec::new();
             let mut output_bytes = 0usize;
@@ -3088,11 +3687,12 @@ fn mutate_table(
                     "INSERT query width does not match target columns",
                 ));
             }
+            let versioning = tx.versioning()?;
             let mut writer = (tx.state.catalog.triggers.is_empty()
                 && upsert.is_none()
                 && algorithm == ConflictAlgorithm::Abort
                 && returning.is_empty())
-            .then(|| RowWriter::new(&tx.state.catalog, &definition, tid));
+            .then(|| RowWriter::new(&tx.state.catalog, &definition, tid, versioning));
             let mut failure = None;
             let mut returned_rows = Vec::new();
             let mut output_bytes = 0usize;
@@ -3322,12 +3922,13 @@ fn mutate_table(
             }
             let chosen = mutation_order(matched, order_by)?;
             let incremental = local_writes(&tx.state.catalog);
+            let versioning = tx.versioning()?;
             let mut writer = tx
                 .state
                 .catalog
                 .triggers
                 .is_empty()
-                .then(|| RowWriter::new(&tx.state.catalog, &definition, tid));
+                .then(|| RowWriter::new(&tx.state.catalog, &definition, tid, versioning));
             let mut modified = Vec::new();
             let full_check = chosen.len().saturating_sub(offset as u64).min(limit as u64) > 256;
             for record in chosen.iter()?.skip(offset).take(limit) {
@@ -3415,12 +4016,8 @@ fn mutate_table(
                 if !keys.is_empty() {
                     let indexes = conflict_index_numbers(&tx.state.catalog, &definition, &keys)?;
                     for rid in modified {
-                        let bytes = tx
-                            .rows
-                            .get(&row_key(tid, RowId(rid)))
-                            .map_err(sql_error)?
+                        let row = get_row_tx(tx, tid, RowId(rid))?
                             .ok_or_else(|| sql_error("updated row is missing"))?;
-                        let row = decode_row(&bytes)?;
                         let conflicts = disk_conflicts(
                             tx,
                             &definition,
@@ -3505,12 +4102,13 @@ fn mutate_table(
                 keys.push(number(rid));
                 matched.push(&keys)?;
             }
+            let versioning = tx.versioning()?;
             let mut writer = tx
                 .state
                 .catalog
                 .triggers
                 .is_empty()
-                .then(|| RowWriter::new(&tx.state.catalog, &definition, tid));
+                .then(|| RowWriter::new(&tx.state.catalog, &definition, tid, versioning));
             if let Some(check) = &mut guard {
                 check.finish()?;
             }
@@ -3626,6 +4224,8 @@ fn analyze_disk(
 ) -> crate::Result<QueryResult> {
     let targets = crate::stats::analyze_targets(&tx.state.catalog, table).map_err(sql_error)?;
     let mut computed = Vec::with_capacity(targets.len());
+    let versioned = tx.versioned;
+    let sequence = tx.rows.sequence();
     for key in targets {
         let definition = tx
             .state
@@ -3635,18 +4235,59 @@ fn analyze_disk(
             .ok_or_else(|| sql_error(format!("no such table: {key}")))?;
         let tid = table_id(&tx.state, &key)?;
         let definitions = super::plan::index_definitions(&tx.state.catalog, definition);
+        let mut specs: Vec<(String, usize, crate::ast::Collation)> = Vec::new();
+        for info in &definitions {
+            for key in &info.keys {
+                if let crate::ast::Expr::Column { name, .. } = &key.expr {
+                    if let Some(position) = definition.column_index(name) {
+                        let lower = name.to_ascii_lowercase();
+                        if !specs.iter().any(|(existing, _, _)| *existing == lower) {
+                            specs.push((lower, position, key.collation));
+                        }
+                    }
+                }
+            }
+        }
+        let mut sketches: std::collections::BTreeMap<String, crate::stats::ColumnSketch> = specs
+            .iter()
+            .map(|(name, _, _)| (name.clone(), crate::stats::ColumnSketch::new()))
+            .collect();
         let (lo, hi) = row_bounds(tid);
         let mut rows = 0u64;
         for item in tx.rows.scan(Some(lo), Some(hi)) {
             b.step(1)?;
-            let _ = item.map_err(sql_error)?;
+            let (_, value) = item.map_err(sql_error)?;
+            let payload = if versioned {
+                match versions::visible_payload(&value, sequence)? {
+                    Some(payload) => payload,
+                    None => continue,
+                }
+            } else {
+                value.as_slice()
+            };
             rows = rows
                 .checked_add(1)
                 .ok_or_else(|| sql_error("table row count overflow"))?;
+            if !specs.is_empty() {
+                let row = decode_row(payload).map_err(sql_error)?;
+                for (name, position, collation) in &specs {
+                    if let Some(value) = row.get(*position).filter(|value| !value.is_null()) {
+                        sketches
+                            .get_mut(name.as_str())
+                            .expect("column sketch initialized")
+                            .add(collation.normalize(value.clone()));
+                    }
+                }
+            }
+        }
+        let mut columns = std::collections::BTreeMap::new();
+        for (name, sketch) in sketches {
+            columns.insert(name, sketch.finish());
         }
         let mut stats = crate::stats::TableStats {
             rows,
             indexes: std::collections::BTreeMap::new(),
+            columns,
         };
         for (index, info) in definitions.iter().enumerate() {
             if info.keys.is_empty() {
@@ -3668,7 +4309,7 @@ fn analyze_disk(
             let mut last: Vec<Option<Vec<Value>>> = vec![None; info.keys.len()];
             for item in tx.rows.scan(Some(start), Some(end)) {
                 b.step(1)?;
-                let (entry_key, _) = item.map_err(sql_error)?;
+                let (entry_key, value) = item.map_err(sql_error)?;
                 if entry_key.len() < 3
                     || entry_key[0] != Value::Integer(INDEX)
                     || entry_key[1] != table_key
@@ -3678,6 +4319,9 @@ fn analyze_disk(
                 }
                 if entry_key.len() != expected_len {
                     return Err(sql_error("invalid disk index key"));
+                }
+                if versioned && !versions::index_live(&value, true, sequence)? {
+                    continue;
                 }
                 entries = entries
                     .checked_add(1)
@@ -3809,10 +4453,10 @@ fn create_table_as_disk(
             collation: None,
         })
         .collect();
-    let tid = TableId(next(&mut tx.state.next_table)?);
+    let tid = TableId(tx.allocate_table()?);
     let mut column_ids = Vec::with_capacity(defs.len());
     for _ in &defs {
-        column_ids.push(ColumnId(next(&mut tx.state.next_column)?));
+        column_ids.push(ColumnId(tx.allocate_column()?));
     }
     let mut table = Table {
         name: key.clone(),
@@ -3833,6 +4477,7 @@ fn create_table_as_disk(
     // A fresh CTAS table has no indexes. All existing index numbers and
     // keys are unchanged, so only the new table's DATA range needs writes.
     let mut batch = PageBatch::default();
+    let versioning = tx.versioning()?;
     for (count, item) in relation_rows.iter()?.enumerate() {
         let mut row = item?;
         if !infer {
@@ -3843,14 +4488,12 @@ fn create_table_as_disk(
         for (value, ty) in row.iter_mut().zip(&types) {
             *value = value.coerce_to(*ty)?;
         }
-        let rid = RowId(next(&mut tx.state.next_row)?);
-        batch
-            .put(
-                &mut tx.rows,
-                row_key(tid, rid),
-                encode_row(&row, options.pager_options.max_value_bytes)?,
-            )
-            .map_err(sql_error)?;
+        let rid = RowId(tx.allocate_row()?);
+        let key = row_key(tid, rid);
+        let encoded = encode_row(&row, options.pager_options.max_value_bytes)?;
+        let value = write_value(&mut tx.rows, &key, Some(encoded.as_slice()), versioning)?
+            .ok_or_else(|| sql_error("disk row version disappeared"))?;
+        batch.put(&mut tx.rows, key, value).map_err(sql_error)?;
     }
     batch.flush(&mut tx.rows).map_err(sql_error)?;
     tx.state.schema_version = tx
@@ -4672,10 +5315,10 @@ fn schema_change(
         Statement::CreateTable { name, .. } | Statement::CreateConstrainedTable { name, .. } => {
             let name = Catalog::bare_table_name(name);
             if !tx.state.identities.contains_key(&name) {
-                let tid = TableId(next(&mut tx.state.next_table)?);
+                let tid = TableId(tx.allocate_table()?);
                 let mut ids = Vec::new();
                 for _ in &tx.state.catalog.tables[&name].columns {
-                    ids.push(ColumnId(next(&mut tx.state.next_column)?))
+                    ids.push(ColumnId(tx.allocate_column()?))
                 }
                 tx.state.identities.insert(
                     name,
@@ -4717,7 +5360,7 @@ fn schema_change(
                 | AlterTableAction::AddConstraint(_)
                 | AlterTableAction::DropConstraint(_) => {}
                 AlterTableAction::AddColumn(_) | AlterTableAction::AddConstrainedColumn { .. } => {
-                    let cid = ColumnId(next(&mut tx.state.next_column)?);
+                    let cid = ColumnId(tx.allocate_column()?);
                     tx.state
                         .identities
                         .get_mut(&name)
@@ -4739,18 +5382,19 @@ fn schema_change(
                         .clone()
                         .unwrap_or(Value::Null);
                     let tid = table_id(&tx.state, &name)?;
+                    let versioning = tx.versioning()?;
                     let mut batch = PageBatch::default();
                     for row in before.scan_main(&name)? {
                         b.step(1)?;
                         let (rid, mut row) = row?;
                         row.push(value.clone());
-                        batch
-                            .put(
-                                &mut tx.rows,
-                                row_key(tid, RowId(rid)),
-                                encode_row(&row, options.pager_options.max_value_bytes)?,
-                            )
-                            .map_err(sql_error)?;
+                        let key = row_key(tid, RowId(rid));
+                        let encoded =
+                            encode_row(&row, options.pager_options.max_value_bytes)?;
+                        let encoded =
+                            write_value(&mut tx.rows, &key, Some(encoded.as_slice()), versioning)?
+                                .ok_or_else(|| sql_error("disk row version disappeared"))?;
+                        batch.put(&mut tx.rows, key, encoded).map_err(sql_error)?;
                     }
                     batch.flush(&mut tx.rows).map_err(sql_error)?;
                 }
@@ -4768,18 +5412,19 @@ fn schema_change(
                         .columns
                         .remove(position);
                     let tid = table_id(&tx.state, &name)?;
+                    let versioning = tx.versioning()?;
                     let mut batch = PageBatch::default();
                     for row in before.scan_main(&name)? {
                         b.step(1)?;
                         let (rid, mut row) = row?;
                         row.remove(position);
-                        batch
-                            .put(
-                                &mut tx.rows,
-                                row_key(tid, RowId(rid)),
-                                encode_row(&row, options.pager_options.max_value_bytes)?,
-                            )
-                            .map_err(sql_error)?;
+                        let key = row_key(tid, RowId(rid));
+                        let encoded =
+                            encode_row(&row, options.pager_options.max_value_bytes)?;
+                        let encoded =
+                            write_value(&mut tx.rows, &key, Some(encoded.as_slice()), versioning)?
+                                .ok_or_else(|| sql_error("disk row version disappeared"))?;
+                        batch.put(&mut tx.rows, key, encoded).map_err(sql_error)?;
                     }
                     batch.flush(&mut tx.rows).map_err(sql_error)?;
                 }
@@ -5000,8 +5645,12 @@ fn cascade(
     }
     let direct = view(tx, options, spill);
     let temporary = TemporaryStore::new()?;
-    let demands = super::disk_store::DiskStore::create_new(&temporary.0, options.pager_options)
-        .map_err(sql_error)?;
+    let demands = super::disk_store::DiskStore::create_new_with_limits(
+        &temporary.0,
+        options.pager_options,
+        options.resource_limits.pager_limits(),
+    )
+    .map_err(sql_error)?;
     let mut demand_tx = demands.begin().map_err(sql_error)?;
     let definitions = before.state.catalog.constraints.clone();
     let mut converged = false;
@@ -5431,7 +6080,47 @@ fn upgrade_layout(
     spill: Config,
     b: &Bindings<'_>,
 ) -> crate::Result<()> {
-    match tx.rows.get(&layout_marker()).map_err(sql_error)?.as_deref() {
+    let layout = tx.rows.get(&layout_marker()).map_err(sql_error)?;
+    let mvcc = tx
+        .rows
+        .get(&versions::mvcc_marker_key())
+        .map_err(sql_error)?;
+    let versioned = match mvcc.as_deref() {
+        None => false,
+        Some(versions::MVCC_MARKER) => true,
+        Some(_) => return Err(sql_error("unknown disk MVCC marker")),
+    };
+    if !versioned {
+        let sequence = tx.rows.sequence();
+        let rebuild = match layout.as_deref() {
+            Some(INDEX_LAYOUT) => false,
+            Some(b"3") if !json_dependent_schema(&tx.state.catalog) => false,
+            None | Some(b"2" | b"3") => true,
+            _ => return Err(sql_error("unknown disk index layout marker")),
+        };
+        convert_rows_to_versioned(tx, sequence)?;
+        if rebuild {
+            tx.recheck |= json_dependent_schema(&tx.state.catalog);
+            tx.versioned = true;
+            tx.rows
+                .put(versions::mvcc_marker_key(), versions::MVCC_MARKER.to_vec())
+                .map_err(sql_error)?;
+            return rebuild_indexes(tx, options, spill, b);
+        }
+        wrap_index_values(tx, sequence)?;
+        tx.versioned = true;
+        tx.rows
+            .put(versions::mvcc_marker_key(), versions::MVCC_MARKER.to_vec())
+            .map_err(sql_error)?;
+        if layout.as_deref() != Some(INDEX_LAYOUT) {
+            tx.rows
+                .put(layout_marker(), INDEX_LAYOUT.to_vec())
+                .map_err(sql_error)?;
+        }
+        return Ok(());
+    }
+    tx.versioned = true;
+    match layout.as_deref() {
         Some(INDEX_LAYOUT) => Ok(()),
         // Plain layout-3 keys are already current. Avoid a full row scan on
         // the first write to an unrelated (potentially very large) database.
@@ -5445,6 +6134,45 @@ fn upgrade_layout(
         }
         _ => Err(sql_error("unknown disk index layout marker")),
     }
+}
+
+/// Upgrade former unversioned row values to single live version records.
+fn convert_rows_to_versioned(tx: &mut Transaction, sequence: u64) -> crate::Result<()> {
+    let mut batch = PageBatch::default();
+    let mut cursor = tx.rows.scan(
+        Some(vec![Value::Integer(DATA)]),
+        Some(vec![Value::Integer(DATA + 1)]),
+    );
+    for item in &mut cursor {
+        let (key, raw) = item.map_err(sql_error)?;
+        if key.len() != 3 || key[0] != Value::Integer(DATA) {
+            return Err(sql_error("invalid disk row key"));
+        }
+        let wrapped = versions::initial_live(&raw, sequence)?;
+        batch.put(&mut tx.rows, key, wrapped).map_err(sql_error)?;
+    }
+    batch.flush(&mut tx.rows).map_err(sql_error)
+}
+
+/// Upgrade former unversioned live index entries to version records.
+fn wrap_index_values(tx: &mut Transaction, sequence: u64) -> crate::Result<()> {
+    let mut batch = PageBatch::default();
+    let mut cursor = tx.rows.scan(
+        Some(vec![Value::Integer(INDEX)]),
+        Some(vec![Value::Integer(INDEX + 1)]),
+    );
+    for item in &mut cursor {
+        let (key, raw) = item.map_err(sql_error)?;
+        if key.len() < 4 || key[0] != Value::Integer(INDEX) {
+            return Err(sql_error("invalid disk index key"));
+        }
+        if !raw.is_empty() {
+            return Err(sql_error("invalid legacy disk index payload"));
+        }
+        let wrapped = versions::initial_live(versions::EMPTY, sequence)?;
+        batch.put(&mut tx.rows, key, wrapped).map_err(sql_error)?;
+    }
+    batch.flush(&mut tx.rows).map_err(sql_error)
 }
 
 /// Visit only keys. In particular DROP TABLE need not read overflow values.
@@ -5479,6 +6207,7 @@ fn sync_schema_indexes(
     use super::plan::index_definitions;
     let mut batch = PageBatch::default();
     let after = view(tx, options, spill);
+    let versioning = tx.versioning()?;
     let names = after
         .state
         .identities
@@ -5537,6 +6266,7 @@ fn sync_schema_indexes(
                 table,
                 changed.iter().copied(),
                 &row,
+                versioning,
             )?;
         }
     }
@@ -5564,6 +6294,7 @@ fn rebuild_indexes(
     }
     batch.flush(&mut tx.rows).map_err(sql_error)?;
     let snapshot = view(tx, options, spill);
+    let versioning = tx.versioning()?;
     for (name, table) in &snapshot.state.catalog.tables {
         let t = table_id(&snapshot.state, name)?;
         let defs = super::plan::index_definitions(&snapshot.state.catalog, table);
@@ -5578,6 +6309,7 @@ fn rebuild_indexes(
                 table,
                 defs.iter().enumerate(),
                 &row,
+                versioning,
             )?;
         }
     }
@@ -5585,6 +6317,7 @@ fn rebuild_indexes(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn batch_indexes<'a>(
     batch: &mut PageBatch,
     tx: &mut DiskTxn,
@@ -5593,6 +6326,7 @@ fn batch_indexes<'a>(
     table: &Table,
     definitions: impl Iterator<Item = (usize, &'a super::plan::IndexInfo)>,
     row: &Row,
+    versioning: Option<Versioning>,
 ) -> crate::Result<()> {
     for (index, definition) in definitions {
         let Some(values) = crate::index::key_for_parts(
@@ -5605,7 +6339,9 @@ fn batch_indexes<'a>(
             continue;
         };
         let (key, digested) = index_key(t, index, rid, &values);
-        batch.put(tx, key, Vec::new()).map_err(sql_error)?;
+        let value = write_value(tx, &key, Some(versions::EMPTY), versioning)?
+            .ok_or_else(|| sql_error("disk index version disappeared"))?;
+        batch.put(tx, key, value).map_err(sql_error)?;
         if digested {
             batch
                 .put(tx, index_flag_key(t, index), vec![1])

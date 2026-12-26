@@ -78,3 +78,4 @@ pub use v2::disk::Database;
 /// An explicit alias for the primary disk-backed engine.
 pub use v2::disk::Database as DiskDatabase;
 pub use v2::{Error as DatabaseError, Options as DatabaseOptions, Result as DatabaseResult};
+pub use v2::resources::{ResourceLimits, ResourceStats};

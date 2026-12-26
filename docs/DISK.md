@@ -90,6 +90,32 @@ available for reuse. Rollback never truncates the file or erases data.
 Statement and atomic rollback restore private roots and schema frontiers.
 Metadata is bounded and transactional; snapshot metadata borrows its bounded
 schema snapshot. Column/table identities and live row IDs survive reopen.
+Rows and index entries are versioned by commit sequence (`MVC1` records). A
+reader keeps a fixed snapshot sequence and sees the newest version at or below
+it; updates and deletes append versions/tombstones, and old versions are
+discarded once no live snapshot, cursor, read-only reader or writer base pins
+them. `Database::oldest_pinned_commit_seq()`,
+`Snapshot::oldest_pinned_commit_seq()`, `PRAGMA oldest_pinned_commit_seq` and
+`Database::snapshot_metrics()` report the oldest pinned sequence. Files from
+earlier releases remain readable and are upgraded on their first versioned
+write; earlier binaries cannot read files after that upgrade, so keep a backup
+or export before writing with this version.
+
+Independent write connections created by `Database::connect` share one
+coordinator. The default mode keeps the single-writer lease (`Busy` for another
+concurrent writer); `Options.multi_writer`, `Database::open_multi_writer` and
+`Database::create_new_multi_writer` admit concurrent staging transactions on
+private roots, while `Database::begin_single_writer()` still takes the
+exclusive lease. Commits serialize on the publication lock with
+first-committer-wins conflict detection: disjoint row, table, schema and
+metadata changes merge onto the current root and are tagged with the final
+commit sequence; overlapping logical changes return a typed
+`ErrorKind::RetryConflict` without waiting and publish nothing, leaving the
+transaction active for rollback. `Database::active_writers()` and
+`PRAGMA active_writers` report active write transactions. An explicit
+checkpoint rejects the calling connection's active transaction and returns
+`Busy` while another writer is active; a commit's internal checkpoint runs
+under the publication lock on the committed root.
 
 ## File compatibility and migration
 
@@ -110,9 +136,14 @@ packed kinds 4 and 5. The new writer stores short values up to 384 bytes
 inline and uses overflow pages for larger ones. The R2R1 row encoding uses
 variable-length integer fields and preserves floating-point bits. Legacy
 rows remain readable. Existing files can contain both formats after a write.
-Earlier binaries cannot read packed pages. To roll back, use the original
-backup or move compatible schema and data via a SQL dump and restore. Test
-restore separately if the schema uses newer SQL features. SQL dumps do not
+Versioned row and index records (`MVC1`, marker keys `[5]`/`[6]`) follow the
+same upgrade rule: files without the marker remain readable and are converted
+on their first versioned write. New commits may also carry row-level record
+deltas in `DPR2` journal frames and partial page-region writes; earlier binaries
+cannot read DPR2 frames or versioned files or packed pages. The reader still
+accepts legacy `DPR1` journal frames and existing files. To roll back, use the
+original backup or move compatible schema and data via a SQL dump and restore.
+Test restore separately if the schema uses newer SQL features. SQL dumps do not
 preserve every internal identity or item of metadata.
 
 Layout 4 evaluates JSON expressions using the new JSONB representation.
@@ -210,10 +241,17 @@ The path is a small root journal. `.pages` contains immutable COW pages;
 `.checkpoint` contains a compact descriptor and `.pages.root` is a redundant
 manifest. Keep journal, checkpoint and page file together. Copying one live
 file independently is not a backup. Use `export` for a consistent exact snapshot.
-Pages are synced before the root descriptor WAL is appended/synced. That WAL
-sync decides commit. Manifest failure afterward preserves the successful receipt
-and fences writes until reopen; uncertain WAL writes return OutcomeUnknown.
-Recovery streams journal records and retains the last valid root descriptor.
+Shadow pages write only changed page regions: new pages extend the file to a
+full slot and write the header plus used payload, while reused pages write only
+differing header and payload spans; the checksum still covers the whole page.
+Commits record row-level record deltas in a `DPR2` journal frame when they fit
+the 64 KiB frame budget and fall back to the 44-byte `DPR1` root record for
+large transactions. Pages are synced before the root descriptor WAL is
+appended/synced. That WAL sync decides commit. Ordinary commits defer the
+redundant root manifest; checkpoints, clean close and writable opens refresh it.
+Manifest failure during publication preserves the successful receipt and fences
+writes until reopen; uncertain WAL writes return OutcomeUnknown. Recovery
+streams journal records and retains the last valid root descriptor.
 Checkpoint rotates descriptors without serializing all rows. Old roots retain
 the page-file lease; pages reachable from a live snapshot are never overwritten.
 Commits reuse pages orphaned by the transaction in place only after the root
@@ -280,11 +318,16 @@ through scans and rebuild as marker `3` on their first write.
 ### Commit, checkpoint and recovery protocol
 
 WAL frame headers and commit markers carry versioned magic, lengths, transaction
-and commit sequence numbers and CRC-32C checksums. Recovery validates the header,
-checkpoint frontier and every complete frame; it rejects duplicate or gapped
-commit sequences, corrupt headers/markers and frames above the configured limit.
-Only an incomplete final frame is treated as a torn tail: it is truncated and
-synced, the operation is repeatable, and committed bytes are never replaced.
+and commit sequence numbers and CRC-32C checksums. Disk frames are legacy
+44-byte `DPR1` root records or `DPR2` records adding sorted row-level deltas,
+within the 64 KiB frame limit; oversized transactions fall back to `DPR1`.
+Recovery validates the header, checkpoint frontier and every complete frame; it
+rejects duplicate or gapped commit sequences, corrupt non-final
+headers/markers, malformed delta records and frames above the configured limit.
+A trailing frame whose declared extent ends at EOF with an invalid header,
+commit marker or checksum is treated as a torn tail: writable open truncates
+and syncs it, read-only open skips it, the operation is repeatable, and
+committed bytes are never replaced.
 Checkpoint descriptors carry the page-file identity, sequence, payload length,
 completion marker and checksum; truncated, trailing, mismatched or oversized
 checkpoint files fail closed, and the WAL header sequence may not be ahead of or
@@ -294,13 +337,25 @@ Checkpoint publication syncs and replaces `.checkpoint` before rotating the WAL
 header. Any failure after a rename is reported as `OutcomeUnknown` and fences
 further writes until reopen, while recovery selects the newest complete
 checksummed root descriptor (old or new). The page manifest `.pages.root` is
-redundant once the WAL descriptor is durable: a manifest write, rename or
-directory-sync failure keeps the acknowledged receipt, and reopen repins the
-manifest from the authoritative WAL root. Page data is synced before any root
-publication; page checksum, identity, generation and snapshot-frontier checks
-fail closed on corrupt or reused pages. Unknown commit outcomes require
-drop/reopen; recovery preserves either the complete old or complete new root,
-and a fresh commit can then continue with the next monotonic sequence.
+redundant once the WAL descriptor is durable and is not rewritten on ordinary
+commits: a manifest write, rename or directory-sync failure keeps the
+acknowledged receipt, manifest publication happens at checkpoints, clean close
+and writable opens, and reopen repins the manifest from the authoritative WAL
+root. A stale manifest older than the journal root is valid and repaired by the
+next writable open. Page data is synced before any root publication; page
+checksum, identity, generation and snapshot-frontier checks fail closed on
+corrupt or reused pages. Unknown commit outcomes require drop/reopen; recovery
+preserves either the complete old or complete new root, and a fresh commit can
+then continue with the next monotonic sequence.
+
+Read-only inspection is available through `Database::recovery_report()`,
+`Database::recovery_report_file(path)` and `rusql DATABASE --recovery-report`,
+which report what recovery would replay or truncate (frames, commit sequences,
+torn tail, checkpoint frontier, page tail and manifest re-pin) without creating,
+locking, repairing or rewriting any file. Deterministic fault injection adds
+partial-sector/torn writes, short/zero/disk-full writes, dropped and reordered
+fsyncs, and crashes during recovery at every durable publication boundary;
+recovered state is compared with a clean run and passes the storage verifier.
 
 Each page-file header and every 4096-byte page carries a CRC-32C checksum. Page
 magic, type, reserved bytes, payload length and identity are validated on every
@@ -328,9 +383,11 @@ cross-platform child-process interruptions at every atomic export barrier
 (write, sync, link and directory sync) and every migration marker/publication
 step, plus observer-error cleanup, cancellation cleanup, symlink and sidecar
 overlap rejection. See `tests/wal_crash.rs`, `tests/wal_recovery.rs`,
-`tests/disk_store.rs`, `tests/disk_reclaim.rs`, `tests/pager.rs` and
-`tests/disk_migration.rs`. Failures are injected through per-instance
-callbacks; production code reads no environment-controlled fault switches.
+`tests/disk_store.rs`, `tests/disk_reclaim.rs`, `tests/pager.rs`,
+`tests/disk_migration.rs`, `tests/recovery_report.rs`, `tests/torn_recovery.rs`,
+`tests/disk_delta.rs` and `tests/storage_contract.rs`. Failures are injected
+through per-instance callbacks; production code reads no environment-controlled
+fault switches.
 
 ## Migration and export
 

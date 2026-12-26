@@ -250,3 +250,145 @@ fn concurrency_stress_fuzz_target() {
         "{diag}"
     );
 }
+
+#[test]
+fn concurrent_writers_stress_target() {
+    const WRITERS_SEED: u64 = 0xc0c0_0009_5eed_000d;
+    let target = "concurrent_writers_stress";
+    let seed = seed(WRITERS_SEED);
+    let mut rng = Rng::new(seed);
+    let writers = 3usize;
+    let rows_per_writer = 4usize;
+    let steps = 2 + rng.below(3);
+    let temp = TempDir::new("writers-stress");
+    let path = temp.path("db");
+    let mut db = DiskDatabase::open_multi_writer(&path).unwrap();
+    db.execute_batch(
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER NOT NULL);
+         CREATE TABLE u(id INTEGER PRIMARY KEY, v INTEGER NOT NULL);",
+    )
+    .unwrap();
+    db.begin().unwrap();
+    for writer in 0..writers {
+        for row in 0..rows_per_writer {
+            let id = (writer * rows_per_writer + row) as i64;
+            db.execute_params(
+                "INSERT INTO t VALUES (?, 0)",
+                &[Value::Integer(id)],
+            )
+            .unwrap();
+            db.execute_params(
+                "INSERT INTO u VALUES (?, 0)",
+                &[Value::Integer(id)],
+            )
+            .unwrap();
+        }
+    }
+    db.commit().unwrap();
+    let barrier = Arc::new(Barrier::new(writers + 1));
+    let mut handles = Vec::new();
+    for writer in 0..writers {
+        let mut connection = db.connect().unwrap();
+        let barrier = barrier.clone();
+        let writer_seed = seed ^ ((writer as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        handles.push(std::thread::spawn(move || {
+            let mut local = Rng::new(writer_seed);
+            barrier.wait();
+            for _ in 0..steps {
+                connection.begin().unwrap();
+                for row in 0..rows_per_writer {
+                    let id = (writer * rows_per_writer + row) as i64;
+                    if writer % 2 == 0 {
+                        connection
+                            .execute_params(
+                                "UPDATE t SET v = v + 1 WHERE id = ?",
+                                &[Value::Integer(id)],
+                            )
+                            .unwrap();
+                    } else {
+                        connection
+                            .execute_params(
+                                "UPDATE u SET v = v + 1 WHERE id = ?",
+                                &[Value::Integer(id)],
+                            )
+                            .unwrap();
+                    }
+                    if local.below(4) == 0 {
+                        std::thread::yield_now();
+                    }
+                }
+                connection.commit().unwrap();
+            }
+            connection.begin().unwrap();
+            let count = match connection
+                .execute_sql("PRAGMA active_writers")
+                .unwrap()
+                .remove(0)
+            {
+                QueryResult::Select { rows, .. } => rows[0][0].as_i64().unwrap(),
+                other => panic!("expected PRAGMA SELECT, got {other:?}"),
+            };
+            assert!(
+                (1..=writers as i64).contains(&count),
+                "active writer count {count} outside 1..={writers}"
+            );
+            connection.rollback().unwrap();
+        }));
+    }
+    barrier.wait();
+    for handle in handles {
+        handle.join().unwrap();
+    }
+    let diag = diagnostic(
+        seed,
+        target,
+        0,
+        &format!("writers={writers} rows_per_writer={rows_per_writer} steps={steps}"),
+    );
+    assert_eq!(db.active_writers(), 0, "{diag}");
+    assert_eq!(
+        db.query("SELECT SUM(v), COUNT(*) FROM t")
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap(),
+        vec![
+            Value::Integer((writers - writers / 2) as i64 * rows_per_writer as i64 * steps as i64),
+            Value::Integer((writers * rows_per_writer) as i64)
+        ],
+        "{diag}"
+    );
+    assert_eq!(
+        db.query("SELECT SUM(v), COUNT(*) FROM u")
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap(),
+        vec![
+            Value::Integer((writers / 2) as i64 * rows_per_writer as i64 * steps as i64),
+            Value::Integer((writers * rows_per_writer) as i64)
+        ],
+        "{diag}"
+    );
+    db.query("PRAGMA integrity_check").unwrap().count();
+    assert_eq!(
+        db.query("PRAGMA active_writers")
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap(),
+        vec![Value::Integer(0)],
+        "{diag}"
+    );
+    drop(db);
+    let db = DiskDatabase::open(&path).unwrap();
+    assert_eq!(
+        db.query("SELECT COUNT(*) FROM t")
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap(),
+        vec![Value::Integer((writers * rows_per_writer) as i64)],
+        "{diag}"
+    );
+}

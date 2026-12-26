@@ -26,6 +26,7 @@ struct Args {
     interactive: Option<bool>,
     checkpoint: bool,
     verify_storage: bool,
+    recovery_report: bool,
     cache_pages: Option<usize>,
     sort_bytes: Option<usize>,
     import: Option<String>,
@@ -47,7 +48,7 @@ enum Input {
 }
 
 const HELP: &str = "rusql DATABASE [-e SQL | -f FILE] [--atomic] [--checkpoint]
-rusql DATABASE --verify-storage
+rusql DATABASE --verify-storage | --recovery-report
 rusql (--agent | --mcp) DATABASE [--table NAME] [--max-rows N] [--max-bytes N]
       [--max-steps N] [--timeout-ms N] [--max-changes N]
       [--preview-only | --allow-write] [--write-table NAME] [--insert-only]
@@ -72,6 +73,9 @@ writes a compacted fresh database with dead pages removed.
 --verify-storage walks the journal, checkpoint, page file, root manifest
 and free list without repairing anything and names every violated
 invariant; it exits nonzero when any invariant is violated.
+--recovery-report walks the same files without opening or repairing them
+and shows what recovery would replay or truncate; it exits nonzero when
+any invariant is violated.
 Output flags: -header | -noheader, -list | -tabs | -csv, -separator S,
 -nullvalue TEXT, -cmd COMMAND (run before input).
 PRAGMA setters: foreign_keys=ON|OFF, case_sensitive_like=ON|OFF,
@@ -205,6 +209,7 @@ pub fn run() -> Result<(), String> {
             "-batch" | "--batch" if !positional => args.interactive = Some(false),
             "--checkpoint" if !positional => args.checkpoint = true,
             "--verify-storage" if !positional => args.verify_storage = true,
+            "--recovery-report" if !positional => args.recovery_report = true,
             "-header" if !positional => args.headers = Some(true),
             "-noheader" if !positional => args.headers = Some(false),
             "-csv" if !positional => args.mode = Some("csv".into()),
@@ -287,6 +292,9 @@ pub fn run() -> Result<(), String> {
         }
     }
     let path = args.path.ok_or("a disk database path is required")?;
+    if args.verify_storage && args.recovery_report {
+        return Err("choose either --verify-storage or --recovery-report".into());
+    }
     if args.verify_storage {
         let exclusive = args.input.is_some()
             || args.import.is_some()
@@ -309,6 +317,32 @@ pub fn run() -> Result<(), String> {
         }
         return Err(format!(
             "storage verification failed: {} violated invariant(s)",
+            report.violations.len()
+        ));
+    }
+    if args.recovery_report {
+        let exclusive = args.input.is_some()
+            || args.import.is_some()
+            || args.export.is_some()
+            || args.vacuum.is_some()
+            || args.checkpoint
+            || args.atomic
+            || !args.commands.is_empty();
+        if exclusive {
+            return Err(
+                "--recovery-report cannot be combined with SQL, import, export, vacuum or --atomic"
+                    .into(),
+            );
+        }
+        // Runs before any open: the recovery report is read-only and never
+        // creates, truncates, repairs, rewrites or locks the database.
+        let report = Database::recovery_report_file(&path).map_err(|error| error.to_string())?;
+        println!("{}", report.render());
+        if report.is_ok() {
+            return Ok(());
+        }
+        return Err(format!(
+            "recovery report found {} violated invariant(s)",
             report.violations.len()
         ));
     }

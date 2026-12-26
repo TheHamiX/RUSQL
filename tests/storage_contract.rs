@@ -373,6 +373,39 @@ fn a_torn_journal_tail_is_a_note_and_is_not_truncated() {
     assert!(report.notes.is_empty(), "{}", report.render());
 }
 
+#[test]
+fn a_corrupt_final_frame_is_a_torn_tail_note_and_recovers_prefix() {
+    let scratch = seeded("corrupt-final");
+    let frames_before = gather(scratch.path()).stats.wal_frames;
+    patch(scratch.path(), "", |bytes| {
+        let frames = wal_frames(bytes);
+        let (at, len) = *frames.last().unwrap();
+        let last = at + 40 + len + 23;
+        bytes[last] ^= 1;
+    });
+    let before = family_bytes(scratch.path());
+    let report = gather(scratch.path());
+    assert_eq!(report.stats.wal_frames, frames_before - 1);
+    assert!(
+        report.notes.iter().any(|note| note.contains("torn")),
+        "{}",
+        report.render()
+    );
+    assert!(
+        !report
+            .violated()
+            .iter()
+            .any(|name| name.starts_with("wal.frame.")),
+        "{}",
+        report.render()
+    );
+    assert_eq!(before, family_bytes(scratch.path()));
+    drop(Database::open(scratch.path()).unwrap());
+    let recovered = gather(scratch.path());
+    assert!(recovered.is_ok(), "{}", recovered.render());
+    assert_eq!(recovered.stats.wal_frames, frames_before - 1);
+}
+
 // ---------------------------------------------------------------- journal
 
 #[test]
@@ -428,11 +461,11 @@ fn journal_header_and_frame_invariants_are_named() {
     let report = gather(scratch.path());
     assert_named(&report, "wal.frame.sequence");
 
-    // Frame payload over the 44-byte disk-root limit.
+    // Frame payload over the disk frame limit.
     let scratch = seeded("wal-limit");
     patch(scratch.path(), "", |bytes| {
         let (at, _) = wal_frames(bytes)[0];
-        bytes[at + 8..at + 16].copy_from_slice(&500u64.to_le_bytes());
+        bytes[at + 8..at + 16].copy_from_slice(&(64u64 * 1024 + 1).to_le_bytes());
         fix_frame_header_crc(bytes, at);
     });
     let report = gather(scratch.path());

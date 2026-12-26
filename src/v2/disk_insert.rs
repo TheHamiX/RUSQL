@@ -1,6 +1,7 @@
 //! Combine successive single-row statements on a private transaction root.
 //! Every SQL check happens before adding a row. Materialize at each visibility
 //! boundary, so snapshots never share mutable state with a later statement.
+use super::versions;
 use super::*;
 
 /// The plan is local to a run of inserts. A schema change, savepoint, or
@@ -77,6 +78,9 @@ impl Transaction {
         let Some(definition) = catalog.tables.get(&name) else {
             return Ok(None);
         };
+        let Some(versioning) = self.versioning()? else {
+            return Ok(None);
+        };
         let mut buffer = self
             .inserts
             .lock()
@@ -150,14 +154,13 @@ impl Transaction {
                     }
                     let mut end = prefix.clone();
                     end.extend([number(u64::MAX), Value::Null]);
-                    Ok(Some(
-                        self.rows
-                            .scan(Some(prefix), Some(end))
-                            .next()
-                            .transpose()
-                            .map_err(sql_error)?
-                            .is_some(),
-                    ))
+                    for item in self.rows.scan(Some(prefix), Some(end)) {
+                        let (_stored, value) = item.map_err(sql_error)?;
+                        if versions::index_live(&value, true, versioning.seq)? {
+                            return Ok(Some(true));
+                        }
+                    }
+                    Ok(Some(false))
                 })?;
                 match present {
                     None => return Ok(None),
@@ -171,8 +174,12 @@ impl Transaction {
                 }
             }
         }
-        let mut next_row = self.state.next_row;
-        let rid = RowId(next(&mut next_row)?);
+        let next_row = self
+            .ids
+            .allocate_row()
+            .ok_or_else(|| sql_error("identity space exhausted"))?;
+        let rid = RowId(next_row);
+        let next_row = self.state.next_row.max(next_row);
         let rowid = match plan.rowid.and_then(|i| row.get(i)) {
             Some(Value::Integer(n)) => *n,
             _ => rid.0 as i64,
@@ -193,14 +200,21 @@ impl Transaction {
                 if !crate::storage::pager::key_fits(&key) {
                     return Err(sql_error("index key does not fit a page").into());
                 }
-                entries.push((key, Vec::new()));
+                let value =
+                    versions::write_record(&mut self.rows, &key, Some(versions::EMPTY), versioning)?
+                        .ok_or_else(|| sql_error("disk index version disappeared"))?;
+                entries.push((key, value));
                 if digested {
                     entries.push((index_flag_key(plan.tid, i), vec![1]));
                 }
             }
         }
         b.step(0)?;
-        batch.put(&mut self.rows, row_key(plan.tid, rid), encoded)?;
+        let key = row_key(plan.tid, rid);
+        let value =
+            versions::write_record(&mut self.rows, &key, Some(encoded.as_slice()), versioning)?
+                .ok_or_else(|| sql_error("disk row version disappeared"))?;
+        batch.put(&mut self.rows, key, value)?;
         for (key, value) in entries {
             batch.put(&mut self.rows, key, value)?;
         }
@@ -368,7 +382,7 @@ mod tests {
             assert!(result.is_err());
             assert!(!db.in_transaction(), "bulk={bulk}");
             assert_eq!(db.query("SELECT id FROM t").unwrap().count(), 0);
-            assert!(db.shared.lock().unwrap().writer.is_none());
+            assert!(db.shared.lock().unwrap().writers.is_empty());
             // I/O failures fence the store for all connections until reopen.
             // A leaked write lease would return Busy before reaching the fence.
             assert_eq!(peer.begin().unwrap_err().kind, ErrorKind::OutcomeUnknown);

@@ -23,6 +23,7 @@ pub(crate) mod verify;
 use search::ReadNode;
 const PAGE: usize = 4096;
 const PAYLOAD: usize = PAGE - 48;
+const MAX_DELTA_KEYS: usize = 2048;
 static CACHE_HITS: AtomicU64 = AtomicU64::new(0);
 static CACHE_MISSES: AtomicU64 = AtomicU64::new(0);
 
@@ -70,6 +71,52 @@ impl Default for PagerOptions {
         }
     }
 }
+/// Pager-side resource settings derived from connection resource limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PagerLimits {
+    pub max_cache_bytes: usize,
+    pub free_reclaim_threshold: usize,
+    pub free_reclaim_target: usize,
+}
+impl Default for PagerLimits {
+    fn default() -> Self {
+        Self {
+            max_cache_bytes: 64 * 1024 * 1024,
+            free_reclaim_threshold: 1024,
+            free_reclaim_target: 256,
+        }
+    }
+}
+/// Live decode-cache and free-page accounting from one pager instance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PagerStats {
+    pub cached_pages: usize,
+    pub cache_bytes: usize,
+    pub cache_peak_bytes: usize,
+    pub cache_limit_bytes: usize,
+    pub free_pages: usize,
+    pub reclaimed_pages: u64,
+    pub free_reclaim_threshold: usize,
+    pub free_reclaim_target: usize,
+}
+impl Default for PagerStats {
+    fn default() -> Self {
+        Self {
+            cached_pages: 0,
+            cache_bytes: 0,
+            cache_peak_bytes: 0,
+            cache_limit_bytes: PagerLimits::default().max_cache_bytes,
+            free_pages: 0,
+            reclaimed_pages: 0,
+            free_reclaim_threshold: PagerLimits::default().free_reclaim_threshold,
+            free_reclaim_target: PagerLimits::default().free_reclaim_target,
+        }
+    }
+}
+const PAGE_ALLOC_BYTES: usize =
+    std::mem::size_of::<[u8; PAGE]>() + 2 * std::mem::size_of::<usize>();
+const DECODED_ALLOC_BYTES: usize =
+    std::mem::size_of::<ReadNode>() + 2 * std::mem::size_of::<usize>();
 #[derive(Clone)]
 struct ValueRef {
     page: PageId,
@@ -114,6 +161,13 @@ struct Inner {
     writers: usize,
     /// Live snapshots include cursors on unpublished private roots.
     live: Arc<AtomicUsize>,
+    /// Disk-engine shadow maps write only changed page regions.
+    partial_pages: bool,
+    cache_budget_bytes: usize,
+    cache_peak_bytes: usize,
+    free_reclaim_threshold: usize,
+    free_reclaim_target: usize,
+    reclaimed_pages: u64,
 }
 impl Drop for Inner {
     fn drop(&mut self) {
@@ -179,6 +233,10 @@ pub(crate) struct PagerWrite {
     failed: bool,
     identity: Arc<()>,
     edits: ShadowPages,
+    /// Keys touched by this transaction, bounded so row-delta records stay
+    /// small; an overflow falls back to a root-only WAL frame.
+    delta_keys: Vec<Key>,
+    delta_overflow: bool,
 }
 
 #[derive(Default)]
@@ -229,7 +287,15 @@ fn observe_recovery(observer: Option<&PagerObserver>, barrier: PagerBarrier) -> 
 }
 impl PagedMap {
     pub fn open(path: &Path, options: PagerOptions) -> StorageResult<Self> {
-        Self::open_mode_root(path, options, OpenMode::OpenOrCreate, false, None, None)
+        Self::open_mode_root(
+            path,
+            options,
+            OpenMode::OpenOrCreate,
+            false,
+            None,
+            None,
+            PagerLimits::default(),
+        )
     }
     /// Open with a per-instance observer that also sees recovery boundaries.
     pub fn open_with_observer(
@@ -237,20 +303,37 @@ impl PagedMap {
         options: PagerOptions,
         observer: Option<PagerObserver>,
     ) -> StorageResult<Self> {
-        Self::open_mode_root(path, options, OpenMode::OpenOrCreate, false, None, observer)
+        Self::open_mode_root(
+            path,
+            options,
+            OpenMode::OpenOrCreate,
+            false,
+            None,
+            observer,
+            PagerLimits::default(),
+        )
     }
     /// Exclusively create a store while holding the destination owner lock.
     pub fn create_new(path: &Path, options: PagerOptions) -> StorageResult<Self> {
-        Self::open_mode_root(path, options, OpenMode::CreateNew, false, None, None)
+        Self::open_mode_root(
+            path,
+            options,
+            OpenMode::CreateNew,
+            false,
+            None,
+            None,
+            PagerLimits::default(),
+        )
     }
-    pub(crate) fn open_shadow(
+    pub(crate) fn open_shadow_with_limits(
         path: &Path,
         options: PagerOptions,
         mode: OpenMode,
         root: Option<PagerRoot>,
         observer: Option<PagerObserver>,
+        limits: PagerLimits,
     ) -> StorageResult<Self> {
-        Self::open_mode_root(path, options, mode, true, root, observer)
+        Self::open_mode_root(path, options, mode, true, root, observer, limits)
     }
     fn open_mode_root(
         path: &Path,
@@ -259,6 +342,7 @@ impl PagedMap {
         shadow: bool,
         authoritative: Option<PagerRoot>,
         observer: Option<PagerObserver>,
+        limits: PagerLimits,
     ) -> StorageResult<Self> {
         ensure_persistent_platform()?;
         if options.cache_pages == 0 || options.max_value_bytes == 0 {
@@ -407,6 +491,14 @@ impl PagedMap {
                     checkpoint_page: 0,
                     writers: 0,
                     live: Arc::new(AtomicUsize::new(0)),
+                    partial_pages: shadow,
+                    cache_budget_bytes: limits.max_cache_bytes,
+                    cache_peak_bytes: 0,
+                    free_reclaim_threshold: limits.free_reclaim_threshold,
+                    free_reclaim_target: limits
+                        .free_reclaim_target
+                        .min(limits.free_reclaim_threshold),
+                    reclaimed_pages: 0,
                 };
                 let db = Self {
                     inner: Arc::new(Mutex::new(inner)),
@@ -539,6 +631,8 @@ impl PagedMap {
             failed: false,
             identity: Arc::new(()),
             edits: ShadowPages::default(),
+            delta_keys: Vec::new(),
+            delta_overflow: false,
         })
     }
     pub(crate) fn snapshot_at(&self, root: PagerRoot) -> StorageResult<PagedSnapshot> {
@@ -570,6 +664,28 @@ impl PagedMap {
         self.seq = root.generation;
         self.lsn = root.lsn;
         self.poisoned = true;
+        self.write_manifest(root)?;
+        self.poisoned = false;
+        Ok(())
+    }
+    /// Install the live root without publishing the redundant manifest. The
+    /// journal root descriptor is authoritative; a later checkpoint, clean
+    /// close or writable open repairs the older manifest.
+    pub(crate) fn install_shadow_deferred(&mut self, root: PagerRoot) -> StorageResult<()> {
+        let inner = self
+            .inner
+            .lock()
+            .map_err(|_| corrupt("pager lock poisoned"))?;
+        if root.id != inner.id {
+            return Err(corrupt("root belongs to another page file"));
+        }
+        self.root = root.root;
+        self.seq = root.generation;
+        self.lsn = root.lsn;
+        Ok(())
+    }
+    /// Atomically publish the redundant root manifest for `root`.
+    pub(crate) fn write_manifest(&mut self, root: PagerRoot) -> StorageResult<()> {
         let inner = self
             .inner
             .lock()
@@ -586,11 +702,23 @@ impl PagedMap {
         )
         .map_err(unknown)?;
         inner.observe(PagerBarrier::AfterRootPublish)?;
-        self.poisoned = false;
         Ok(())
     }
     pub fn cached_pages(&self) -> usize {
         self.inner.lock().map(|i| i.cache.len()).unwrap_or(0)
+    }
+    /// Current pager cache and free-page accounting.
+    pub fn stats(&self) -> PagerStats {
+        self.inner
+            .lock()
+            .map(|inner| inner.stats())
+            .unwrap_or_default()
+    }
+    /// Update cache and free-page reclamation budgets on this pager.
+    pub fn set_limits(&self, limits: PagerLimits) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.apply_limits(limits);
+        }
     }
     /// Pages the live connection may reuse in place. Only the open handle has
     /// this list; a fresh process rebuilds it as transactions release pages.
@@ -731,6 +859,117 @@ fn unknown(e: io::Error) -> StorageError {
     err(StorageErrorKind::OutcomeUnknown, e.to_string())
 }
 impl Inner {
+    fn cached_bytes(&self) -> usize {
+        self.cache.values().fold(0usize, |total, entry| {
+            let decoded = entry.decoded.as_ref().map_or(0, |node| {
+                DECODED_ALLOC_BYTES.saturating_add(node.heap_bytes())
+            });
+            total
+                .saturating_add(PAGE_ALLOC_BYTES)
+                .saturating_add(decoded)
+        })
+    }
+    fn update_cache_peak(&mut self) {
+        let used = self.cached_bytes();
+        self.cache_peak_bytes = self.cache_peak_bytes.max(used);
+    }
+    /// Evict one unpinned cache entry, preferring the queue with spare room.
+    /// Returns false when every candidate is pinned or excluded.
+    fn evict_cache_entry(&mut self, exclude: Option<PageId>) -> bool {
+        let reserved = self
+            .options
+            .cache_pages
+            .div_ceil(8)
+            .max(2)
+            .min(self.options.cache_pages.div_ceil(2));
+        let first = usize::from(self.recency[0].len() < reserved);
+        for queue in [first, 1 - first] {
+            let victim = self.recency[queue]
+                .iter()
+                .find(|(_, page)| {
+                    Some(*page) != exclude
+                        && self
+                            .cache
+                            .get(page)
+                            .is_some_and(|entry| Arc::strong_count(&entry.bytes) == 1)
+                })
+                .copied();
+            if let Some(key) = victim {
+                self.recency[queue].remove(&key);
+                self.cache.remove(&key.1);
+                return true;
+            }
+        }
+        false
+    }
+    fn apply_limits(&mut self, limits: PagerLimits) {
+        self.cache_budget_bytes = limits.max_cache_bytes;
+        self.free_reclaim_threshold = limits.free_reclaim_threshold;
+        self.free_reclaim_target = limits
+            .free_reclaim_target
+            .min(limits.free_reclaim_threshold);
+        while self.cached_bytes() > self.cache_budget_bytes && !self.cache.is_empty() {
+            if !self.evict_cache_entry(None) {
+                break;
+            }
+        }
+    }
+    fn stats(&self) -> PagerStats {
+        PagerStats {
+            cached_pages: self.cache.len(),
+            cache_bytes: self.cached_bytes(),
+            cache_peak_bytes: self.cache_peak_bytes.max(self.cached_bytes()),
+            cache_limit_bytes: self.cache_budget_bytes,
+            free_pages: self.free.len(),
+            reclaimed_pages: self.reclaimed_pages,
+            free_reclaim_threshold: self.free_reclaim_threshold,
+            free_reclaim_target: self.free_reclaim_target,
+        }
+    }
+    /// Truncate trailing free pages when the free list exceeds the configured
+    /// threshold. Only pages no live reader can reach are eligible: callers
+    /// invoke this while no snapshots are alive. Non-tail free pages remain on
+    /// the free list for in-place reuse.
+    fn reclaim_tail(&mut self) {
+        if self.free.len() < self.free_reclaim_threshold {
+            return;
+        }
+        let Ok(metadata) = self.file.metadata() else {
+            return;
+        };
+        let length = metadata.len();
+        if length <= PAGE as u64 || length % PAGE as u64 != 0 {
+            return;
+        }
+        let mut last = length / PAGE as u64;
+        let mut removed = Vec::new();
+        while last > 1
+            && self.free.len() > self.free_reclaim_target
+            && self.free.contains(&(last - 1))
+            && last - 1 != self.checkpoint_page
+        {
+            let page = last - 1;
+            self.free.remove(&page);
+            if let Some(entry) = self.cache.remove(&page) {
+                self.recency[queue(entry.bytes[4])].remove(&(entry.tick, page));
+            }
+            removed.push(page);
+            last -= 1;
+        }
+        if removed.is_empty() {
+            return;
+        }
+        match self.backend.set_len(last * PAGE as u64) {
+            Ok(()) => {
+                self.reclaimed_pages = self
+                    .reclaimed_pages
+                    .saturating_add(removed.len() as u64);
+            }
+            Err(_) => {
+                self.free.extend(removed);
+            }
+        }
+    }
     fn observe_io(&self, barrier: PagerBarrier) -> io::Result<()> {
         if let Some(observer) = &self.observer {
             observer(barrier)?;
@@ -754,27 +993,38 @@ impl Inner {
             return Ok(page.bytes.clone());
         }
         CACHE_MISSES.fetch_add(1, AtomicOrdering::Relaxed);
-        while self.cache.len() >= self.options.cache_pages {
-            // Preserve room for a table leaf and an index leaf in small caches.
-            // Either queue may use idle capacity left by the other.
-            let reserved = self
-                .options
-                .cache_pages
-                .div_ceil(8)
-                .max(2)
-                .min(self.options.cache_pages.div_ceil(2));
-            let first = usize::from(self.recency[0].len() < reserved);
-            let (queue, victim) = [first, 1 - first]
-                .into_iter()
-                .find_map(|q| {
-                    self.recency[q]
-                        .iter()
-                        .find(|(_, p)| Arc::strong_count(&self.cache[p].bytes) == 1)
-                        .map(|key| (q, *key))
-                })
-                .ok_or_else(|| err(StorageErrorKind::Limit, "all cached pages are pinned"))?;
-            self.recency[queue].remove(&victim);
-            self.cache.remove(&victim.1);
+        loop {
+            let over_pages = self.cache.len() >= self.options.cache_pages;
+            let over_bytes = self
+                .cached_bytes()
+                .saturating_add(PAGE_ALLOC_BYTES)
+                > self.cache_budget_bytes;
+            if !over_pages && !over_bytes {
+                break;
+            }
+            if self.cache.is_empty() {
+                break;
+            }
+            if !self.evict_cache_entry(None) {
+                return Err(err(
+                    StorageErrorKind::Limit,
+                    if over_bytes {
+                        "resource budget exceeded: decode cache"
+                    } else {
+                        "all cached pages are pinned"
+                    },
+                ));
+            }
+        }
+        if self
+            .cached_bytes()
+            .saturating_add(PAGE_ALLOC_BYTES)
+            > self.cache_budget_bytes
+        {
+            return Err(err(
+                StorageErrorKind::Limit,
+                "resource budget exceeded: decode cache",
+            ));
         }
         let offset = id
             .checked_mul(PAGE as u64)
@@ -816,6 +1066,7 @@ impl Inner {
             },
         );
         self.recency[queue(page[4])].insert((self.tick, id));
+        self.update_cache_peak();
         Ok(page)
     }
     fn append(
@@ -835,7 +1086,16 @@ impl Inner {
         let id = len / PAGE as u64;
         let page = encode_page(id, kind, payload, generation, lsn)?;
         self.observe(PagerBarrier::BeforePageWrite)?;
-        write_all_at(self.backend.as_mut(), len, &page).map_err(unknown)?;
+        if self.partial_pages {
+            let next = len
+                .checked_add(PAGE as u64)
+                .ok_or_else(|| corrupt("page file length overflow"))?;
+            self.backend.set_len(next).map_err(unknown)?;
+            let used = 48 + payload.len();
+            write_all_at(self.backend.as_mut(), len, &page[..used]).map_err(unknown)?;
+        } else {
+            write_all_at(self.backend.as_mut(), len, &page).map_err(unknown)?;
+        }
         self.observe(PagerBarrier::AfterPageWrite)?;
         Ok(id)
     }
@@ -858,8 +1118,33 @@ impl Inner {
             return Err(corrupt("reused page outside file"));
         }
         let page = encode_page(id, kind, payload, generation, lsn)?;
+        let mut old = [0u8; PAGE];
+        let have_old = self.partial_pages
+            && read_exact_at(self.backend.as_mut(), offset, &mut old).is_ok();
         self.observe(PagerBarrier::BeforePageWrite)?;
-        write_all_at(self.backend.as_mut(), offset, &page).map_err(unknown)?;
+        if have_old {
+            for (start, end) in [(0usize, 48usize), (48usize, PAGE)] {
+                let mut first = start;
+                while first < end && old[first] == page[first] {
+                    first += 1;
+                }
+                if first == end {
+                    continue;
+                }
+                let mut last = end;
+                while last > first && old[last - 1] == page[last - 1] {
+                    last -= 1;
+                }
+                write_all_at(
+                    self.backend.as_mut(),
+                    offset + first as u64,
+                    &page[first..last],
+                )
+                .map_err(unknown)?;
+            }
+        } else {
+            write_all_at(self.backend.as_mut(), offset, &page).map_err(unknown)?;
+        }
         self.observe(PagerBarrier::AfterPageWrite)?;
         if let Some(entry) = self.cache.remove(&id) {
             self.recency[queue(entry.bytes[4])].remove(&(entry.tick, id));
@@ -915,16 +1200,34 @@ impl Inner {
             return Err(corrupt("page exceeds snapshot frontier"));
         }
         // A cached parse never bypasses the requesting snapshot's frontier.
-        let entry = self.cache.get_mut(&id).expect("read populated cache");
-        if let Some(node) = &entry.decoded {
-            return Ok(node.clone());
+        if let Some(node) = self.cache.get(&id).and_then(|entry| entry.decoded.clone()) {
+            return Ok(node);
         }
         let node = Arc::new(ReadNode::decode(
             id,
             page[4],
             &page[48..48 + u32at(page.as_ref(), 36) as usize],
         )?);
+        let decoded_cost = DECODED_ALLOC_BYTES.saturating_add(node.heap_bytes());
+        while self
+            .cached_bytes()
+            .saturating_add(decoded_cost)
+            > self.cache_budget_bytes
+            && self.cache.len() > 1
+        {
+            if !self.evict_cache_entry(Some(id)) {
+                break;
+            }
+        }
+        if self.cached_bytes().saturating_add(decoded_cost) > self.cache_budget_bytes {
+            return Err(err(
+                StorageErrorKind::Limit,
+                "resource budget exceeded: decode cache",
+            ));
+        }
+        let entry = self.cache.get_mut(&id).expect("read populated cache");
         entry.decoded = Some(node.clone());
+        self.update_cache_peak();
         Ok(node)
     }
     fn value(&mut self, r: &ValueRef, seq: u64, lsn: u64) -> StorageResult<Vec<u8>> {
@@ -971,6 +1274,19 @@ impl Inner {
     }
 }
 impl PagedSnapshot {
+    /// Current pager cache and free-page accounting.
+    pub fn stats(&self) -> PagerStats {
+        self.inner
+            .lock()
+            .map(|inner| inner.stats())
+            .unwrap_or_default()
+    }
+    /// Update cache and free-page reclamation budgets on this pager.
+    pub fn set_limits(&self, limits: PagerLimits) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.apply_limits(limits);
+        }
+    }
     fn node(&self, id: PageId) -> StorageResult<Arc<ReadNode>> {
         self.inner
             .lock()
@@ -1029,6 +1345,9 @@ impl PagerWrite {
     pub(crate) fn base(&self) -> PagerRoot {
         self.base
     }
+    pub(crate) fn generation(&self) -> u64 {
+        self.current.generation
+    }
     pub(crate) fn snapshot(&self) -> PagedSnapshot {
         PagedSnapshot {
             live: register_live(&self.inner),
@@ -1074,6 +1393,14 @@ impl PagerWrite {
         self.current = savepoint.root;
         Ok(())
     }
+    /// Take the bounded row-level keys recorded for the commit WAL delta
+    /// frame. An overflow reports that the commit must fall back to a plain
+    /// root record.
+    pub(crate) fn take_delta_keys(&mut self) -> (Vec<Vec<Value>>, bool) {
+        let overflow = self.delta_overflow;
+        self.delta_overflow = false;
+        (std::mem::take(&mut self.delta_keys), overflow)
+    }
     /// Release pages orphaned by this transaction after its root descriptor
     /// is durable. Live snapshot readers may still reach shadow pages, so any
     /// reader suppresses reuse; those pages stay on disk for offline vacuum.
@@ -1084,6 +1411,7 @@ impl PagerWrite {
         if let Ok(mut inner) = self.inner.lock() {
             if inner.writers == 1 && inner.live.load(AtomicOrdering::SeqCst) == 0 {
                 inner.free.extend(self.edits.garbage.drain(..));
+                inner.reclaim_tail();
             } else {
                 self.edits.garbage.clear();
             }
@@ -1121,6 +1449,11 @@ impl PagerWrite {
                 StorageErrorKind::Limit,
                 "index key does not fit a page",
             ));
+        }
+        if self.delta_overflow || self.delta_keys.len() >= MAX_DELTA_KEYS {
+            self.delta_overflow = true;
+        } else {
+            self.delta_keys.push(key.clone());
         }
         // Shadow pages are unreachable from a committed root until their root
         // descriptor is journaled. Their sequence is already fixed; the WAL
@@ -1201,6 +1534,9 @@ impl Drop for PagerWrite {
                 // An unpublished snapshot may outlive its writer. Never
                 // overwrite a page that a cursor could still reach.
                 inner.free.extend(self.edits.private.drain(..));
+            }
+            if inner.writers == 0 && inner.live.load(AtomicOrdering::SeqCst) == 0 {
+                inner.reclaim_tail();
             }
         }
     }

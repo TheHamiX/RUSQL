@@ -3,6 +3,7 @@
 //! `RUSQL_TEMP_DIR` selects an existing trusted scratch directory; otherwise the
 //! operating system's temporary directory is used. Set it on a child process to
 //! choose disk storage when the host's default temporary directory is a tmpfs.
+use super::resources::{self, ConnectionResources, SortReservation};
 use crate::{storage::wal::checksum, CancellationToken, Error, Result, Row, Value};
 use std::cmp::Ordering;
 use std::fs::{File, OpenOptions};
@@ -55,14 +56,55 @@ impl Config {
 struct Lease {
     directory: PathBuf,
     file: PathBuf,
+    resources: Option<Arc<ConnectionResources>>,
+    accounted: AtomicU64,
+}
+impl Lease {
+    fn charge(&self, bytes: u64) -> Result<()> {
+        if let Some(resources) = &self.resources {
+            let amount = usize::try_from(bytes)
+                .map_err(|_| resources::budget_error("spill file bytes"))?;
+            resources.reserve_spill(amount)?;
+            self.accounted.fetch_add(bytes, AtomicOrdering::Relaxed);
+        }
+        Ok(())
+    }
 }
 impl Drop for Lease {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.directory);
+        if let Some(resources) = &self.resources {
+            let bytes = self.accounted.load(AtomicOrdering::Relaxed);
+            let bytes = usize::try_from(bytes).unwrap_or(usize::MAX);
+            resources.release_spill(bytes);
+            resources.release_temp_dir(&self.directory);
+        } else {
+            let _ = std::fs::remove_dir_all(&self.directory);
+        }
     }
+}
+fn open_private(path: &Path) -> Result<File> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    Ok(options.open(path)?)
 }
 fn temporary() -> Result<(Arc<Lease>, File)> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
+    if let Some(resources) = resources::active() {
+        let directory = resources.create_temp_dir()?;
+        let lease = Arc::new(Lease {
+            file: directory.join("rows"),
+            directory,
+            resources: Some(resources),
+            accounted: AtomicU64::new(0),
+        });
+        let file = open_private(&lease.file)?;
+        return Ok((lease, file));
+    }
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|_| Error::new("spill clock predates epoch"))?
@@ -89,15 +131,10 @@ fn temporary() -> Result<(Arc<Lease>, File)> {
                 let lease = Arc::new(Lease {
                     file: directory.join("rows"),
                     directory,
+                    resources: None,
+                    accounted: AtomicU64::new(0),
                 });
-                let mut options = OpenOptions::new();
-                options.write(true).create_new(true);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    options.mode(0o600);
-                }
-                let file = options.open(&lease.file)?;
+                let file = open_private(&lease.file)?;
                 return Ok((lease, file));
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -133,6 +170,7 @@ impl RelationBuilder {
         let config = config.validate()?;
         check_cancel(&token)?;
         let (lease, file) = temporary()?;
+        lease.charge(MAGIC.len() as u64)?;
         let mut writer = BufWriter::new(file);
         writer.write_all(MAGIC)?;
         Ok(Self {
@@ -162,6 +200,7 @@ impl RelationBuilder {
             .checked_add(payload.len() as u64)
             .and_then(|n| n.checked_add(12))
             .ok_or_else(|| Error::new("spill size overflow"))?;
+        self.lease.charge(next_bytes - self.bytes)?;
         let writer = self.writer.as_mut().expect("unfinished builder");
         self.failed = true;
         writer.write_all(&(payload.len() as u64).to_le_bytes())?;
@@ -266,21 +305,34 @@ impl Relation {
         let mut levels: Vec<Vec<Relation>> = (0..LEVELS).map(|_| Vec::new()).collect();
         let mut buffer = Vec::new();
         let mut used = 0usize;
+        let mut reservation = SortReservation::empty(resources::active());
         for row in self.iter()? {
             let row = row?;
-            let charge = resident_bytes(&row);
-            if !buffer.is_empty() && used.saturating_add(charge) > self.config.run_bytes {
-                let run = self.write_run(&mut buffer, &compare)?;
+            let resident = resident_bytes(&row);
+            let charge = owned_row_bytes(&row);
+            let mut flush = !buffer.is_empty()
+                && used.saturating_add(resident) > self.config.run_bytes;
+            if !flush {
+                match reservation.grow(charge) {
+                    Ok(()) => {}
+                    Err(_) if !buffer.is_empty() => flush = true,
+                    Err(error) => return Err(error),
+                }
+            }
+            if flush {
+                let run = self.write_run(&mut buffer, &compare, &mut reservation)?;
                 self.insert_run(&mut levels, run, &compare)?;
                 used = 0;
+                reservation.grow(charge)?;
             }
-            used = used.saturating_add(charge);
+            used = used.saturating_add(resident);
             buffer.push(row);
         }
         if !buffer.is_empty() {
-            let run = self.write_run(&mut buffer, &compare)?;
+            let run = self.write_run(&mut buffer, &compare, &mut reservation)?;
             self.insert_run(&mut levels, run, &compare)?;
         }
+        drop(reservation);
         // Higher levels cover older contiguous input; concatenate their run
         // descriptors in that order to preserve input order across equal keys.
         let mut pending = Vec::new();
@@ -302,16 +354,28 @@ impl Relation {
             self.merge(&pending, &compare)
         }
     }
-    fn write_run<F>(&self, rows: &mut Vec<Row>, compare: &F) -> Result<Self>
+    fn write_run<F>(
+        &self,
+        rows: &mut Vec<Row>,
+        compare: &F,
+        reservation: &mut SortReservation,
+    ) -> Result<Self>
     where
         F: Fn(&Row, &Row) -> Ordering,
     {
         check_cancel(&self.token)?;
+        let scratch = rows.len().saturating_mul(std::mem::size_of::<Row>());
+        reservation.grow(scratch)?;
         rows.sort_by(compare);
+        reservation.release(scratch);
         let mut writer = self.builder()?;
         for row in rows.drain(..) {
+            let charge = owned_row_bytes(&row);
             writer.push(&row)?;
+            drop(row);
+            reservation.release(charge);
         }
+        rows.clear();
         writer.finish()
     }
     fn insert_run<F>(&self, levels: &mut [Vec<Self>], mut run: Self, compare: &F) -> Result<()>
@@ -332,11 +396,16 @@ impl Relation {
     where
         F: Fn(&Row, &Row) -> Ordering,
     {
+        let mut reservation = SortReservation::empty(resources::active());
         let mut readers = runs.iter().map(Self::iter).collect::<Result<Vec<_>>>()?;
-        let mut heads = readers
-            .iter_mut()
-            .map(|r| r.next().transpose())
-            .collect::<Result<Vec<_>>>()?;
+        let mut heads: Vec<Option<Row>> = Vec::with_capacity(readers.len());
+        for reader in readers.iter_mut() {
+            let next = reader.next().transpose()?;
+            if let Some(row) = &next {
+                reservation.grow(owned_row_bytes(row))?;
+            }
+            heads.push(next);
+        }
         let mut writer = self.builder()?;
         loop {
             check_cancel(&self.token)?;
@@ -353,8 +422,16 @@ impl Relation {
             let Some(i) = best else {
                 break;
             };
-            writer.push(heads[i].as_ref().expect("head"))?;
-            heads[i] = readers[i].next().transpose()?;
+            let row = heads[i].take().expect("head");
+            let charge = owned_row_bytes(&row);
+            writer.push(&row)?;
+            drop(row);
+            reservation.release(charge);
+            let next = readers[i].next().transpose()?;
+            if let Some(row) = &next {
+                reservation.grow(owned_row_bytes(row))?;
+            }
+            heads[i] = next;
         }
         writer.finish()
     }
@@ -367,6 +444,7 @@ impl Relation {
         if !self.adjacent(|left, right| compare(left, right).is_eq())? {
             return Ok(self.clone());
         }
+        let mut reservation = SortReservation::empty(resources::active());
         let mut writer = self.builder()?;
         let mut previous: Option<Row> = None;
         for row in self.iter()? {
@@ -376,7 +454,13 @@ impl Relation {
                 .is_none_or(|old| compare(old, &row) != Ordering::Equal)
             {
                 writer.push(&row)?;
-                previous = Some(row);
+                let charge = owned_row_bytes(&row);
+                reservation.grow(charge)?;
+                if let Some(old) = previous.replace(row) {
+                    let old_charge = owned_row_bytes(&old);
+                    drop(old);
+                    reservation.release(old_charge);
+                }
             }
         }
         writer.finish()
@@ -459,6 +543,21 @@ pub(crate) fn resident_bytes(row: &[Value]) -> usize {
             })
         },
     )
+}
+/// Resident bytes of an owned row, using the row vector's real capacity.
+pub(crate) fn owned_row_bytes(row: &Row) -> usize {
+    std::mem::size_of::<Row>()
+        .saturating_add(
+            row.capacity()
+                .saturating_mul(std::mem::size_of::<Value>()),
+        )
+        .saturating_add(row.iter().fold(0usize, |n, v| {
+            n.saturating_add(match v {
+                Value::Text(s) => s.capacity(),
+                Value::Blob(b) => b.capacity(),
+                _ => 0,
+            })
+        }))
 }
 fn encoded_len(row: &[Value]) -> Option<usize> {
     row.iter().try_fold(8usize, |n, v| {

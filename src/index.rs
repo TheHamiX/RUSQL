@@ -423,14 +423,16 @@ fn conjuncts<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
     }
 }
 
-/// Whether a query predicate contains the partial-index predicate as a
-/// top-level AND conjunct.
+/// Whether a query predicate contains every top-level conjunct required by a
+/// partial-index predicate.
 pub(crate) fn predicate_implies(predicate: &Expr, index_where: &Expr) -> bool {
+    let mut required = Vec::new();
+    conjuncts(index_where, &mut required);
     let mut terms = Vec::new();
     conjuncts(predicate, &mut terms);
-    terms
+    required
         .iter()
-        .any(|term| expressions_match(term, index_where))
+        .all(|required| terms.iter().any(|term| expressions_match(term, required)))
 }
 
 pub(crate) fn index_uses_column(index: &IndexDef, column: &str) -> bool {

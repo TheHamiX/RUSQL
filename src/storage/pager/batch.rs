@@ -42,6 +42,13 @@ impl PagerWrite {
                 ));
             }
         }
+        for key in changes.keys() {
+            if self.delta_overflow || self.delta_keys.len() >= super::MAX_DELTA_KEYS {
+                self.delta_overflow = true;
+                break;
+            }
+            self.delta_keys.push(key.clone());
+        }
         self.failed = true;
         let mut batch = Batch {
             inner: &mut inner,

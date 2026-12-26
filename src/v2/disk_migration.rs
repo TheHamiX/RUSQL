@@ -1060,14 +1060,22 @@ fn migrate_with_hook(
     })();
     drop(mark);
     marker_result?;
-    let store = DiskStore::create_new(&destination, options.pager_options)?;
+    let store = DiskStore::create_new_with_limits(
+        &destination,
+        options.pager_options,
+        options.resource_limits.pager_limits(),
+    )?;
     hook(MigrationStep::DestinationCreated)?;
+    let writers = super::writers::WriterRegistry::default();
+    let active_writers = writers.counter();
     let mut db = Database {
         shared: Arc::new(Mutex::new(Shared {
             store,
             catalog_cache: None,
-            writer: None,
+            writers,
+            ids: Arc::new(super::writers::IdAllocator::default()),
             next_connection: 1,
+            next_tx: 1,
         })),
         tx: None,
         temp: crate::catalog::TempCatalog::default(),
@@ -1078,7 +1086,12 @@ fn migrate_with_hook(
         statement_cache: Mutex::default(),
         changes: 0,
         last_insert_rowid: 0,
+        active_writers,
+        resources: Arc::new(crate::v2::resources::ConnectionResources::new(
+            options.resource_limits,
+        )),
     };
+    let _resources = crate::v2::resources::enter(&db.resources);
     db.begin()?;
     let mut magic = [0; 16];
     let mut source_file = File::open(&source).map_err(ioerr)?;
@@ -1110,7 +1123,6 @@ fn migrate_with_hook(
         }
         db.rollback()?;
     } else {
-        let snapshot = db.snapshot()?;
         let control = ExecutionControl::new(options.execution_limits, options.cancellation.clone());
         control.set_pragmas(crate::execution::PragmaSettings {
             foreign_keys: false,
@@ -1121,7 +1133,13 @@ fn migrate_with_hook(
             bindings: &empty,
             control: &control,
         };
-        validate(&snapshot, &bindings, db.spill, true)?;
+        let spill = db.spill;
+        {
+            let tx = db.tx.as_mut().unwrap();
+            super::upgrade_layout(tx, &options, spill, &bindings)?;
+        }
+        let snapshot = db.snapshot()?;
+        validate(&snapshot, &bindings, spill, true)?;
         let tx = db.tx.as_mut().unwrap();
         tx.state.commit_seq = sequence;
         tx.rows.put(
@@ -1129,12 +1147,13 @@ fn migrate_with_hook(
             codec::checkpoint(&tx.state, 0, options.max_wal_payload_bytes)?,
         )?;
         let tx = db.tx.take().unwrap();
+        let connection = db.connection;
         let mut shared = db
             .shared
             .lock()
             .map_err(|_| corrupt("migration lock poisoned"))?;
         shared.store.commit_migration(tx.rows, sequence)?;
-        shared.writer = None;
+        shared.writers.end(connection);
     }
     hook(MigrationStep::Committed)?;
     hook(MigrationStep::BeforeMarkerRemove)?;

@@ -21,6 +21,12 @@ pub(crate) fn is_setter(name: &str) -> bool {
     is_session_setter(name) || name == "user_version"
 }
 
+/// Session-wide introspection for the oldest commit sequence pinned by a live
+/// snapshot. The disk engine answers it from its snapshot registry.
+pub(crate) fn is_oldest_pinned_commit_seq(name: &str) -> bool {
+    name == "oldest_pinned_commit_seq"
+}
+
 fn empty_select() -> QueryResult {
     QueryResult::Select {
         columns: Vec::new(),
@@ -280,6 +286,18 @@ pub(crate) fn schema(name: &str, arg: Option<&Value>) -> Result<Vec<String>> {
             &["encoding"]
         }
         "journal_mode" => &["journal_mode"],
+        "oldest_pinned_commit_seq" => {
+            no_argument(name, arg)?;
+            &["oldest_pinned_commit_seq"]
+        }
+        "active_writers" => {
+            no_argument(name, arg)?;
+            &["active_writers"]
+        }
+        "resource_stats" => {
+            no_argument(name, arg)?;
+            crate::v2::resources::PRAGMA_COLUMNS
+        }
         "page_size" => {
             no_argument(name, arg)?;
             &["page_size"]
@@ -495,6 +513,11 @@ pub(crate) fn rows(
         ]],
         "encoding" => vec![vec![Value::Text("UTF-8".into())]],
         "journal_mode" => vec![vec![Value::Text("wal".into())]],
+        name if is_oldest_pinned_commit_seq(name) => vec![vec![Value::Null]],
+        "active_writers" => vec![vec![Value::Integer(0)]],
+        "resource_stats" => {
+            vec![crate::v2::resources::ResourceStats::default().pragma_values()]
+        }
         "page_size" => vec![vec![Value::Integer(4096)]],
         "collation_list" => vec![vec![Value::Integer(0), Value::Text("BINARY".into())]],
         _ => unreachable!("schema validated pragma name"),

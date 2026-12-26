@@ -13,12 +13,30 @@ use crate::exec::QueryResult;
 use crate::params::Bindings;
 use crate::v2::plan::{self, AccessChoice, AccessPlan, IndexInfo};
 use crate::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 struct Detail {
     opcode: &'static str,
     table: String,
     text: String,
+    estimated_rows: Option<f64>,
+}
+
+/// Actual row counts collected while executing a read-only statement for
+/// `EXPLAIN QUERY PLAN`: the final output count and cumulative rows emitted by
+/// each planned table step keyed by lower-case table label.
+pub(crate) struct ExplainActual {
+    pub total_rows: u64,
+    pub plan_rows: BTreeMap<String, u64>,
+}
+
+fn planned_rows_text(estimated: f64, actual: u64) -> String {
+    let estimated = if estimated.is_finite() && estimated > 0.0 {
+        estimated.round().min(u64::MAX as f64) as u64
+    } else {
+        0
+    };
+    format!(" (estimated rows={estimated}, actual rows={actual})")
 }
 
 pub(crate) fn columns(query_plan: bool) -> Vec<String> {
@@ -48,6 +66,7 @@ fn scan_detail(label: &str) -> Detail {
         opcode: "Rewind",
         table: label.to_string(),
         text: format!("SCAN {label}"),
+        estimated_rows: None,
     }
 }
 
@@ -56,6 +75,7 @@ fn constant_detail() -> Detail {
         opcode: "Result",
         table: String::new(),
         text: "SCAN CONSTANT ROW".to_string(),
+        estimated_rows: None,
     }
 }
 
@@ -95,6 +115,7 @@ fn command_detail(statement: &Statement) -> Detail {
         opcode: "Result",
         table: String::new(),
         text,
+        estimated_rows: None,
     }
 }
 
@@ -168,8 +189,14 @@ fn search_detail(label: &str, choice: &AccessChoice, covering: bool) -> Detail {
             opcode: "SeekGE",
             table: label.to_string(),
             text,
+            estimated_rows: Some(choice.estimated_rows),
         },
-        None => scan_detail(label),
+        None => Detail {
+            opcode: "Rewind",
+            table: label.to_string(),
+            text: format!("SCAN {label}"),
+            estimated_rows: Some(choice.estimated_rows),
+        },
     }
 }
 
@@ -228,6 +255,32 @@ fn plan_detail(
     search_detail(label, &choice, covering)
 }
 
+fn covering_detail(label: &str, choice: &plan::CoveringChoice) -> Detail {
+    match &choice.access {
+        AccessPlan::Probe { .. } | AccessPlan::Range { .. } => {
+            let access = AccessChoice {
+                plan: choice.access.clone(),
+                index: Some(choice.index.clone()),
+                cost: 0.0,
+                estimated_rows: choice.estimated_rows,
+            };
+            search_detail(label, &access, true)
+        }
+        _ => {
+            let text = match choice.index.name.as_deref() {
+                Some(name) => format!("SCAN {label} USING COVERING INDEX {name}"),
+                None => format!("SCAN {label} USING COVERING INDEX"),
+            };
+            Detail {
+                opcode: "Rewind",
+                table: label.to_string(),
+                text,
+                estimated_rows: Some(choice.estimated_rows),
+            }
+        }
+    }
+}
+
 fn join_detail(
     catalog: &Catalog,
     right: &Table,
@@ -259,10 +312,108 @@ fn join_detail(
                 opcode: "SeekGE",
                 table: right_label.to_string(),
                 text: format!("SEARCH {right_label} USING INDEX ({terms})"),
+                estimated_rows: None,
             }
         }
         None => scan_detail(right_label),
     }
+}
+
+fn describe_planned_join(
+    catalog: &Catalog,
+    from: &crate::ast::TableRef,
+    join_plan: &plan::JoinPlan,
+    bindings: &Bindings<'_>,
+    details: &mut Vec<Detail>,
+) -> Result<()> {
+    let mut tables: Vec<(&Table, String, String)> = Vec::with_capacity(1 + from.joins.len());
+    let base = catalog
+        .tables
+        .get(&from.name.to_ascii_lowercase())
+        .ok_or_else(|| Error::new(format!("no such table: {}", from.name)))?;
+    tables.push((
+        base,
+        crate::query::table_label(&from.name, &from.alias),
+        from.name.clone(),
+    ));
+    for join in &from.joins {
+        let table = catalog
+            .tables
+            .get(&join.table.to_ascii_lowercase())
+            .ok_or_else(|| Error::new(format!("no such table: {}", join.table)))?;
+        tables.push((
+            table,
+            crate::query::table_label(&join.table, &join.alias),
+            join.table.clone(),
+        ));
+    }
+    let mut left_names: Vec<crate::exec::ColumnName> = Vec::new();
+    for (position, step) in join_plan.steps.iter().enumerate() {
+        let table = tables[step.source].0;
+        let label = &tables[step.source].1;
+        let table_name = &tables[step.source].2;
+        if position == 0 {
+            let predicate = plan::conjoin(
+                step.on
+                    .iter()
+                    .chain(step.filter.iter())
+                    .cloned()
+                    .collect(),
+            );
+            let choice = plan::plan_access_details(
+                catalog,
+                table,
+                &[label.clone(), table_name.clone()],
+                true,
+                predicate.as_ref(),
+                bindings,
+            );
+            let mut detail = search_detail(label, &choice, false);
+            detail.estimated_rows = Some(step.estimated_rows);
+            details.push(detail);
+        } else {
+            let pairs = step
+                .on
+                .as_ref()
+                .map(|on| {
+                    crate::v2::disk_query::join_equality_pairs(
+                        on,
+                        label,
+                        &table.columns,
+                        &left_names,
+                    )
+                })
+                .unwrap_or_default();
+            let available: BTreeSet<String> = pairs
+                .iter()
+                .map(|(column, _)| column.to_ascii_lowercase())
+                .collect();
+            let detail = match plan::choose_equality_prefix(catalog, table, &available) {
+                Some(columns) => {
+                    let terms = columns
+                        .iter()
+                        .map(|column| format!("{column}=?"))
+                        .collect::<Vec<_>>()
+                        .join(" AND ");
+                    Detail {
+                        opcode: "SeekGE",
+                        table: label.clone(),
+                        text: format!("SEARCH {label} USING INDEX ({terms})"),
+                        estimated_rows: Some(step.estimated_rows),
+                    }
+                }
+                None => Detail {
+                    opcode: "Rewind",
+                    table: label.clone(),
+                    text: format!("SCAN {label}"),
+                    estimated_rows: Some(step.estimated_rows),
+                },
+            };
+            details.push(detail);
+        }
+        left_names.extend(crate::exec::column_names(label, &table.columns));
+    }
+    Ok(())
 }
 
 fn describe_select(
@@ -276,6 +427,16 @@ fn describe_select(
         details.push(constant_detail());
         return Ok(());
     };
+    if !memory {
+        if let Some(join_plan) = plan::plan_join_order(
+            catalog,
+            from,
+            select.where_clause.as_ref(),
+            bindings,
+        ) {
+            return describe_planned_join(catalog, from, &join_plan, bindings, details);
+        }
+    }
     let reversed = if memory {
         None
     } else {
@@ -291,22 +452,36 @@ fn describe_select(
     } else {
         select.where_clause.as_ref()
     };
-    let covering_columns = if !memory && from.joins.is_empty() {
-        crate::v2::plan::required_columns_for_covering(select, table, &label)
+    let covering = if !memory
+        && from.joins.is_empty()
+        && from.arguments.is_none()
+        && main_table(catalog, table)
+        && !crate::query::has_local_relation(bindings, &from.name)
+    {
+        plan::covering_choice(catalog, table, select, &label, &from.name, bindings)
     } else {
         None
     };
-    details.push(plan_detail(
-        catalog,
-        table,
-        &label,
-        &labels,
-        from.joins.is_empty(),
-        predicate,
-        bindings,
-        covering_columns.as_ref(),
-        memory,
-    ));
+    if let Some(choice) = covering {
+        details.push(covering_detail(&label, &choice));
+    } else {
+        let covering_columns = if !memory && from.joins.is_empty() {
+            crate::v2::plan::required_columns_for_covering(select, table, &label)
+        } else {
+            None
+        };
+        details.push(plan_detail(
+            catalog,
+            table,
+            &label,
+            &labels,
+            from.joins.is_empty(),
+            predicate,
+            bindings,
+            covering_columns.as_ref(),
+            memory,
+        ));
+    }
     let mut left_names = crate::exec::column_names(&label, &table.columns);
     for join in &from.joins {
         let right =
@@ -487,6 +662,7 @@ pub(crate) fn explain(
     query_plan: bool,
     bindings: &Bindings<'_>,
     bounded: bool,
+    actual: Option<&ExplainActual>,
 ) -> Result<QueryResult> {
     let memory = bindings.disk_context().is_none();
     let mut details = Vec::new();
@@ -507,10 +683,23 @@ pub(crate) fn explain(
                     "INDEX"
                 };
                 let order = if page.descending { "DESC" } else { "ASC" };
+                let estimated_rows = catalog.get_table(&from.name).ok().map(|table| {
+                    let labels = vec![label.clone(), from.name.clone()];
+                    plan::plan_access_details(
+                        catalog,
+                        table,
+                        &labels,
+                        false,
+                        select.where_clause.as_ref(),
+                        bindings,
+                    )
+                    .estimated_rows
+                });
                 details.push(Detail {
                     opcode: if page.descending { "SeekLE" } else { "SeekGE" },
                     text: format!("{access} {label} USING {kind} {} ({order})", page.index),
                     table: label,
+                    estimated_rows,
                 });
             }
         }
@@ -524,11 +713,23 @@ pub(crate) fn explain(
             .iter()
             .enumerate()
             .map(|(id, detail)| {
+                let mut text = detail.text.clone();
+                if let (Some(actual), Some(estimated)) = (actual, detail.estimated_rows) {
+                    let key = detail.table.to_ascii_lowercase();
+                    let actual_rows = if details.len() == 1 || id + 1 == details.len() {
+                        Some(actual.total_rows)
+                    } else {
+                        actual.plan_rows.get(&key).copied()
+                    };
+                    if let Some(actual_rows) = actual_rows {
+                        text.push_str(&planned_rows_text(estimated, actual_rows));
+                    }
+                }
                 vec![
                     Value::Integer(id as i64),
                     Value::Integer(0),
                     Value::Integer(0),
-                    Value::Text(detail.text.clone()),
+                    Value::Text(text),
                 ]
             })
             .collect()

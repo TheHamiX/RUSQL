@@ -2,6 +2,7 @@
 //! Free pages, previous generations and temporary migration keys may coexist
 //! with live data. They are not part of the current SQL index inventory.
 use super::*;
+use super::versions;
 use std::collections::BTreeMap;
 
 impl Snapshot {
@@ -38,6 +39,8 @@ impl Snapshot {
         if tables.len() != state.identities.len() {
             return Err(sql_error("orphan table identity"));
         }
+        let versioned = self.versioned()?;
+        let sequence = self.pages.commit_seq();
         let mut expected = 0u64;
         let mut actual = 0u64;
         let mut previous = None;
@@ -59,7 +62,19 @@ impl Snapshot {
                     if rid.0 == 0 || rid.0 > state.next_row {
                         return Err(sql_error("invalid disk row identity"));
                     }
-                    let row = decode_row(&bytes)?;
+                    let row = if versioned {
+                        versions::validate_record(&bytes, sequence, |payload| {
+                            decode_row(payload)?;
+                            Ok(())
+                        })?;
+                        versions::decode_row_value(Some(&bytes), true, sequence)?
+                    } else {
+                        Some(decode_row(&bytes)?)
+                    };
+                    let Some(row) = row else {
+                        previous = Some(stored);
+                        continue;
+                    };
                     table.validate_row(&row)?;
                     if !quick {
                         for (ordinal, index) in indexes.iter().enumerate() {
@@ -78,7 +93,14 @@ impl Snapshot {
                             } else {
                                 index_key(tid, ordinal, rid, &values)
                             };
-                            if self.pages.get(&key).map_err(sql_error)?.is_none() {
+                            let present = match self.pages.get(&key).map_err(sql_error)? {
+                                Some(raw) if versioned => {
+                                    versions::index_live(&raw, true, sequence)?
+                                }
+                                Some(_) => true,
+                                None => false,
+                            };
+                            if !present {
                                 return Err(sql_error(format!(
                                     "missing index entry on '{}' for row {}",
                                     table.name, rid.0
@@ -103,10 +125,23 @@ impl Snapshot {
                 }
                 [Value::Integer(DATA), ..] => return Err(sql_error("invalid disk row key")),
                 [Value::Integer(INDEX), ..] if !quick => {
-                    if !bytes.is_empty() {
-                        return Err(sql_error("invalid disk index payload"));
+                    if versioned {
+                        versions::validate_record(&bytes, sequence, |payload| {
+                            if !payload.is_empty() {
+                                return Err(sql_error("invalid disk index payload"));
+                            }
+                            Ok(())
+                        })
+                        .map_err(|e| sql_error(format!("invalid disk index version: {}", e.message)))?;
+                        if versions::index_live(&bytes, true, sequence)? {
+                            actual += 1;
+                        }
+                    } else {
+                        if !bytes.is_empty() {
+                            return Err(sql_error("invalid disk index payload"));
+                        }
+                        actual += 1;
                     }
-                    actual += 1;
                 }
                 _ => {}
             }

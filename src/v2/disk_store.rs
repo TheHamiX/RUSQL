@@ -1,12 +1,14 @@
 //! Disk-authoritative immutable-root key/value transactions.
 //!
-//! Changes stream into private COW pages. A commit syncs those pages, journals
-//! one small root descriptor, then installs the redundant page manifest. Rows,
+//! Changes stream into private COW pages. A commit syncs those pages and
+//! journals a root descriptor with row-level delta entries when they fit,
+//! then updates the live root. The redundant page manifest is published at
+//! checkpoints, clean close and writable opens instead of every commit. Rows,
 //! identities and transaction-size diffs are never retained by this layer.
 use crate::storage::{
     pager::{
-        PagedMap, PagedSnapshot, PagerObserver, PagerOptions, PagerRoot, PagerSavepoint,
-        PagerWrite, RangeCursor,
+        PagedMap, PagedSnapshot, PagerLimits, PagerObserver, PagerOptions, PagerRoot,
+        PagerSavepoint, PagerStats, PagerWrite, RangeCursor,
     },
     wal::{
         sidecar, CommitReceipt, DurableLog, Observer, OpenMode, StorageError, StorageErrorKind,
@@ -15,32 +17,123 @@ use crate::storage::{
 };
 use crate::Value;
 use std::{
+    collections::BTreeMap,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
 const RECORD_BYTES: usize = 44;
 /// Length of one disk-root journal record.
 pub(crate) const ROOT_RECORD_BYTES: usize = RECORD_BYTES;
+/// Largest journal frame payload accepted for the disk engine. Row-level delta
+/// frames use this budget; oversized transactions fall back to a 44-byte root
+/// record.
+pub(crate) const MAX_FRAME_BYTES: usize = 64 * 1024;
+
+struct PinEntry {
+    count: usize,
+    first: Instant,
+}
+impl Default for PinEntry {
+    fn default() -> Self {
+        Self {
+            count: 0,
+            first: Instant::now(),
+        }
+    }
+}
+/// Commit sequences held by live snapshot handles and the last GC watermark.
+#[derive(Default)]
+struct PinRegistry {
+    live: Mutex<BTreeMap<u64, PinEntry>>,
+    last_gc: Mutex<Option<u64>>,
+}
+impl PinRegistry {
+    fn pin(&self, seq: u64) {
+        if let Ok(mut live) = self.live.lock() {
+            let entry = live.entry(seq).or_default();
+            entry.count = entry.count.saturating_add(1);
+        }
+    }
+    fn unpin(&self, seq: u64) {
+        if let Ok(mut live) = self.live.lock() {
+            if let Some(entry) = live.get_mut(&seq) {
+                entry.count = entry.count.saturating_sub(1);
+                if entry.count == 0 {
+                    live.remove(&seq);
+                }
+            }
+        }
+    }
+    fn oldest(&self) -> Option<u64> {
+        self.live.lock().ok()?.keys().next().copied()
+    }
+    fn oldest_excluding(&self, excluded: u64) -> Option<u64> {
+        let live = self.live.lock().ok()?;
+        for (&sequence, entry) in live.iter() {
+            let count = if sequence == excluded {
+                entry.count.saturating_sub(1)
+            } else {
+                entry.count
+            };
+            if count > 0 {
+                return Some(sequence);
+            }
+        }
+        None
+    }
+    fn count(&self) -> usize {
+        self.live
+            .lock()
+            .map(|live| live.values().map(|entry| entry.count).sum())
+            .unwrap_or(0)
+    }
+    fn age(&self) -> Option<Duration> {
+        self.live
+            .lock()
+            .ok()?
+            .iter()
+            .next()
+            .map(|(_, entry)| entry.first.elapsed())
+    }
+    fn should_gc(&self, watermark: u64, history: bool) -> bool {
+        if !history {
+            return false;
+        }
+        let Ok(mut last) = self.last_gc.lock() else {
+            return false;
+        };
+        if *last == Some(watermark) {
+            return false;
+        }
+        *last = Some(watermark);
+        true
+    }
+}
+
+/// Crate-visible pin guard for writer transaction bases and other readers
+/// that hold an older commit sequence in the shared registry.
+pub(crate) struct SequencePin {
+    pins: Arc<PinRegistry>,
+    sequence: u64,
+}
+impl Drop for SequencePin {
+    fn drop(&mut self) {
+        self.pins.unpin(self.sequence);
+    }
+}
 
 fn error(kind: StorageErrorKind, message: &str) -> StorageError {
     StorageError::new(kind, message)
 }
 /// Decode a journal payload as a disk-root record without opening a store.
+/// Both the legacy 44-byte `DPR1` record and the root prefix of a `DPR2`
+/// row-delta frame are accepted.
 pub(crate) fn decode_root(bytes: &[u8]) -> StorageResult<PagerRoot> {
-    decode(bytes)
-}
-fn encode(root: PagerRoot) -> [u8; RECORD_BYTES] {
-    let mut bytes = [0; RECORD_BYTES];
-    bytes[..4].copy_from_slice(b"DPR1");
-    bytes[4..20].copy_from_slice(&root.id);
-    bytes[20..28].copy_from_slice(&root.root.to_le_bytes());
-    bytes[28..36].copy_from_slice(&root.generation.to_le_bytes());
-    bytes[36..44].copy_from_slice(&root.lsn.to_le_bytes());
-    bytes
-}
-fn decode(bytes: &[u8]) -> StorageResult<PagerRoot> {
-    if bytes.len() != RECORD_BYTES || &bytes[..4] != b"DPR1" {
+    let ok = (bytes.len() == RECORD_BYTES && &bytes[..4] == b"DPR1")
+        || (bytes.len() >= 48 && &bytes[..4] == b"DPR2");
+    if !ok {
         return Err(error(
             StorageErrorKind::Corruption,
             "not a disk-root journal record",
@@ -55,15 +148,40 @@ fn decode(bytes: &[u8]) -> StorageResult<PagerRoot> {
         lsn: u64::from_le_bytes(bytes[36..44].try_into().expect("eight bytes")),
     })
 }
+pub(crate) fn validate_delta_frame(bytes: &[u8]) -> Result<(), String> {
+    if bytes.len() >= 4 && &bytes[..4] == b"DPR2" {
+        super::disk_delta::validate(bytes).map_err(|detail| detail.to_string())
+    } else {
+        Ok(())
+    }
+}
+fn encode(root: PagerRoot) -> [u8; RECORD_BYTES] {
+    let mut bytes = [0; RECORD_BYTES];
+    bytes[..4].copy_from_slice(b"DPR1");
+    bytes[4..20].copy_from_slice(&root.id);
+    bytes[20..28].copy_from_slice(&root.root.to_le_bytes());
+    bytes[28..36].copy_from_slice(&root.generation.to_le_bytes());
+    bytes[36..44].copy_from_slice(&root.lsn.to_le_bytes());
+    bytes
+}
+fn decode(bytes: &[u8]) -> StorageResult<PagerRoot> {
+    let root = decode_root(bytes)?;
+    if bytes.len() >= 4 && &bytes[..4] == b"DPR2" {
+        super::disk_delta::validate(bytes)
+            .map_err(|detail| error(StorageErrorKind::Corruption, detail))?;
+    }
+    Ok(root)
+}
 
 pub struct DiskStore {
     path: Arc<PathBuf>,
     pages: PagedMap,
     log: DurableLog,
     manifest_error: Option<StorageError>,
+    pins: Arc<PinRegistry>,
+    manifest_dirty: bool,
 }
 
-#[derive(Clone)]
 pub struct DiskSnapshot {
     path: Arc<PathBuf>,
     pages: PagedSnapshot,
@@ -71,6 +189,33 @@ pub struct DiskSnapshot {
     // lock too, so a writer cannot start recovery while readers are active.
     _read_lease: Option<Arc<Mutex<DurableLog>>>,
     durable_lsn: u64,
+    pins: Arc<PinRegistry>,
+}
+impl DiskSnapshot {
+    pub fn pager_stats(&self) -> PagerStats {
+        self.pages.stats()
+    }
+    pub fn set_pager_limits(&self, limits: PagerLimits) {
+        self.pages.set_limits(limits);
+    }
+}
+
+impl Clone for DiskSnapshot {
+    fn clone(&self) -> Self {
+        self.pins.pin(self.pages.commit_seq);
+        Self {
+            path: self.path.clone(),
+            pages: self.pages.clone(),
+            _read_lease: self._read_lease.clone(),
+            durable_lsn: self.durable_lsn,
+            pins: self.pins.clone(),
+        }
+    }
+}
+impl Drop for DiskSnapshot {
+    fn drop(&mut self) {
+        self.pins.unpin(self.pages.commit_seq);
+    }
 }
 
 pub struct DiskTxn {
@@ -79,6 +224,10 @@ pub struct DiskTxn {
     // Other writes still require exclusive access to the transaction.
     pages: Mutex<PagerWrite>,
     durable_lsn: u64,
+    sequence: u64,
+    base_sequence: u64,
+    pins: Arc<PinRegistry>,
+    base_pin: Option<SequencePin>,
 }
 
 #[derive(Clone)]
@@ -86,7 +235,21 @@ pub struct DiskSavepoint(PagerSavepoint);
 
 impl DiskStore {
     pub fn open(path: &Path, options: PagerOptions) -> StorageResult<Self> {
-        Self::open_mode(path, options, OpenMode::OpenOrCreate, None, None)
+        Self::open_with_limits(path, options, PagerLimits::default())
+    }
+    pub fn open_with_limits(
+        path: &Path,
+        options: PagerOptions,
+        limits: PagerLimits,
+    ) -> StorageResult<Self> {
+        Self::open_mode(
+            path,
+            options,
+            OpenMode::OpenOrCreate,
+            None,
+            None,
+            limits,
+        )
     }
     /// Open with per-instance observers that also see recovery boundaries.
     pub fn open_with_observers(
@@ -101,22 +264,48 @@ impl DiskStore {
             OpenMode::OpenOrCreate,
             wal_observer,
             page_observer,
+            PagerLimits::default(),
         )
     }
     pub fn create_new(path: &Path, options: PagerOptions) -> StorageResult<Self> {
-        Self::open_mode(path, options, OpenMode::CreateNew, None, None)
+        Self::create_new_with_limits(path, options, PagerLimits::default())
     }
-    pub(crate) fn open_existing(path: &Path, options: PagerOptions) -> StorageResult<Self> {
-        Self::open_mode(path, options, OpenMode::Existing, None, None)
-    }
-    pub(crate) fn open_read_only(
+    pub fn create_new_with_limits(
         path: &Path,
         options: PagerOptions,
+        limits: PagerLimits,
+    ) -> StorageResult<Self> {
+        Self::open_mode(
+            path,
+            options,
+            OpenMode::CreateNew,
+            None,
+            None,
+            limits,
+        )
+    }
+    pub(crate) fn open_existing_with_limits(
+        path: &Path,
+        options: PagerOptions,
+        limits: PagerLimits,
+    ) -> StorageResult<Self> {
+        Self::open_mode(path, options, OpenMode::Existing, None, None, limits)
+    }
+    pub(crate) fn open_read_only_with_limits(
+        path: &Path,
+        options: PagerOptions,
+        limits: PagerLimits,
     ) -> StorageResult<DiskSnapshot> {
-        let store = Self::open_mode(path, options, OpenMode::ReadOnly, None, None)?;
+        let store = Self::open_mode(path, options, OpenMode::ReadOnly, None, None, limits)?;
         let mut snapshot = store.snapshot();
         snapshot._read_lease = Some(Arc::new(Mutex::new(store.log)));
         Ok(snapshot)
+    }
+    pub(crate) fn set_pager_limits(&self, limits: PagerLimits) {
+        self.pages.set_limits(limits);
+    }
+    pub fn pager_stats(&self) -> PagerStats {
+        self.pages.stats()
     }
     fn open_mode(
         path: &Path,
@@ -124,6 +313,7 @@ impl DiskStore {
         mode: OpenMode,
         wal_observer: Option<Observer>,
         page_observer: Option<PagerObserver>,
+        limits: PagerLimits,
     ) -> StorageResult<Self> {
         let mut latest: Option<PagerRoot> = None;
         let mut replay = |_tx, seq, _lsn, payload: &[u8]| {
@@ -146,7 +336,7 @@ impl DiskStore {
             Ok(())
         };
         let (log, recovery) =
-            DurableLog::open_replay(path, RECORD_BYTES, mode, &mut replay, wal_observer)?;
+            DurableLog::open_replay(path, MAX_FRAME_BYTES, mode, &mut replay, wal_observer)?;
         let checkpoint = recovery
             .checkpoint
             .map(|bytes| {
@@ -170,7 +360,8 @@ impl DiskStore {
         }
         let root = latest.or(checkpoint);
         let page_path = sidecar(path, ".pages");
-        let mut pages = PagedMap::open_shadow(&page_path, options, mode, root, page_observer)?;
+        let mut pages =
+            PagedMap::open_shadow_with_limits(&page_path, options, mode, root, page_observer, limits)?;
         let root = root.unwrap_or(pages.root_descriptor()?);
         if let Some(checkpoint) = checkpoint {
             pages.validate_root_page(checkpoint)?;
@@ -193,14 +384,46 @@ impl DiskStore {
             pages,
             log,
             manifest_error: None,
+            pins: Arc::new(PinRegistry::default()),
+            manifest_dirty: false,
         })
     }
     pub fn snapshot(&self) -> DiskSnapshot {
+        let pages = self.pages.snapshot();
+        self.pins.pin(pages.commit_seq);
         DiskSnapshot {
             _read_lease: None,
             path: self.path.clone(),
-            pages: self.pages.snapshot(),
+            pages,
             durable_lsn: self.log.durable_lsn(),
+            pins: self.pins.clone(),
+        }
+    }
+    /// Oldest commit sequence still pinned by any live snapshot handle.
+    pub fn oldest_pinned_commit_seq(&self) -> Option<u64> {
+        self.pins.oldest()
+    }
+    pub fn pinned_snapshots(&self) -> usize {
+        self.pins.count()
+    }
+    pub fn oldest_pinned_age(&self) -> Option<Duration> {
+        self.pins.age()
+    }
+    /// Total bytes of the database family, a conservative snapshot retention
+    /// bound while an older generation is pinned.
+    pub fn storage_bytes(&self) -> usize {
+        ["", ".checkpoint", ".pages", ".pages.root"]
+            .iter()
+            .filter_map(|suffix| std::fs::metadata(sidecar(&self.path, suffix)).ok())
+            .map(|meta| usize::try_from(meta.len()).unwrap_or(usize::MAX))
+            .fold(0usize, usize::saturating_add)
+    }
+    /// Pin a commit sequence in the shared registry for the guard's lifetime.
+    pub(crate) fn pin_sequence(&self, sequence: u64) -> SequencePin {
+        self.pins.pin(sequence);
+        SequencePin {
+            pins: self.pins.clone(),
+            sequence,
         }
     }
     pub fn begin(&self) -> StorageResult<DiskTxn> {
@@ -210,11 +433,70 @@ impl DiskStore {
                 "disk store requires reopen",
             ));
         }
+        let pages = self.pages.begin_shadow()?;
+        let sequence = pages.generation();
+        let base_sequence = pages.base().generation;
+        let base_pin = Some(self.pin_sequence(base_sequence));
         Ok(DiskTxn {
             path: self.path.clone(),
-            pages: Mutex::new(self.pages.begin_shadow()?),
+            pages: Mutex::new(pages),
             durable_lsn: self.log.durable_lsn(),
+            sequence,
+            base_sequence,
+            pins: self.pins.clone(),
+            base_pin,
         })
+    }
+    fn commit_frame(&self, pages: &mut PagerWrite, root: PagerRoot) -> Vec<u8> {
+        let (mut keys, overflow) = pages.take_delta_keys();
+        if overflow || keys.is_empty() {
+            return encode(root).to_vec();
+        }
+        keys.sort();
+        keys.dedup();
+        let base = match self.pages.snapshot_at(pages.base()) {
+            Ok(snapshot) => snapshot,
+            Err(_) => return encode(root).to_vec(),
+        };
+        let current = pages.snapshot();
+        let mut deltas: Vec<(Vec<Value>, Option<Vec<u8>>)> = Vec::new();
+        let mut size = 48usize;
+        for key in keys {
+            let old = match base.get(&key) {
+                Ok(value) => value,
+                Err(_) => return encode(root).to_vec(),
+            };
+            let new = match current.get(&key) {
+                Ok(value) => value,
+                Err(_) => return encode(root).to_vec(),
+            };
+            if old == new {
+                continue;
+            }
+            let value_len = new.as_ref().map_or(0, Vec::len);
+            let extra = if new.is_some() {
+                4usize.saturating_add(value_len)
+            } else {
+                0
+            };
+            let cost = 1usize
+                .saturating_add(4)
+                .saturating_add(super::disk_delta::encoded_key_len(&key))
+                .saturating_add(extra);
+            if size.saturating_add(cost) > MAX_FRAME_BYTES {
+                return encode(root).to_vec();
+            }
+            size = size.saturating_add(cost);
+            deltas.push((key, new));
+        }
+        if deltas.is_empty() {
+            return encode(root).to_vec();
+        }
+        let frame = super::disk_delta::encode(root, &deltas);
+        if frame.len() > MAX_FRAME_BYTES {
+            return encode(root).to_vec();
+        }
+        frame
     }
     pub fn commit(&mut self, txn: DiskTxn) -> StorageResult<CommitReceipt> {
         if self.is_poisoned() {
@@ -246,16 +528,24 @@ impl DiskStore {
                 "disk transaction sequence mismatch",
             ));
         }
-        if self.log.needs_checkpoint(RECORD_BYTES) {
+        let frame = self.commit_frame(&mut pages, root);
+        if self.log.needs_checkpoint(frame.len()) {
             self.checkpoint()?;
         }
-        let receipt = self.log.append(root.generation, &encode(root))?;
+        let receipt = self.log.append(root.generation, &frame)?;
         // The root descriptor is durable, so pages orphaned by this transaction
         // can return to the free list when no snapshot reader is alive.
         pages.release_freed();
         // Nothing after the synced WAL append may report this commit as failed.
-        // install_shadow sets the live root before its fallible manifest I/O.
-        self.manifest_error = self.pages.install_shadow(root).err();
+        // The manifest is a redundant cache and is published at checkpoints,
+        // clean close and the next writable open instead of every commit.
+        let deferred = pages.install_shadow_deferred(root).err();
+        if self.manifest_error.is_none() {
+            self.manifest_error = deferred;
+        }
+        if self.manifest_error.is_none() {
+            self.manifest_dirty = true;
+        }
         Ok(receipt)
     }
     pub(crate) fn commit_migration(
@@ -286,6 +576,9 @@ impl DiskStore {
         self.log.initialize_checkpoint(sequence, &encode(root))?;
         self.pages.protect_checkpoint(root);
         self.manifest_error = self.pages.install_shadow(root).err();
+        if self.manifest_error.is_none() {
+            self.manifest_dirty = false;
+        }
         Ok(CommitReceipt {
             tx_id: sequence,
             commit_seq: sequence,
@@ -302,6 +595,12 @@ impl DiskStore {
         let root = self.pages.root_descriptor()?;
         self.log.checkpoint(&encode(root))?;
         self.pages.protect_checkpoint(root);
+        match self.pages.write_manifest(root) {
+            Ok(()) => self.manifest_dirty = false,
+            Err(error) => {
+                self.manifest_error.get_or_insert(error);
+            }
+        }
         Ok(())
     }
     pub fn is_poisoned(&self) -> bool {
@@ -309,6 +608,19 @@ impl DiskStore {
     }
     pub fn manifest_error(&self) -> Option<&StorageError> {
         self.manifest_error.as_ref()
+    }
+    /// Publish a deferred manifest during a clean owner close. Failure leaves
+    /// the journal authoritative for the next writable open.
+    pub(crate) fn flush_manifest(&mut self) {
+        if !self.manifest_dirty || self.is_poisoned() {
+            return;
+        }
+        let Ok(root) = self.pages.root_descriptor() else {
+            return;
+        };
+        if self.pages.write_manifest(root).is_ok() {
+            self.manifest_dirty = false;
+        }
     }
     pub fn cached_pages(&self) -> usize {
         self.pages.cached_pages()
@@ -320,6 +632,10 @@ impl DiskStore {
     /// The committed root this connection currently serves.
     pub(crate) fn live_root(&self) -> StorageResult<PagerRoot> {
         self.pages.root_descriptor()
+    }
+    /// Unpinned snapshot of an earlier immutable root for writer rebase diffs.
+    pub(crate) fn snapshot_at(&self, root: PagerRoot) -> StorageResult<PagedSnapshot> {
+        self.pages.snapshot_at(root)
     }
     /// Pages the live page map may reuse in place.
     pub(crate) fn live_free_pages(&self) -> Vec<u64> {
@@ -392,10 +708,45 @@ impl DiskSnapshot {
     pub fn durable_lsn(&self) -> u64 {
         self.durable_lsn
     }
+    /// Oldest commit sequence still pinned by any live snapshot handle.
+    pub fn oldest_pinned_commit_seq(&self) -> Option<u64> {
+        self.pins.oldest()
+    }
+    pub fn pinned_snapshots(&self) -> usize {
+        self.pins.count()
+    }
+    pub fn oldest_pinned_age(&self) -> Option<Duration> {
+        self.pins.age()
+    }
 }
 impl DiskTxn {
     fn writer(&self) -> std::sync::MutexGuard<'_, PagerWrite> {
         self.pages.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    /// Commit sequence this private transaction will publish.
+    pub(crate) fn sequence(&self) -> u64 {
+        self.sequence
+    }
+    /// Root descriptor this branch was staged from.
+    pub(crate) fn base_root(&self) -> PagerRoot {
+        self.writer().base()
+    }
+    /// Oldest commit sequence still pinned by any live snapshot handle.
+    pub(crate) fn oldest_pinned_commit_seq(&self) -> Option<u64> {
+        self.pins.oldest()
+    }
+    /// Oldest pin held by anyone other than this transaction's own base pin.
+    /// Used for staging cleanup while this writer still owns its base lease.
+    pub(crate) fn staging_oldest_pinned(&self) -> Option<u64> {
+        self.pins.oldest_excluding(self.base_sequence)
+    }
+    /// Release this transaction's base pin before commit-time cleanup so the
+    /// watermark can advance past the transaction's own read frontier.
+    pub(crate) fn release_base_pin(&mut self) {
+        drop(self.base_pin.take());
+    }
+    pub(crate) fn should_gc_versions(&self, watermark: u64, history: bool) -> bool {
+        self.pins.should_gc(watermark, history)
     }
     pub fn get(&self, key: &[Value]) -> StorageResult<Option<Vec<u8>>> {
         self.writer().snapshot().get(key)
@@ -404,11 +755,14 @@ impl DiskTxn {
         self.writer().snapshot().scan(lower, upper)
     }
     pub fn snapshot(&self) -> DiskSnapshot {
+        let pages = self.writer().snapshot();
+        self.pins.pin(pages.commit_seq);
         DiskSnapshot {
             _read_lease: None,
             path: self.path.clone(),
-            pages: self.writer().snapshot(),
+            pages,
             durable_lsn: self.durable_lsn,
+            pins: self.pins.clone(),
         }
     }
     pub fn put(&mut self, key: Vec<Value>, value: Vec<u8>) -> StorageResult<()> {

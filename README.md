@@ -40,7 +40,7 @@
 - **Disk-first execution.** Immutable pages, overflow values, indexes and external sort/group/join operators keep the working set bounded; private copy-on-write roots give snapshot readers and in-place reuse of unobserved pages. See [docs/DISK.md](docs/DISK.md).
 - **Zero core dependencies.** The library and CLI build without external crates and forbid unsafe code. Optional crates under `experimental/` add bounded acceleration, a durable BwTree, Linux `io_uring` and constrained replication.
 - **Atomic commits and recovery.** CRC-32C checksummed pages, a synced WAL commit decision, an atomic checkpoint record and bounded, repeatable recovery with an explicit `OutcomeUnknown` outcome.
-- **Verifiable storage.** `Database::verify_storage()`, `Database::verify_storage_file(path)` and `rusql DATABASE --verify-storage` walk the WAL, checkpoint, page file, root manifest and live free list without repairing anything, and name every broken invariant. Rules and names: [docs/STORAGE-CONTRACT.md](docs/STORAGE-CONTRACT.md).
+- **Verifiable storage.** `Database::verify_storage()`, `Database::verify_storage_file(path)` and `rusql DATABASE --verify-storage` walk the WAL, checkpoint, page file, root manifest and live free list without repairing anything, and name every broken invariant; `rusql DATABASE --recovery-report` gives the matching read-only replay/truncation account. Rules and names: [docs/STORAGE-CONTRACT.md](docs/STORAGE-CONTRACT.md).
 - **A practical SQLite-style dialect.** All eleven built-in window functions with `ROWS`/`RANGE`/`GROUPS`/`EXCLUDE` and `FILTER`, CTEs, views, triggers, upserts, `RETURNING`, JSON operators and table-valued JSON, `COLLATE`, pragmas and real `integrity_check`. Per-feature status: [compatibility matrix](https://thehamix.github.io/RUSQL/compatibility.html).
 - **Built for AI agents.** `rusql --agent` and `rusql --mcp` serve scoped JSON lines and stdio MCP sessions with table and insert-only grants, guarded write previews and optional host approval. See [docs/AGENTS.md](docs/AGENTS.md).
 - **Measured, not promised.** A reproducible benchmark suite compares the engine with SQLite under identical seeded workloads and publishes dated single-host reports with throughput, latency percentiles, write amplification, disk usage and cache hit ratio. See [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
@@ -122,7 +122,7 @@ A database is a family of files: a WAL journal (`NAME`), a checkpoint (`NAME.che
 rusql app.db --verify-storage
 ```
 
-The verifier is read-only: it never creates, truncates or repairs a file, and it never takes the owner locks, so it can inspect a database a crashed process left behind. Each problem is reported with a stable invariant name (for example `wal.frame.checksum`, `page.frontier`, `free.overlap`), and the command exits nonzero when anything is violated. `PRAGMA integrity_check` and `PRAGMA quick_check` check the SQL trees and indexes above the storage layer.
+The verifier is read-only: it never creates, truncates or repairs a file, and it never takes the owner locks, so it can inspect a database a crashed process left behind. Each problem is reported with a stable invariant name (for example `wal.frame.checksum`, `page.frontier`, `free.overlap`), and the command exits nonzero when anything is violated. `PRAGMA integrity_check` and `PRAGMA quick_check` check the SQL trees and indexes above the storage layer. `rusql app.db --recovery-report` (and `Database::recovery_report_file(path)` / `Database::recovery_report()`) is the matching read-only account of what recovery would replay or truncate — frames, commit sequences, torn tails, page truncation and checkpoint frontier — without creating, locking or rewriting any file.
 
 ## SQL dialect at a glance
 
@@ -142,7 +142,7 @@ Exact supported, partial and rejected behavior is listed in the [compatibility m
 - **SQL dump/restore:** schema, rows and triggers as streamed SQL with atomic restore (`--dump`, `--restore`, `.dump [pattern ...]`).
 - **Portable snapshots:** exact identity-preserving export/import (`--export`, `--import`), compaction with `--vacuum`.
 - **SQLite import:** read-only `Database::import` and `--import` read SQLite 3 files — rowid and `WITHOUT ROWID` tables, supported `STRICT` definitions, overflow chains, UTF-8/UTF-16 text and `user_version`; rusql never writes SQLite files.
-- **CLI:** interactive shell, sqlite3-style dot commands, output modes `list`/`tabs`/`csv`/`column`/`insert`, `--atomic` batches, `--checkpoint`, `--verify-storage` and agent modes. Details: [docs guide](https://thehamix.github.io/RUSQL/docs.html), [SQLite import](docs/DISK.md#sqlite-import-and-migration).
+- **CLI:** interactive shell, sqlite3-style dot commands, output modes `list`/`tabs`/`csv`/`column`/`insert`, `--atomic` batches, `--checkpoint`, `--verify-storage`, `--recovery-report` and agent modes. Details: [docs guide](https://thehamix.github.io/RUSQL/docs.html), [SQLite import](docs/DISK.md#sqlite-import-and-migration).
 
 ## Development
 

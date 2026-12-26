@@ -117,14 +117,20 @@ impl Snapshot {
         ];
         let mut upper = prefix.clone();
         upper.extend([number(u64::MAX), Value::Null]);
+        let versioned = self.versioned()?;
+        let sequence = self.pages.commit_seq();
         let mut entries = self.pages.scan(Some(prefix), Some(upper));
         let mut out =
             RelationBuilder::with_cancellation(self.spill, bindings.cancellation_token())?;
         let budget = crate::query_limits::QueryBudget::new(self.options.query_limits);
         let mut bytes = 0;
         let covering = positions.iter().all(|pos| *pos == pk);
-        for (count, entry) in (&mut entries).enumerate() {
-            let (entry, _) = entry.map_err(sql_error)?;
+        let mut count = 0usize;
+        for item in &mut entries {
+            let (entry, stored) = item.map_err(sql_error)?;
+            if versioned && !super::versions::index_live(&stored, true, sequence)? {
+                continue;
+            }
             if entry.len() != 5 || entry[3] != *key {
                 return Err(sql_error("invalid primary index entry"));
             }
@@ -132,6 +138,7 @@ impl Snapshot {
             // One source candidate, one key comparison and the projected fields.
             bindings.step(2 + positions.len() as u64)?;
             budget.check_row_push(count)?;
+            count += 1;
             let result = if covering {
                 budget.charge_bytes(&mut bytes, key.payload_bytes())?;
                 vec![entry[3].clone(); positions.len()]

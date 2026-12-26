@@ -37,7 +37,7 @@ SCHEMA = [
     "amount REAL NOT NULL, note TEXT NOT NULL)",
     "CREATE TABLE events (id INTEGER PRIMARY KEY, payload TEXT NOT NULL, "
     "at INTEGER NOT NULL)",
-    "CREATE INDEX users_group_idx ON users (group_id)",
+    "CREATE INDEX users_group_idx ON users (group_id, score)",
     "CREATE INDEX orders_user_idx ON orders (user_id)",
 ]
 

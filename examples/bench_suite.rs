@@ -52,7 +52,7 @@ const SCHEMA: &str = "\
 CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL, group_id INTEGER NOT NULL, score REAL NOT NULL);
 CREATE TABLE orders (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, amount REAL NOT NULL, note TEXT NOT NULL);
 CREATE TABLE events (id INTEGER PRIMARY KEY, payload TEXT NOT NULL, at INTEGER NOT NULL);
-CREATE INDEX users_group_idx ON users (group_id);
+CREATE INDEX users_group_idx ON users (group_id, score);
 CREATE INDEX orders_user_idx ON orders (user_id);
 ";
 const SQL_POINT: &str = "SELECT name, score FROM users WHERE id = ?1";
@@ -1460,7 +1460,7 @@ fn peak_line() -> String {
 fn method_section(lines: &mut Vec<String>, profile: &Profile) {
     let rows = profile.rows;
     lines.push(format!(
-        "- Every workload runs against a freshly seeded database: {rows} rows in `users`, {rows} in `orders` and {rows} in `events`, with indexes on `users.group_id` and `orders.user_id`."
+        "- Every workload runs against a freshly seeded database: {rows} rows in `users`, {rows} in `orders` and {rows} in `events`, with indexes on `users.group_id, users.score` and `orders.user_id`."
     ));
     for note in METHOD_NOTES {
         lines.push(note.to_string());

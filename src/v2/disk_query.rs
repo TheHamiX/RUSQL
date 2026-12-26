@@ -40,9 +40,42 @@ pub struct IndexHits<'a> {
 
 /// Internal identifiers and on-disk lengths of live rows in scan order.
 pub type RowSizes<'a> = Box<dyn Iterator<Item = Result<(u64, usize)>> + 'a>;
+/// Number of index entries decoded into one batch for index-only scans.
+pub const INDEX_BATCH_ROWS: usize = 64;
+/// One index entry decoded without reading its table row. `values` are the
+/// exact index key components in index key order.
+#[derive(Clone, Debug, PartialEq)]
+pub struct IndexEntry {
+    pub id: u64,
+    pub values: Vec<Value>,
+}
+/// Batched index entries in stable source order.
+pub type IndexBatches<'a> = Box<dyn Iterator<Item = Result<Vec<IndexEntry>>> + 'a>;
+/// Index-only scan request: equality on the leading `prefix` key components,
+/// optionally followed by bounds on the component at `range_offset`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct IndexScan {
+    pub position: usize,
+    pub prefix: Vec<Value>,
+    pub range_offset: Option<usize>,
+    pub lower: Option<(Value, bool)>,
+    pub upper: Option<(Value, bool)>,
+}
 pub trait DiskRead {
     fn catalog(&self) -> &Catalog;
     fn scan(&self, table: &str) -> Result<RowScan<'_>>;
+    /// Oldest commit sequence pinned by any live snapshot in this store.
+    fn oldest_pinned_commit_seq(&self) -> Option<u64> {
+        None
+    }
+    /// Active write transactions/connections in this store.
+    fn active_writers(&self) -> usize {
+        0
+    }
+    /// Live resource accounting for this read source.
+    fn resource_stats(&self) -> super::resources::ResourceStats {
+        super::resources::ResourceStats::default()
+    }
     /// Optional range read in integer primary-key order. The two bounds are
     /// (value, inclusive). When key_only is true, the caller will only use the
     /// primary-key column. The other positions may contain NULL placeholders.
@@ -170,6 +203,20 @@ pub trait DiskRead {
         _lower: Option<&(Value, bool)>,
         _upper: Option<&(Value, bool)>,
     ) -> Result<Option<RowScan<'_>>> {
+        Ok(None)
+    }
+    /// Whether this source can answer an index-only scan with batched index
+    /// entries and without reading table rows.
+    fn index_only_supported(&self, _table: &str, _scan: &IndexScan) -> Result<bool> {
+        Ok(false)
+    }
+    /// Batched index entries for an index-only scan. A source that reported
+    /// support for the same request must return `Some`.
+    fn index_only_batches(
+        &self,
+        _table: &str,
+        _scan: &IndexScan,
+    ) -> Result<Option<IndexBatches<'_>>> {
         Ok(None)
     }
 }
@@ -649,7 +696,7 @@ pub(crate) fn from_rows(
             offset: None,
         };
         crate::query::schema(&Statement::Select(Box::new(select.clone())), bound)?;
-        let (rows, names) = source(&context, &select, bound)?;
+        let (rows, names) = source(&context, &select, bound, None)?;
         let layout = names
             .iter()
             .map(|(table, column, collation)| (table.to_string(), column.to_string(), *collation))
@@ -893,6 +940,7 @@ fn materialize_recursive(
             let prior = seen
                 .as_ref()
                 .expect("seen set exists")
+                .clone()
                 .sort_by(|a, b| a.cmp(b))?;
             let fresh = relation_difference(child.config, bindings, &sorted, &prior)?;
             let mut extended = builder(child.config, bindings)?;
@@ -1008,6 +1056,51 @@ fn run_prefix(
                     quick: name == "quick_check",
                 })?;
             }
+            if name == "active_writers" {
+                let columns = crate::pragma::schema(name, argument.as_ref())?;
+                let rows = vec![vec![Value::Integer(
+                    context.source.active_writers().min(i64::MAX as usize) as i64,
+                )]];
+                let mut out = builder(context.config, bindings)?;
+                for row in &rows {
+                    bindings.step(1)?;
+                    out.push(row)?;
+                }
+                return Ok(Output {
+                    columns,
+                    rows: out.finish()?,
+                });
+            }
+            if crate::pragma::is_oldest_pinned_commit_seq(name) {
+                let columns = crate::pragma::schema(name, argument.as_ref())?;
+                let rows = if let Some(sequence) = context.source.oldest_pinned_commit_seq() {
+                    vec![vec![Value::Integer(
+                        sequence.min(i64::MAX as u64) as i64
+                    )]]
+                } else {
+                    vec![vec![Value::Null]]
+                };
+                let mut out = builder(context.config, bindings)?;
+                for row in &rows {
+                    bindings.step(1)?;
+                    out.push(row)?;
+                }
+                return Ok(Output {
+                    columns,
+                    rows: out.finish()?,
+                });
+            }
+            if name == "resource_stats" {
+                let columns = crate::pragma::schema(name, argument.as_ref())?;
+                let stats = context.source.resource_stats();
+                let mut out = builder(context.config, bindings)?;
+                bindings.step(1)?;
+                out.push(&stats.pragma_values())?;
+                return Ok(Output {
+                    columns,
+                    rows: out.finish()?,
+                });
+            }
             if name == "foreign_key_check" {
                 let columns = crate::pragma::schema(name, argument.as_ref())?;
                 let mut out = builder(context.config, bindings)?;
@@ -1046,12 +1139,46 @@ fn run_prefix(
             query_plan,
             statement,
         } => {
+            let mut actual = None;
+            if *query_plan
+                && !matches!(statement.as_ref(), Statement::Explain { .. })
+                && crate::query::is_read(statement)
+            {
+                let control = crate::execution::ExecutionControl::new(
+                    bindings.execution_limits(),
+                    bindings.cancellation_token(),
+                );
+                control.set_pragmas(bindings.pragma_settings());
+                let trace_bindings = Bindings::Controlled {
+                    bindings,
+                    control: &control,
+                };
+                let (executed, trace) = plan::with_actual_trace(|| {
+                    relation_prefix(
+                        context.source,
+                        statement,
+                        &trace_bindings,
+                        context.limits,
+                        context.config,
+                        None,
+                    )
+                });
+                if let Ok(output) = executed {
+                    let total_rows = output.rows.len();
+                    drop(output);
+                    actual = Some(crate::explain::ExplainActual {
+                        total_rows,
+                        plan_rows: trace,
+                    });
+                }
+            }
             let QueryResult::Select { columns, rows } = crate::explain::explain(
                 context.source.catalog(),
                 statement,
                 *query_plan,
                 bindings,
                 prefix.is_some(),
+                actual.as_ref(),
             )?
             else {
                 unreachable!("EXPLAIN returns rows")
@@ -1207,12 +1334,100 @@ fn condition_ready(expr: &Expr, joined: &BTreeSet<String>, candidate: &str) -> b
     true
 }
 
+fn covering_scan(choice: &plan::CoveringChoice) -> IndexScan {
+    match &choice.access {
+        AccessPlan::Probe { key, .. } => IndexScan {
+            position: choice.position,
+            prefix: key.clone(),
+            range_offset: None,
+            lower: None,
+            upper: None,
+        },
+        AccessPlan::Range {
+            key, lower, upper, ..
+        } => IndexScan {
+            position: choice.position,
+            prefix: key.clone(),
+            range_offset: Some(key.len()),
+            lower: lower.clone(),
+            upper: upper.clone(),
+        },
+        _ => IndexScan {
+            position: choice.position,
+            prefix: Vec::new(),
+            range_offset: None,
+            lower: None,
+            upper: None,
+        },
+    }
+}
+
+fn covering_plan(
+    context: &Context<'_>,
+    select: &Select,
+    bindings: &Bindings<'_>,
+) -> Result<Option<plan::CoveringChoice>> {
+    let Some(from) = &select.from else {
+        return Ok(None);
+    };
+    if !from.joins.is_empty() || from.arguments.is_some() || context.local(&from.name)?.is_some() {
+        return Ok(None);
+    }
+    let table = context.table(&from.name)?;
+    let label = crate::query::table_label(&from.name, &from.alias);
+    let Some(choice) = plan::covering_choice(
+        context.source.catalog(),
+        table,
+        select,
+        &label,
+        &from.name,
+        bindings,
+    ) else {
+        return Ok(None);
+    };
+    let scan = covering_scan(&choice);
+    if context.source.index_only_supported(&from.name, &scan)? {
+        Ok(Some(choice))
+    } else {
+        Ok(None)
+    }
+}
+
+fn index_row_scan<'a>(
+    batches: IndexBatches<'a>,
+    positions: Vec<usize>,
+    width: usize,
+) -> RowScan<'a> {
+    Box::new(batches.flat_map(move |batch| -> Vec<Result<(u64, Row)>> {
+        match batch {
+            Ok(entries) => entries
+                .into_iter()
+                .map(|entry| {
+                    if entry.values.len() != positions.len() {
+                        return Err(Error::new("invalid index entry width"));
+                    }
+                    let mut row = vec![Value::Null; width];
+                    for (value, position) in entry.values.into_iter().zip(positions.iter().copied())
+                    {
+                        if let Some(slot) = row.get_mut(position) {
+                            *slot = value;
+                        }
+                    }
+                    Ok((entry.id, row))
+                })
+                .collect(),
+            Err(error) => vec![Err(error)],
+        }
+    }))
+}
+
 fn base_candidates<'a>(
     context: &'a Context<'_>,
     select: &Select,
     from: &crate::ast::TableRef,
     label: &str,
     bindings: &Bindings<'_>,
+    covering: Option<&plan::CoveringChoice>,
 ) -> Result<RowScan<'a>> {
     if let Some(args) = from.arguments.as_deref() {
         return Ok(Box::new(crate::json::table::rows(
@@ -1224,6 +1439,14 @@ fn base_candidates<'a>(
     }
     Ok(if context.local(&from.name)?.is_some() {
         context.scan(&from.name)?
+    } else if let Some(choice) = covering {
+        let table = context.table(&from.name)?;
+        let scan = covering_scan(choice);
+        let batches = context
+            .source
+            .index_only_batches(&from.name, &scan)?
+            .ok_or_else(|| Error::new("covering index is unavailable"))?;
+        index_row_scan(batches, choice.column_positions.clone(), table.columns.len())
     } else {
         let table = context.table(&from.name)?;
 
@@ -1314,16 +1537,270 @@ fn base_candidates<'a>(
     })
 }
 
+fn source_planned(
+    context: &Context<'_>,
+    from: &crate::ast::TableRef,
+    join_plan: &plan::JoinPlan,
+    bindings: &Bindings<'_>,
+) -> Result<(Relation, Names)> {
+    let mut sources: Vec<(&Table, String, String)> = Vec::with_capacity(1 + from.joins.len());
+    let base_label = crate::query::table_label(&from.name, &from.alias);
+    sources.push((
+        context.table(&from.name)?,
+        base_label,
+        from.name.clone(),
+    ));
+    for join in &from.joins {
+        sources.push((
+            context.table(&join.table)?,
+            crate::query::table_label(&join.table, &join.alias),
+            join.table.clone(),
+        ));
+    }
+    let catalog = context.source.catalog();
+    let first = join_plan.steps.first().ok_or_else(|| Error::new("empty join plan"))?;
+    let table = sources[first.source].0;
+    let label = &sources[first.source].1;
+    let table_name = &sources[first.source].2;
+    let mut names = crate::exec::column_names(label, &table.columns);
+    let first_predicate = plan::conjoin(
+        first
+            .on
+            .iter()
+            .chain(first.filter.iter())
+            .cloned()
+            .collect(),
+    );
+    let choice = plan::plan_access_details(
+        catalog,
+        table,
+        &[label.clone(), table_name.clone()],
+        true,
+        first_predicate.as_ref(),
+        bindings,
+    );
+    let candidates = access_rows(
+        context.source,
+        table_name,
+        &choice.plan,
+        bindings,
+        context.config,
+    )?;
+    let mut out = builder(context.config, bindings)?;
+    let mut budget = crate::query_limits::QueryBudget::new(context.limits);
+    let mut count = 0usize;
+    let mut bytes = 0usize;
+    for row in candidates {
+        bindings.step(1)?;
+        let (_, row) = row?;
+        if let Some(condition) = &first.on {
+            let scope = crate::exec::scope_from_row(&names, &row);
+            if !sql_truthy(&eval_expr_bound(condition, &scope, None, bindings)?)? {
+                continue;
+            }
+        }
+        if let Some(filter) = &first.filter {
+            let scope = crate::exec::scope_from_row(&names, &row);
+            if !sql_truthy(&eval_expr_bound(filter, &scope, None, bindings)?)? {
+                continue;
+            }
+        }
+        budget.check_row_push(count)?;
+        budget.charge_bytes(&mut bytes, payload(&row))?;
+        count += 1;
+        out.push(&row)?;
+    }
+    plan::record_actual(label, count as u64);
+    let mut rows = out.finish()?;
+    let mut blocks: Vec<(usize, usize, usize)> =
+        vec![(first.source, 0, table.columns.len())];
+    for step in join_plan.steps.iter().skip(1) {
+        let right = sources[step.source].0;
+        let right_label = &sources[step.source].1;
+        let table_name = &sources[step.source].2;
+        let on = step.on.clone();
+        let left_names = names.clone();
+        let right_names = crate::exec::column_names(right_label, &right.columns);
+        let indexed = match &on {
+            Some(condition) => {
+                let pairs = join_equality_pairs(
+                    condition,
+                    right_label,
+                    &right.columns,
+                    &left_names,
+                );
+                let available: BTreeSet<String> = pairs
+                    .iter()
+                    .map(|(column, _)| column.to_ascii_lowercase())
+                    .collect();
+                plan::choose_equality_prefix_plan(catalog, right, &available).map(
+                    |(columns, _)| {
+                        let exprs = columns
+                            .iter()
+                            .map(|column| {
+                                pairs
+                                    .iter()
+                                    .find(|(name, _)| name.eq_ignore_ascii_case(column))
+                                    .map(|(_, expr)| expr.clone())
+                                    .expect("planned join column")
+                            })
+                            .collect::<Vec<_>>();
+                        (columns, exprs)
+                    },
+                )
+            }
+            None => None,
+        };
+        let mut use_index = indexed.is_some();
+        let mut step_names = names.clone();
+        step_names.extend(right_names.iter().cloned());
+        let mut next = builder(context.config, bindings)?;
+        count = 0;
+        bytes = 0;
+        for left in rows.iter()? {
+            let left = left?;
+            let probed: Option<RowScan<'_>> = if use_index {
+                let (columns, exprs) = indexed.as_ref().expect("indexed join");
+                let scope = crate::exec::scope_from_row(&left_names, &left);
+                let mut values = Vec::with_capacity(exprs.len());
+                let mut null = false;
+                let mut failed = false;
+                for expr in exprs {
+                    match eval_expr_bound(expr, &scope, None, bindings) {
+                        Ok(Value::Null) => {
+                            null = true;
+                            break;
+                        }
+                        Ok(value) => values.push(value),
+                        Err(_) => {
+                            failed = true;
+                            break;
+                        }
+                    }
+                }
+                if failed {
+                    use_index = false;
+                    None
+                } else if null {
+                    Some(Box::new(std::iter::empty::<Result<(u64, Row)>>()) as RowScan<'_>)
+                } else {
+                    match context.source.probe(table_name, columns, &values)? {
+                        Some(rows) => Some(rows),
+                        None => {
+                            use_index = false;
+                            None
+                        }
+                    }
+                }
+            } else {
+                None
+            };
+            let candidates: RowScan<'_> = match probed {
+                Some(rows) => rows,
+                None => context.scan(table_name)?,
+            };
+            for row in candidates {
+                bindings.step(1)?;
+                budget.take_join_pair()?;
+                let (_, right_row) = row?;
+                let mut combined = left.clone();
+                combined.extend(right_row);
+                let scope = crate::exec::scope_from_row(&step_names, &combined);
+                let on_ok = on
+                    .as_ref()
+                    .map(|condition| {
+                        eval_expr_bound(condition, &scope, None, bindings)
+                            .and_then(|value| sql_truthy(&value))
+                    })
+                    .transpose()?
+                    .unwrap_or(true);
+                if !on_ok {
+                    continue;
+                }
+                let filter_ok = step
+                    .filter
+                    .as_ref()
+                    .map(|filter| {
+                        eval_expr_bound(filter, &scope, None, bindings)
+                            .and_then(|value| sql_truthy(&value))
+                    })
+                    .transpose()?
+                    .unwrap_or(true);
+                if filter_ok {
+                    budget.check_row_push(count)?;
+                    budget.charge_bytes(&mut bytes, payload(&combined))?;
+                    count += 1;
+                    next.push(&combined)?;
+                }
+            }
+        }
+        rows = next.finish()?;
+        plan::record_actual(right_label, count as u64);
+        let start = names.len();
+        names.extend(right_names);
+        blocks.push((step.source, start, right.columns.len()));
+    }
+    let mut ordered = blocks;
+    ordered.sort_by_key(|(slot, _, _)| *slot);
+    let mut indices = Vec::with_capacity(names.len());
+    let mut final_names: Names = Vec::with_capacity(names.len());
+    for (_, start, len) in &ordered {
+        for (position, name) in names.iter().enumerate().skip(*start).take(*len) {
+            indices.push(position);
+            final_names.push(name.clone());
+        }
+    }
+    if indices
+        .iter()
+        .enumerate()
+        .any(|(position, &source)| position != source)
+    {
+        let mut reordered = builder(context.config, bindings)?;
+        for row in rows.iter()? {
+            bindings.step(1)?;
+            let row = row?;
+            let row: Row = indices
+                .iter()
+                .map(|&position| row[position].clone())
+                .collect();
+            reordered.push(&row)?;
+        }
+        rows = reordered.finish()?;
+        names = final_names;
+    }
+    Ok((rows, names))
+}
+
 fn source(
     context: &Context<'_>,
     select: &Select,
     bindings: &Bindings<'_>,
+    covering: Option<&plan::CoveringChoice>,
 ) -> Result<(Relation, Names)> {
     let Some(from) = &select.from else {
         let mut out = builder(context.config, bindings)?;
         out.push(&[])?;
         return Ok((out.finish()?, Vec::new()));
     };
+    let mut has_local = context.local(&from.name)?.is_some();
+    if !has_local {
+        for join in &from.joins {
+            if context.local(&join.table)?.is_some() {
+                has_local = true;
+                break;
+            }
+        }
+    }
+    if !has_local {
+        if let Some(join_plan) = plan::plan_join_order(
+            context.source.catalog(),
+            from,
+            select.where_clause.as_ref(),
+            bindings,
+        ) {
+            return source_planned(context, from, &join_plan, bindings);
+        }
+    }
     // A lateral function may need any column on its left. Keep those
     // dependencies in declaration order instead of reordering by cost.
     let lateral = from.joins.iter().any(|j| j.arguments.is_some());
@@ -1350,7 +1827,7 @@ fn source(
     let mut budget = crate::query_limits::QueryBudget::new(context.limits);
     let mut count = 0usize;
     let mut bytes = 0;
-    let candidates = base_candidates(context, select, from, &label, bindings)?;
+    let candidates = base_candidates(context, select, from, &label, bindings, covering)?;
     for row in candidates {
         bindings.step(1)?;
         let (_, row) = row?;
@@ -1359,6 +1836,7 @@ fn source(
         count += 1;
         out.push(&row)?;
     }
+    plan::record_actual(&label, count as u64);
     let catalog = context.source.catalog();
     let mut steps: Vec<JoinStep<'_>> = Vec::with_capacity(from.joins.len());
     {
@@ -1563,6 +2041,7 @@ fn source(
             }
         }
         rows = next.finish()?;
+        plan::record_actual(&step.label, count as u64);
         let start = names.len();
         names.extend(right_names);
         blocks.push((step.slot, start, right.columns.len()));
@@ -1922,10 +2401,20 @@ fn select_rows(
     prefix: Option<usize>,
 ) -> Result<Output> {
     let mut plan = crate::exec::plan_select(context.source.catalog(), select, bindings)?;
-    if plan.projections.len() == 1
-        && matches!(plan.projections[0].expr.as_ref(),Expr::Function{name,args,distinct:false,filter:None} if name.eq_ignore_ascii_case("count") && matches!(args.as_slice(),[Expr::Star]))
-    {
-        if let Some(n) = leaf_count(context, select, bindings)? {
+    let covering = covering_plan(context, select, bindings)?;
+    let bare_count = plan.projections.len() == 1
+        && matches!(
+            plan.projections[0].expr.as_ref(),
+            Expr::Function {
+                name,
+                args,
+                distinct: false,
+                filter: None
+            } if name.eq_ignore_ascii_case("count") && matches!(args.as_slice(), [Expr::Star])
+        );
+    if bare_count && (covering.is_none() || context.limits.max_intermediate_bytes != usize::MAX) {
+        let counted = leaf_count(context, select, bindings)?;
+        if let Some(n) = counted {
             let mut out = builder(context.config, bindings)?;
             out.push(&[Value::Integer(n)])?;
             return Ok(Output {
@@ -1934,14 +2423,24 @@ fn select_rows(
             });
         }
     }
-    if let Some(rows) = streaming::simple(context, select, &plan, bindings, prefix)? {
+    let rewritten = covering.as_ref().and_then(|choice| {
+        (choice.residual_where != select.where_clause).then(|| {
+            let mut select = select.clone();
+            select.where_clause = choice.residual_where.clone();
+            select
+        })
+    });
+    let select = rewritten.as_ref().unwrap_or(select);
+    if let Some(rows) =
+        streaming::simple(context, select, &plan, bindings, prefix, covering.as_ref())?
+    {
         return Ok(Output {
             columns: plan.names,
             rows,
         });
     }
     let binding = crate::validate::source_scope(context.source.catalog(), &select.from, bindings)?;
-    let (source, mut names) = source(context, select, bindings)?;
+    let (source, mut names) = source(context, select, bindings, covering.as_ref())?;
     let mut filtered = if let Some(predicate) = &select.where_clause {
         let mut filtered = builder(context.config, bindings)?;
         for row in source.iter()? {

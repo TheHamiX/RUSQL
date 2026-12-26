@@ -46,7 +46,10 @@ fn details(results: Vec<QueryResult>) -> Vec<String> {
     assert_eq!(columns, ["id", "parent", "notused", "detail"]);
     rows.into_iter()
         .map(|row| match row.into_iter().nth(3) {
-            Some(Value::Text(text)) => text,
+            Some(Value::Text(text)) => match text.find(" (estimated rows=") {
+                Some(position) => text[..position].to_string(),
+                None => text,
+            },
             other => panic!("expected text plan detail, got {other:?}"),
         })
         .collect()
