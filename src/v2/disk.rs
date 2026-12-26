@@ -1361,8 +1361,8 @@ struct Transaction {
     // A partial FAIL statement can leave changes pending even after an error.
     // Conservatively recheck at every boundary for the rest of this transaction.
     recheck: bool,
-    // Set only after the private root passes full FK validation. Plain
-    // inserts can then check only their new references until the next change.
+    // The committed base or the current private root passed FK validation.
+    // Each staged insert must preserve that guarantee for its own references.
     references_checked: bool,
     versioned: bool,
 }
@@ -1432,6 +1432,9 @@ struct Shared {
     catalog_cache: Option<CachedCatalog>,
     writers: writers::WriterRegistry,
     ids: Arc<writers::IdAllocator>,
+    // Only a successful commit with enforcement on can attest to this exact
+    // generation. Never persist the hint or assume a reopened file is clean.
+    checked_references_at: Option<u64>,
     next_connection: u64,
     next_tx: u64,
 }
@@ -1573,6 +1576,7 @@ impl Database {
                 catalog_cache: None,
                 writers,
                 ids: Arc::new(writers::IdAllocator::default()),
+                checked_references_at: None,
                 next_connection: 1,
                 next_tx: 1,
             })),
@@ -2117,6 +2121,7 @@ impl Database {
             snapshot.index_layout()?;
             let versioned = snapshot.versioned()?;
             let base_generation = snapshot.pages.commit_seq();
+            let references_checked = g.checked_references_at == Some(base_generation);
             let base_state = snapshot.state.clone();
             g.ids.observe(base_state.as_ref());
             let mut state = (*base_state).clone();
@@ -2138,7 +2143,7 @@ impl Database {
                 inserts: Mutex::default(),
                 savepoints: Vec::new(),
                 recheck: false,
-                references_checked: false,
+                references_checked,
                 versioned,
             })
         })();
@@ -2220,7 +2225,7 @@ impl Database {
         drop(old);
         Ok(())
     }
-    fn validate_boundary(&self, view: &Snapshot, bindings: &Bindings<'_>) -> Result<()> {
+    fn validate_boundary(&mut self, view: &Snapshot, bindings: &Bindings<'_>) -> Result<()> {
         bindings.step(0)?;
         let cat = &view.state.catalog;
         let checked = self.tx.as_ref().is_some_and(|tx| tx.references_checked);
@@ -2228,6 +2233,11 @@ impl Database {
             || !(isolated_writes(cat) && (checked || !definitions_have_foreign_keys(cat)))
         {
             validate(view, bindings, self.spill, true)?;
+            // An atomic script can be followed immediately by commit. Share
+            // the check only while this exact private state is unchanged.
+            if let Some(tx) = &mut self.tx {
+                tx.references_checked = bindings.foreign_keys();
+            }
         }
         Ok(())
     }
@@ -2264,6 +2274,10 @@ impl Database {
             .as_mut()
             .ok_or_else(|| Error::new(ErrorKind::Sql, "no active transaction"))?;
         let id = tx.id;
+        let publish_checked = self.pragmas.foreign_keys
+            && isolated_writes(&tx.state.catalog)
+            && tx.references_checked
+            && !tx.recheck;
         let temp = tx.state.catalog.temp.clone();
         // The coordinator lock serializes publication, fast-path checkpoints
         // and the multi-writer commit sequencer.
@@ -2291,43 +2305,54 @@ impl Database {
             }
             let receipt = g.store.commit(taken.rows);
             g.writers.end(self.connection);
-            let receipt = receipt.map_err(Error::from)?;
-            drop(g);
-            self.temp = temp;
-            return Ok(receipt);
-        }
-        // Another connection committed since this transaction began. Rebase
-        // under the coordinator lock; conflicts publish nothing and leave the
-        // transaction active for rollback/drop.
-        let current_snapshot = Self::load(
-            &mut g,
-            self.options.clone(),
-            self.spill,
-            self.resources.clone(),
-        )?;
-        let current_state = current_snapshot.state.clone();
-        let current_pages = current_snapshot.pages.clone();
-        let result = writers::rebase_commit(
-            &mut g.store,
-            &*tx,
-            &current_state,
-            &current_pages,
-            &self.options,
-            self.spill,
-            self.pragmas,
-        );
-        drop(current_pages);
-        drop(current_snapshot);
-        match result {
-            Ok(receipt) => {
-                let taken = self.tx.take().unwrap();
-                g.writers.end(self.connection);
-                drop(g);
-                drop(taken);
-                self.temp = temp;
-                Ok(receipt)
+            match receipt {
+                Ok(receipt) => {
+                    g.checked_references_at = publish_checked.then_some(receipt.commit_seq);
+                    drop(g);
+                    self.temp = temp;
+                    Ok(receipt)
+                }
+                Err(error) => {
+                    g.checked_references_at = None;
+                    Err(Error::from(error))
+                }
             }
-            Err(error) => Err(Error::from(error).transaction(id)),
+        } else {
+            // Another connection committed since this transaction began. Rebase
+            // under the coordinator lock; conflicts publish nothing and leave the
+            // transaction active for rollback/drop.
+            let checked_after_rebase = self.pragmas.foreign_keys;
+            let current_snapshot = Self::load(
+                &mut g,
+                self.options.clone(),
+                self.spill,
+                self.resources.clone(),
+            )?;
+            let current_state = current_snapshot.state.clone();
+            let current_pages = current_snapshot.pages.clone();
+            let result = writers::rebase_commit(
+                &mut g.store,
+                &*tx,
+                &current_state,
+                &current_pages,
+                &self.options,
+                self.spill,
+                self.pragmas,
+            );
+            drop(current_pages);
+            drop(current_snapshot);
+            match result {
+                Ok(receipt) => {
+                    let taken = self.tx.take().unwrap();
+                    g.writers.end(self.connection);
+                    g.checked_references_at = checked_after_rebase.then_some(receipt.commit_seq);
+                    drop(g);
+                    drop(taken);
+                    self.temp = temp;
+                    Ok(receipt)
+                }
+                Err(error) => Err(Error::from(error).transaction(id)),
+            }
         }
     }
     pub fn checkpoint(&self) -> Result<()> {
@@ -2607,8 +2632,16 @@ impl Database {
                 self.spill,
             )?);
         }
-        if let Some(tx) = &mut self.tx {
-            if let Some(rowid) = tx.stage_insert(s, &bindings, &self.options)? {
+        let own = self.tx.is_none();
+        if own {
+            self.begin()?;
+        }
+        let tx = self.tx.as_mut().expect("active transaction");
+        match tx.stage_insert(s, &bindings, &self.options) {
+            Ok(Some(rowid)) => {
+                if own {
+                    self.commit_owned()?;
+                }
                 self.changes = 1;
                 self.last_insert_rowid = rowid;
                 return Ok(QueryResult::Command {
@@ -2616,10 +2649,13 @@ impl Database {
                     affected: 1,
                 });
             }
-        }
-        let own = self.tx.is_none();
-        if own {
-            self.begin()?
+            Err(error) => {
+                if own {
+                    self.rollback()?;
+                }
+                return Err(error);
+            }
+            Ok(None) => {}
         }
         let before = self.snapshot()?;
         let tx = self.tx.as_mut().unwrap();
@@ -2660,6 +2696,11 @@ impl Database {
                     && local_writes(&before.state.catalog)
                 {
                     ValidationScope::for_local_statement(s)
+                } else if !tx.recheck && isolated_writes(&tx.state.catalog) && plain_insert(s) {
+                    // Plain inserts enforce local keys and checks per candidate.
+                    // Existing FK violations may still need repair, including in
+                    // other tables, but unrelated payloads cannot affect them.
+                    ValidationScope::References
                 } else {
                     ValidationScope::All
                 };
@@ -4199,8 +4240,15 @@ fn mutate_table(
         }
         _ => return schema_change(tx, before, s, b, options, spill),
     };
-    // Plain insertions cannot remove or change an original parent row.
-    let insert_only = matches!(
+    if !plain_insert(s) || !before.state.catalog.triggers.is_empty() {
+        cascade(tx, before, b, options, spill)?;
+    }
+    Ok(result)
+}
+
+// Without triggers, plain inserts cannot remove or change an existing parent.
+fn plain_insert(s: &Statement) -> bool {
+    matches!(
         s,
         Statement::Insert {
             or_conflict: None,
@@ -4211,11 +4259,7 @@ fn mutate_table(
             on_conflict: None,
             ..
         }
-    );
-    if !insert_only || !before.state.catalog.triggers.is_empty() {
-        cascade(tx, before, b, options, spill)?;
-    }
-    Ok(result)
+    )
 }
 
 fn analyze_disk(
@@ -5499,6 +5543,7 @@ fn parent_positions(cat: &Catalog, name: &str, columns: &[String]) -> crate::Res
 // rows outside the changed table retain the same values and constraints.
 enum ValidationScope {
     All,
+    References,
     SchemaOnly,
     Table(String),
 }
@@ -5550,21 +5595,30 @@ fn validate_scoped(
             ValidationScope::Table(target) if target != name => continue,
             _ => {}
         }
-        let unique = super::plan::index_definitions(&source.state.catalog, table)
-            .into_iter()
-            .filter(|index| index.unique)
-            .collect::<Vec<_>>();
-        let constraints = source
-            .state
-            .catalog
-            .constraints
-            .get(name)
-            .cloned()
-            .unwrap_or_default();
         let mut references = if foreign && b.foreign_keys() {
             crate::constraints::foreign::references(&source.state.catalog, table, false, true)?
         } else {
             Vec::new()
+        };
+        let (unique, constraints) = if matches!(selection, ValidationScope::References) {
+            if references.is_empty() {
+                continue;
+            }
+            // Keep the row shape check before accessing child columns.
+            (Vec::new(), Vec::new())
+        } else {
+            let unique = super::plan::index_definitions(&source.state.catalog, table)
+                .into_iter()
+                .filter(|index| index.unique)
+                .collect::<Vec<_>>();
+            let constraints = source
+                .state
+                .catalog
+                .constraints
+                .get(name)
+                .cloned()
+                .unwrap_or_default();
+            (unique, constraints)
         };
         let primary_positions = constraints
             .iter()
@@ -6356,6 +6410,41 @@ fn batch_indexes<'a>(
 #[cfg(test)]
 mod row_format_tests {
     use super::*;
+
+    #[test]
+    fn first_insert_checks_child_width_before_reading_foreign_key_columns() {
+        let scratch = TemporaryStore::new().unwrap();
+        let mut db = Database::open(&scratch.0).unwrap();
+        db.execute_atomic(
+            "CREATE TABLE parent(id INT PRIMARY KEY);
+             CREATE TABLE child(id INT, owner INT REFERENCES parent(id));
+             INSERT INTO child VALUES(1,NULL)",
+        )
+        .unwrap();
+        let child = db.snapshot().unwrap().table_id("child").unwrap();
+        drop(db);
+
+        // A decodable row can still be too short for the declared schema.
+        let mut store = DiskStore::open(&scratch.0, Default::default()).unwrap();
+        let mut tx = store.begin().unwrap();
+        tx.put(
+            row_key(child, RowId(1)),
+            encode_row(&vec![Value::Integer(1)], 4096).unwrap(),
+        )
+        .unwrap();
+        store.commit(tx).unwrap();
+        drop(store);
+
+        let mut db = Database::open(&scratch.0).unwrap();
+        let err = db
+            .execute_batch("INSERT INTO parent VALUES(2)")
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("has 1 values, expected 2"),
+            "{err}"
+        );
+        assert!(!db.in_transaction());
+    }
 
     #[test]
     fn small_rows_keep_exact_types_read_old_batches_and_reject_malformed_bytes() {

@@ -1077,6 +1077,7 @@ fn migrate_with_hook(
             catalog_cache: None,
             writers,
             ids: Arc::new(super::writers::IdAllocator::default()),
+            checked_references_at: None,
             next_connection: 1,
             next_tx: 1,
         })),
