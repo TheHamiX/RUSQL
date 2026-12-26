@@ -166,8 +166,10 @@ fn root_journal_replay_streams_past_the_legacy_aggregate_recovery_budget() {
     frame[40..84].copy_from_slice(&payload[..44]);
     frame[40..44].copy_from_slice(b"DPR1");
     frame[84..108].copy_from_slice(&tail);
-    frame[32..36].copy_from_slice(&checksum(&frame[..32]).to_le_bytes());
-    frame[104..108].copy_from_slice(&checksum(&frame[..84]).to_le_bytes());
+    let header_crc = checksum(&frame[..32]);
+    frame[32..36].copy_from_slice(&header_crc.to_le_bytes());
+    let commit_crc = checksum(&frame[..84]);
+    frame[104..108].copy_from_slice(&commit_crc.to_le_bytes());
     file.seek(SeekFrom::Start(64)).unwrap();
     file.set_len(64 + 108).unwrap();
     file.write_all(&frame).unwrap();
