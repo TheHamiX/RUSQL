@@ -371,13 +371,17 @@ impl Drop for ConnectionResources {
 }
 
 fn directory_builder() -> std::fs::DirBuilder {
-    let mut options = std::fs::DirBuilder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
+        let mut options = std::fs::DirBuilder::new();
         options.mode(0o700);
+        options
     }
-    options
+    #[cfg(not(unix))]
+    {
+        std::fs::DirBuilder::new()
+    }
 }
 
 /// RAII reservation for resident sort and intermediate row buffers.
