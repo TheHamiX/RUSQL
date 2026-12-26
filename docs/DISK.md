@@ -245,10 +245,13 @@ process, `db.snapshot()?` remains the cheap way to serve readers from a writer.
 A reader holds the shared `.pages.lock` for its snapshot lifetime and takes the
 shared `.gate.lock` only while scanning the checkpoint and journal at open, so
 it never sees a partial WAL frame or a half-rotated pair. The writer keeps the
-exclusive `.lock`; only one writer is admitted at a time. A database without
-`.gate.lock` (written by an older binary) keeps the legacy mode: a read-only
-open takes shared `.lock` and `.pages.lock` and therefore excludes writers.
-Read-only opens never create `.gate.lock` or any other file.
+exclusive `.lock`: one writable owner connection per database across processes,
+whose `connect` connections and optional multi-writer mode share it. A database
+without `.gate.lock` (written by an older binary) keeps the legacy mode: a
+read-only open takes shared `.lock` and `.pages.lock` and therefore excludes
+writers. A read-only open that races a writable open creating the gate retries
+in the coexisting mode after the gate appears. Read-only opens never create
+`.gate.lock` or any other file.
 
 A shared open reads the checkpoint and complete journal frames, skips a torn
 trailing frame or partial page and leaves the files as found. It never creates

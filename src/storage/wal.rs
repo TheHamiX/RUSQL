@@ -218,9 +218,7 @@ fn lock_gate(gate: &Arc<File>, shared: bool) -> StorageResult<GateHold> {
         };
         match result {
             Ok(()) => return Ok(GateHold(gate.clone())),
-            Err(error)
-                if error.kind() == io::ErrorKind::WouldBlock && started.elapsed() < GATE_WAIT =>
-            {
+            Err(std::fs::TryLockError::WouldBlock) if started.elapsed() < GATE_WAIT => {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
             Err(error) => {

@@ -244,7 +244,9 @@ violation.
 ## Ownership and locks
 
 - `NAME.lock` is the journal owner lock. Writable opens take it exclusively
-  for the connection lifetime, so there is still one writer at a time.
+  for the connection lifetime: one writable owner connection per database
+  across processes. Connections created by `Database::connect` share that
+  owner; the multi-writer option admits concurrent transactions inside it.
 - `NAME.pages.lock` is the shared read-snapshot presence lock. A disk
   read-only snapshot that coexists with a writer holds it shared for its
   snapshot lifetime (including every clone and cursor). The writer does not
