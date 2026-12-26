@@ -43,3 +43,20 @@ jobs:
             echo "=== END DIAGNOSTICS ==="
           fi
           exit $status
+  test:
+    needs: check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run debug tests
+        run: |
+          set +e
+          cargo test --all-targets --no-fail-fast >test.log 2>&1
+          status=$?
+          if [ $status -ne 0 ]; then
+            echo "=== TEST FAILURES ==="
+            awk '/^failures:$/{flag=1} flag' test.log | head -n 400
+            echo "=== END TEST FAILURES ==="
+          fi
+          exit $status
