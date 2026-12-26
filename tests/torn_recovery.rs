@@ -198,7 +198,14 @@ fn torn_wal_sector_at_every_prefix_recovers_clean_prefix() {
 #[test]
 fn fault_plan_covers_short_zero_disk_full_and_reports_schedule() {
     let cases = [
-        (Operation::Write, 1, FaultAction::Short(5), true, true, "Short(5)"),
+        (
+            Operation::Write,
+            1,
+            FaultAction::Short(5),
+            true,
+            true,
+            "Short(5)",
+        ),
         (Operation::Write, 1, FaultAction::Zero, false, false, "Zero"),
         (
             Operation::Write,
