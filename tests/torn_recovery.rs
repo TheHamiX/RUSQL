@@ -542,7 +542,7 @@ fn sql_torn_wal_frame_recovers_clean_state_and_passes_verifier() {
         .render()
         .contains("recovery report: pending recovery"));
 
-    let mut db = Database::open(&path).unwrap();
+    let db = Database::open(&path).unwrap();
     let check = db.verify_storage().unwrap();
     assert!(check.is_ok(), "{}", check.render());
     let mut recovered = Vec::new();

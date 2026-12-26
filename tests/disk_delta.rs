@@ -218,7 +218,7 @@ fn sql_row_changes_record_delta_frames_and_clean_close_repins_manifest() {
     assert_eq!(manifest_generation, last_generation);
     let report = Database::verify_storage_file(&path).unwrap();
     assert!(report.is_ok(), "{}", report.render());
-    let mut db = Database::open(&path).unwrap();
+    let db = Database::open(&path).unwrap();
     let rows = db
         .query("SELECT v FROM t WHERE id = 1")
         .unwrap()

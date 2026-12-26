@@ -223,7 +223,7 @@ fn single_writer_default_and_explicit_lease_remain_available() {
     let temp = Temp::new();
     let single_path = temp.0.join("single");
     {
-        let mut db = Database::open(&single_path).unwrap();
+        let db = Database::open(&single_path).unwrap();
         let mut first = db.connect().unwrap();
         let mut second = db.connect().unwrap();
         first.begin().unwrap();
@@ -235,7 +235,7 @@ fn single_writer_default_and_explicit_lease_remain_available() {
         second.rollback().unwrap();
     }
     let path = temp.db();
-    let mut db = setup(&path);
+    let db = setup(&path);
     let mut lease = db.connect().unwrap();
     let mut other = db.connect().unwrap();
     lease.begin_single_writer().unwrap();
@@ -302,7 +302,7 @@ fn snapshot_isolation_holds_across_rebased_commits() {
 fn checkpoint_rejects_active_writers_and_succeeds_after_commit() {
     let temp = Temp::new();
     let path = temp.db();
-    let mut db = setup(&path);
+    let db = setup(&path);
     let mut writer = db.connect().unwrap();
     writer.begin().unwrap();
     writer
