@@ -5,8 +5,8 @@
 //! and only then replace a checksummed root manifest. Deletes are tombstones.
 use super::io::{read_exact_at, write_all_at, FileIo, IoBackend};
 use super::wal::{
-    atomic_replace_with, checksum, reject_file_alias, sidecar, sync_directory, IoFactory, OpenMode,
-    ReplaceBarrier, StorageError, StorageErrorKind, StorageResult,
+    atomic_replace_with, checksum, private_options, reject_file_alias, sidecar, sync_directory,
+    IoFactory, OpenMode, ReplaceBarrier, StorageError, StorageErrorKind, StorageResult,
 };
 use crate::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -142,7 +142,7 @@ struct Inner {
     backend: Box<dyn IoBackend + Send>,
     factory: IoFactory,
     observer: Option<PagerObserver>,
-    lock: File,
+    lock: Option<File>,
     cache: BTreeMap<PageId, CachedPage>,
     // Recency within leaf/overflow and branch pages. Scanning a large
     // value should not discard every routing page along the search path.
@@ -168,10 +168,17 @@ struct Inner {
     free_reclaim_threshold: usize,
     free_reclaim_target: usize,
     reclaimed_pages: u64,
+    /// Disk writer snapshots register shared page-lock presence while they
+    /// exist, so a later writer (even after this connection closes) cannot
+    /// overwrite pages they still reach.
+    presence_on_snapshot: bool,
+    presence_failed: bool,
 }
 impl Drop for Inner {
     fn drop(&mut self) {
-        let _ = self.lock.unlock();
+        if let Some(lock) = &self.lock {
+            let _ = lock.unlock();
+        }
     }
 }
 pub struct PagedMap {
@@ -181,12 +188,19 @@ pub struct PagedMap {
     lsn: u64,
     poisoned: bool,
 }
+struct ReaderLease(File);
+impl Drop for ReaderLease {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
 pub struct PagedSnapshot {
     inner: Arc<Mutex<Inner>>,
     root: PageId,
     pub commit_seq: u64,
     lsn: u64,
     live: Arc<AtomicUsize>,
+    presence: Option<Arc<ReaderLease>>,
 }
 impl Clone for PagedSnapshot {
     fn clone(&self) -> Self {
@@ -197,6 +211,7 @@ impl Clone for PagedSnapshot {
             commit_seq: self.commit_seq,
             lsn: self.lsn,
             live: self.live.clone(),
+            presence: self.presence.clone(),
         }
     }
 }
@@ -365,7 +380,22 @@ impl PagedMap {
                 return Err(corrupt("pager symlinks are not supported"));
             }
         }
-        let lock = mode.lock(&sidecar(&path, ".lock"))?;
+        let lock_path = sidecar(&path, ".lock");
+        // Disk-engine writers are serialized by the journal owner lock. They
+        // do not hold the page lock, so concurrent read snapshots can keep a
+        // shared page lock for their lifetime; page reuse then probes for it.
+        let lock = if shadow && !mode.is_read_only() {
+            Some(
+                private_options()
+                    .read(true)
+                    .write(true)
+                    .create(mode.can_create())
+                    .truncate(false)
+                    .open(&lock_path)?,
+            )
+        } else {
+            Some(mode.lock(&lock_path)?)
+        };
         let result = (|| {
             if shadow && authoritative.is_some() && !path.try_exists()? {
                 return Err(corrupt("journal references a missing page file"));
@@ -461,7 +491,7 @@ impl PagedMap {
             {
                 return Err(corrupt("root page outside file"));
             }
-            if length % PAGE as u64 != 0 && mode != OpenMode::ReadOnly {
+            if length % PAGE as u64 != 0 && !mode.is_read_only() {
                 observe_recovery(observer.as_ref(), PagerBarrier::RecoveryBeforeTruncate)?;
                 file.set_len(length / PAGE as u64 * PAGE as u64)?;
                 observe_recovery(observer.as_ref(), PagerBarrier::RecoveryAfterTruncate)?;
@@ -499,6 +529,8 @@ impl PagedMap {
                         .free_reclaim_target
                         .min(limits.free_reclaim_threshold),
                     reclaimed_pages: 0,
+                    presence_on_snapshot: shadow && !mode.is_read_only(),
+                    presence_failed: false,
                 };
                 let db = Self {
                     inner: Arc::new(Mutex::new(inner)),
@@ -513,7 +545,9 @@ impl PagedMap {
                 Ok(db)
             }
             Err(e) => {
-                let _ = lock.unlock();
+                if let Some(lock) = &lock {
+                    let _ = lock.unlock();
+                }
                 Err(e)
             }
         }
@@ -565,12 +599,14 @@ impl PagedMap {
         self.poisoned || self.inner.lock().map_or(true, |inner| inner.shadow_failed)
     }
     pub fn snapshot(&self) -> PagedSnapshot {
+        let presence = acquire_presence(&self.inner);
         PagedSnapshot {
             live: register_live(&self.inner),
             inner: self.inner.clone(),
             root: self.root,
             commit_seq: self.seq,
             lsn: self.lsn,
+            presence,
         }
     }
     pub(crate) fn root_descriptor(&self) -> StorageResult<PagerRoot> {
@@ -654,6 +690,7 @@ impl PagedMap {
             root: root.root,
             commit_seq: root.generation,
             lsn: root.lsn,
+            presence: acquire_presence(&self.inner),
         })
     }
     /// Called after the root descriptor has a durable journal receipt. Update
@@ -1355,6 +1392,7 @@ impl PagerWrite {
             root: self.current.root,
             commit_seq: self.current.generation,
             lsn: self.current.lsn,
+            presence: acquire_presence(&self.inner),
         }
     }
     pub(crate) fn savepoint(&self) -> PagerSavepoint {
@@ -1409,10 +1447,16 @@ impl PagerWrite {
             return;
         }
         if let Ok(mut inner) = self.inner.lock() {
-            if inner.writers == 1 && inner.live.load(AtomicOrdering::SeqCst) == 0 {
+            if inner.writers == 1
+                && inner.live.load(AtomicOrdering::SeqCst) == 0
+                && !inner.presence_failed
+                && no_external_readers(&inner.path)
+            {
                 inner.free.extend(self.edits.garbage.drain(..));
                 inner.reclaim_tail();
             } else {
+                // An external read snapshot may still reach these pages; keep
+                // them on disk for offline vacuum instead of overwriting them.
                 self.edits.garbage.clear();
             }
         }
@@ -1848,6 +1892,50 @@ fn free_value_chain(
         id = next;
     }
     Ok(())
+}
+/// Register this disk-writer snapshot in the shared page owner lock. Ordinary
+/// snapshots from the connection use it to mark page reachability across
+/// connections and after the writer handle closes. If registration fails the
+/// pager disables page reuse for its lifetime instead of guessing.
+fn acquire_presence(inner: &Arc<Mutex<Inner>>) -> Option<Arc<ReaderLease>> {
+    let (needed, path) = {
+        let guard = inner.lock().ok()?;
+        (guard.presence_on_snapshot, guard.path.clone())
+    };
+    if !needed {
+        return None;
+    }
+    let lock_path = sidecar(&path, ".lock");
+    let file = match private_options().read(true).open(&lock_path) {
+        Ok(file) => file,
+        Err(_) => {
+            if let Ok(mut guard) = inner.lock() {
+                guard.presence_failed = true;
+            }
+            return None;
+        }
+    };
+    if file.lock_shared().is_err() {
+        if let Ok(mut guard) = inner.lock() {
+            guard.presence_failed = true;
+        }
+        return None;
+    }
+    Some(Arc::new(ReaderLease(file)))
+}
+/// True when no external process or reader connection holds the page owner
+/// lock. Readers keep it shared for their snapshot lifetime; a writer probe
+/// takes it exclusively only for this check and never holds it afterwards.
+fn no_external_readers(page_path: &Path) -> bool {
+    let lock_path = sidecar(page_path, ".lock");
+    let Ok(file) = private_options().read(true).write(true).open(&lock_path) else {
+        return false;
+    };
+    if file.try_lock().is_err() {
+        return false;
+    }
+    let _ = file.unlock();
+    true
 }
 fn register_live(inner: &Arc<Mutex<Inner>>) -> Arc<AtomicUsize> {
     let live = match inner.lock() {

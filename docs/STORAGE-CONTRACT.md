@@ -22,8 +22,9 @@ A database at path `NAME` owns these files:
 | `NAME.checkpoint` | checkpoint record: header, root record, `DONE`, checksum | authoritative committed snapshot |
 | `NAME.pages` | page file: header page, then fixed 4096-byte pages | data pages |
 | `NAME.pages.root` | 52-byte root manifest | redundant cache of the latest root |
-| `NAME.lock` | journal owner lock | coordination |
-| `NAME.pages.lock` | page file owner lock | coordination |
+| `NAME.lock` | journal owner lock (writer exclusion) | coordination |
+| `NAME.pages.lock` | shared read-snapshot presence lock | coordination |
+| `NAME.gate.lock` | disk commit gate and reader-open gate | coordination |
 
 Import and migration may leave `NAME.journal`, `NAME.wal`,
 `NAME.migration-incomplete` and source-side files; they are not part of the
@@ -242,12 +243,28 @@ violation.
 
 ## Ownership and locks
 
-- `NAME.lock` is the journal owner lock; `NAME.pages.lock` is the page file
-  owner lock. Read-write opens take an exclusive lock, read-only opens take a
-  shared lock and never create a missing lock file. Lock waits are not
-  blocking: contention reports `Busy`.
-- Lock order is journal first, then page file. Only `DiskStore::open` takes
-  both, in that order.
+- `NAME.lock` is the journal owner lock. Writable opens take it exclusively
+  for the connection lifetime, so there is still one writer at a time.
+- `NAME.pages.lock` is the shared read-snapshot presence lock. A disk
+  read-only snapshot that coexists with a writer holds it shared for its
+  snapshot lifetime (including every clone and cursor). The writer does not
+  hold it; before reusing freed pages it probes it with a non-blocking
+  exclusive lock. Readers therefore never block a writer and a writer never
+  blocks an open read snapshot.
+- `NAME.gate.lock` is the commit gate. A disk writer serializes journal
+  recovery, WAL frame append/sync and checkpoint rotation under an exclusive
+  gate. A coexisting reader takes the gate shared only while it scans the
+  journal and checkpoint during open, then releases it. Gate waits are short
+  blocking OS waits; owner-lock contention still reports `Busy` without
+  waiting. Page-reuse probes are not taken under the gate.
+- Lock order for disk opens is journal lock (if any), then gate. Readers take
+  the shared page lock before the shared gate. The writer page-reuse probe is
+  non-blocking and never waits for a reader, so no cycle exists.
+- A database without `NAME.gate.lock` (created by an older binary) opens
+  read-only in the legacy mode: shared `NAME.lock` plus shared
+  `NAME.pages.lock`, which excludes writers for the reader's lifetime. A
+  writable open creates `NAME.gate.lock` and switches the database to the
+  coexisting mode. Read-only opens never create a missing lock file.
 - Symlinks are rejected for the database, the checkpoint, the page file and
   all lock and manifest sidecars. On Unix, hard-linked database and page files
   are rejected: the owner lock relies on one path per inode.
@@ -309,15 +326,20 @@ checkpointed root. A torn journal tail is truncated only on writable opens.
   publishes a single root record. Pages of a rolled-back transaction are never
   published.
 - A page may be overwritten in place only when no snapshot is live
-  (`live == 0`), the transaction is the only writer (`writers == 1`), the page
-  id stays above the smallest child id needed by the new path, and the page is
-  not the protected checkpoint page. `alloc_page` enforces the id and
-  checkpoint rules; `release_freed` enforces the writer and snapshot rules.
+  (`live == 0`), the transaction is the only writer (`writers == 1`), no
+  external reader holds the shared page lock, the page id stays above the
+  smallest child id needed by the new path, and the page is not the protected
+  checkpoint page. `alloc_page` enforces the id and checkpoint rules;
+  `release_freed` enforces the writer, snapshot and external-reader rules.
 - The free list holds pages that left published trees plus private pages of
   abandoned transactions. It exists only in the open connection; a fresh
   process starts with an empty list. A free page is never reachable from the
-  committed root. The current checkpoint root page may sit in the free list;
-  allocation skips it until the next durable checkpoint.
+  committed root. When any read snapshot is alive at a commit, that commit's
+  replaced pages are not added to the free list and stay on disk until
+  `vacuum`. Pages already on the free list were unreachable from every root
+  that any live reader could pin, so reusing them is safe. The current
+  checkpoint root page may sit in the free list; allocation skips it until the
+  next durable checkpoint.
 - After a checkpoint the engine keeps validating only the checkpoint root page
   as a page header; pages below it may be reused by later commits. Older
   writers could recycle that page for another kind or generation, so its header

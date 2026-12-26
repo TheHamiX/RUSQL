@@ -1631,6 +1631,7 @@ impl Database {
                 ".pages",
                 ".pages.root",
                 ".pages.lock",
+                ".gate.lock",
             ] {
                 let _ = std::fs::remove_file(crate::storage::wal::sidecar(&temporary, suffix));
             }
@@ -5900,6 +5901,7 @@ impl Drop for TemporaryStore {
             ".pages",
             ".pages.lock",
             ".pages.root",
+            ".gate.lock",
         ] {
             let mut p = self.0.as_os_str().to_os_string();
             p.push(suffix);

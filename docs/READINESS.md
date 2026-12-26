@@ -28,7 +28,7 @@ readers, WAL and page projection have their own documented semantics and limits.
 | Relational integrity | Column/composite/named keys, CHECK and FK actions; atomic cascades; dependency-aware ALTER/drop; schema/storage replay | constraints, constraint_review, schema_changes, schema_export |
 | Query composition | Correlated scalar/EXISTS/IN, derived aliased nonlateral sources, nonrecursive CTEs, INSERT SELECT and WITH DML; full empty-input binding | subqueries, ctes, cursor |
 | Recoverable files | Versioned completion/checksum metadata, bounded byte pages, synced whole-file redo journal, repeatable recovery, poisoned indeterminate commits, legacy migration | storage unit failure/crash tests, recovery, storage, db health tests |
-| Coordination | Multiple shared read-only readers or one exclusive writer; bounded busy wait; lock release on drop/process death; read-only CLI | concurrency, connection_cli, hardening |
+| Coordination | Disk read snapshots coexisting with one writer across connections and processes (`.pages.lock` presence, `.gate.lock` commit gate, legacy fallback without the gate); bounded busy wait; lock release on drop/process death; read-only CLI | disk_read_only, concurrency, connection_cli, hardening |
 | Workload control | Source/output/group/order/DISTINCT/hash payload and row ceilings, modeled work/cancel, simple SELECT streaming cursor and bounded fallback | query_limits, execution_limits, cursor, topk |
 | Integrity checks | `PRAGMA quick_check` walks the live disk tree; `PRAGMA integrity_check` validates index contents and local constraints | disk_integrity, pager, disk_store |
 | Agent interface | `rusql --agent`/`--mcp` and `rusql::agent::Session`: JSON lines and stdio MCP tools, bounded reads and plans, scoped table and insert-only grants, guarded previews and host approval | agent, agent_protocol.py, agent_review.py |
@@ -233,8 +233,13 @@ in-memory; a bounded byte-page cache does not make it a disk-resident B-tree.
 [STORAGE.md](STORAGE.md) defines commit/recovery/platform behavior, including
 legacy-header truncation ambiguity and indeterminate errors.
 
-Connection locks are advisory and live for the connection lifetime. Readers
-exclude writers, so this is not MVCC. There are no concurrent writers. Trusted
+Connection locks are advisory and live for the connection lifetime. The
+primary disk engine provides MVCC read snapshots: read-only connections and
+`snapshot()` readers coexist with one live writer, pin one committed root and
+never block its commits; in-place page reuse is skipped while any read snapshot
+is alive. One writer is admitted at a time, so concurrent write transactions
+and write-write merging are still absent. The resident `MemoryDatabase`
+reference engines keep shared-reader/exclusive-writer locks. Trusted
 directories and cooperating callers remain required. Work/payload limits are
 not all-process memory or wall-clock quotas; complex queries/CTEs materialize,
 and index candidates/catalog copies retain memory. Cursors expose their mode.

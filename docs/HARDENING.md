@@ -7,12 +7,18 @@
 
 ## File ownership and recovery
 
-Writable Database connections hold an exclusive OS lock; read-only connections
-hold shared locks. Multiple readers may coexist and exclude writers. The lock
-lasts until drop or successful save_as. Busy timeout defaults to zero, retries
-only WouldBlock, and sleeps at most 10ms per retry. Read-only opens may recover
-under a temporary exclusive lock before loading. CLI --read-only and
---busy-timeout MS expose the same options.
+For the primary disk engine, one writable connection holds the exclusive
+journal owner lock (`NAME.lock`). Disk read snapshots coexist with that writer
+across connections and processes: each snapshot holds the shared page lock
+(`NAME.pages.lock`) for its lifetime, serializes only the journal scan with the
+short commit gate (`NAME.gate.lock`), and makes commits skip in-place page
+reuse so pinned pages stay intact. A database without `NAME.gate.lock`
+(created by an older binary) opens read-only in the legacy mode with shared
+`NAME.lock` and `NAME.pages.lock`, which excludes writers. The resident
+`MemoryDatabase` reference engines keep the legacy shared-reader and
+exclusive-writer locks. Locks last until drop or successful save_as. Busy
+timeout defaults to zero, retries only WouldBlock, and sleeps at most 10ms per
+retry. CLI --read-only and --busy-timeout MS expose the same options.
 
 Use a trusted private directory, keep live lock sidecars, and coordinate all
 low-level Catalog saves yourself. Symlinks/nonregular paths are rejected; Unix
@@ -93,8 +99,9 @@ cumulatively, preserving configured eager scan ceilings. Consume to exhaustion
 to observe errors outside the returned LIMIT/OFFSET range; drop to stop work.
 The caller may retain every yielded row, which is outside cursor memory control.
 
-BEGIN shares a snapshot until first mutation. Writes may clone the full catalog;
-file commits serialize the whole database and rewrite snapshots/journal. Use
-transactions or execute_atomic to batch writes. There is no MVCC, multiwriter,
-network server, encryption or compatibility promise with SQLite. The release
-contract and evidence are tracked in [READINESS.md](READINESS.md).
+BEGIN shares a snapshot until first mutation. In the resident reference
+engines, writes may clone the full catalog and commits rewrite the whole file.
+In the primary disk engine, read snapshots coexist with one writer as described
+above. There is no multiwriter transaction model, network server, encryption
+or compatibility promise with SQLite. The release contract and evidence are
+tracked in [READINESS.md](READINESS.md).

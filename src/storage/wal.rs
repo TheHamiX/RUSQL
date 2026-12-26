@@ -118,24 +118,54 @@ pub(crate) enum OpenMode {
     CreateNew,
     Existing,
     ReadOnly,
+    /// Read-only snapshot that coexists with a disk writer. It holds a shared
+    /// page owner lock and serializes only the journal scan with the commit gate.
+    ReadOnlyCoexist,
 }
 impl OpenMode {
-    fn can_create(self) -> bool {
+    pub(crate) fn can_create(self) -> bool {
         matches!(self, Self::OpenOrCreate | Self::CreateNew)
+    }
+    pub(crate) fn is_read_only(self) -> bool {
+        matches!(self, Self::ReadOnly | Self::ReadOnlyCoexist)
     }
     pub(crate) fn lock(self, path: &Path) -> StorageResult<File> {
         let lock = private_options()
             .read(true)
-            .write(self != Self::ReadOnly)
+            .write(!self.is_read_only())
             .create(self.can_create())
             .truncate(false)
             .open(path)?;
-        if self == Self::ReadOnly {
-            lock.try_lock_shared()
-        } else {
-            lock.try_lock()
+        if self == Self::ReadOnlyCoexist {
+            // A writer probes this lock exclusively for a few instructions when
+            // deciding page reuse; retry briefly so that probe does not surface
+            // as a spurious Busy. A legacy writer holding it for its lifetime
+            // still reports Busy after the short grace period.
+            let started = std::time::Instant::now();
+            loop {
+                match lock.try_lock_shared() {
+                    Ok(()) => break,
+                    Err(e) if started.elapsed() < std::time::Duration::from_millis(50) => {
+                        let _ = e;
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                    Err(e) => {
+                        return Err(StorageError::new(
+                            StorageErrorKind::Busy,
+                            format!("database lock unavailable: {e}"),
+                        ));
+                    }
+                }
+            }
+            return Ok(lock);
         }
-        .map_err(|e| {
+        let locked: io::Result<()> = if self == Self::ReadOnly {
+            lock.try_lock_shared()
+                .map_err(|e| io::Error::other(e.to_string()))
+        } else {
+            lock.try_lock().map_err(|e| io::Error::other(e.to_string()))
+        };
+        locked.map_err(|e| {
             StorageError::new(
                 StorageErrorKind::Busy,
                 format!("database lock unavailable: {e}"),
@@ -160,10 +190,34 @@ impl OpenMode {
         }
         let file = private_options()
             .read(true)
-            .write(self != Self::ReadOnly)
+            .write(!self.is_read_only())
             .open(path)?;
         Ok((file, false))
     }
+}
+
+/// Holds the transient disk commit gate. The lock is released on drop even
+/// when a commit or recovery path returns early with an error.
+struct GateHold(Arc<File>);
+impl Drop for GateHold {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+fn lock_gate(gate: &Arc<File>, shared: bool) -> StorageResult<GateHold> {
+    let file = gate.clone();
+    let result = if shared {
+        file.lock_shared()
+    } else {
+        file.lock()
+    };
+    result.map_err(|e| {
+        StorageError::new(
+            StorageErrorKind::Busy,
+            format!("database commit gate unavailable: {e}"),
+        )
+    })?;
+    Ok(GateHold(file))
 }
 
 pub struct DurableLog {
@@ -171,7 +225,8 @@ pub struct DurableLog {
     file: File,
     backend: Box<dyn IoBackend + Send>,
     factory: IoFactory,
-    lock: File,
+    lock: Option<File>,
+    gate: Option<Arc<File>>,
     database_id: [u8; 16],
     seq: u64,
     durable_lsn: u64,
@@ -191,13 +246,25 @@ impl fmt::Debug for DurableLog {
 }
 impl Drop for DurableLog {
     fn drop(&mut self) {
-        let _ = self.lock.unlock();
+        if let Some(lock) = &self.lock {
+            let _ = lock.unlock();
+        }
+        if let Some(gate) = &self.gate {
+            let _ = gate.unlock();
+        }
     }
 }
 
 impl DurableLog {
     pub fn open(path: &Path, max_payload_bytes: usize) -> StorageResult<(Self, Recovery)> {
-        Self::open_mode_replay(path, max_payload_bytes, OpenMode::OpenOrCreate, None, None)
+        Self::open_mode_replay(
+            path,
+            max_payload_bytes,
+            OpenMode::OpenOrCreate,
+            None,
+            None,
+            false,
+        )
     }
     /// Open with a per-instance observer that also sees recovery boundaries.
     pub fn open_with_observer(
@@ -211,11 +278,14 @@ impl DurableLog {
             OpenMode::OpenOrCreate,
             None,
             observer,
+            false,
         )
     }
     /// Replay records one at a time without retaining the log in memory. The
     /// checkpoint remains bounded by `max_payload_bytes`; disk-root journals
-    /// also bound row-level delta frames by the same payload limit.
+    /// also bound row-level delta frames by the same payload limit. Disk opens
+    /// also coordinate the commit gate so read-only snapshots can coexist with
+    /// a live writer without seeing a partial frame or rotation.
     pub(crate) fn open_replay(
         path: &Path,
         max_payload_bytes: usize,
@@ -223,11 +293,18 @@ impl DurableLog {
         replay: &mut ReplayVisitor<'_>,
         observer: Option<Observer>,
     ) -> StorageResult<(Self, Recovery)> {
-        Self::open_mode_replay(path, max_payload_bytes, mode, Some(replay), observer)
+        Self::open_mode_replay(path, max_payload_bytes, mode, Some(replay), observer, true)
     }
     /// Create under the ownership lock without ever adopting an existing file.
     pub fn create_new(path: &Path, max_payload_bytes: usize) -> StorageResult<(Self, Recovery)> {
-        Self::open_mode_replay(path, max_payload_bytes, OpenMode::CreateNew, None, None)
+        Self::open_mode_replay(
+            path,
+            max_payload_bytes,
+            OpenMode::CreateNew,
+            None,
+            None,
+            false,
+        )
     }
     fn open_mode_replay(
         path: &Path,
@@ -235,6 +312,7 @@ impl DurableLog {
         mode: OpenMode,
         mut replay: Option<&mut ReplayVisitor<'_>>,
         observer: Option<Observer>,
+        gated: bool,
     ) -> StorageResult<(Self, Recovery)> {
         ensure_persistent_platform()?;
         if max_payload_bytes == 0 {
@@ -254,7 +332,39 @@ impl DurableLog {
         reject_symlink(&path)?;
         let lock_path = sidecar(&path, ".lock");
         reject_symlink(&lock_path)?;
-        let lock = mode.lock(&lock_path)?;
+        let gate_path = sidecar(&path, ".gate.lock");
+        let (lock, gate, gate_hold) = if !gated {
+            (Some(mode.lock(&lock_path)?), None, None)
+        } else if mode == OpenMode::ReadOnlyCoexist {
+            reject_symlink(&gate_path)?;
+            let gate = private_options()
+                .read(true)
+                .create(false)
+                .open(&gate_path)
+                .map_err(|e| {
+                    StorageError::new(
+                        StorageErrorKind::Busy,
+                        format!("database commit gate unavailable: {e}"),
+                    )
+                })?;
+            let gate = Arc::new(gate);
+            let hold = lock_gate(&gate, true)?;
+            (None, Some(gate), Some(hold))
+        } else if mode.is_read_only() {
+            (Some(mode.lock(&lock_path)?), None, None)
+        } else {
+            let lock = mode.lock(&lock_path)?;
+            reject_symlink(&gate_path)?;
+            let gate = private_options()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&gate_path)?;
+            let gate = Arc::new(gate);
+            let hold = lock_gate(&gate, false)?;
+            (Some(lock), Some(gate), Some(hold))
+        };
         let result = (|| {
             if mode == OpenMode::CreateNew && sidecar(&path, ".checkpoint").try_exists()? {
                 return Err(StorageError::new(
@@ -383,7 +493,7 @@ impl DurableLog {
             if seq < recovery.checkpoint_seq {
                 return Err(corrupt("incomplete WAL before checkpoint frontier"));
             }
-            if offset < length && mode != OpenMode::ReadOnly {
+            if offset < length && !mode.is_read_only() {
                 observe_recovery(observer.as_ref(), WalBarrier::RecoveryBeforeTruncate)?;
                 file.set_len(offset)?;
                 observe_recovery(observer.as_ref(), WalBarrier::RecoveryAfterTruncate)?;
@@ -402,6 +512,7 @@ impl DurableLog {
                 recovery,
             ))
         })();
+        drop(gate_hold);
         match result {
             Ok((file, database_id, seq, durable_lsn, recovery_bytes, recovery)) => {
                 let factory: IoFactory = Arc::new(|file| Ok(Box::new(FileIo::new(file))));
@@ -413,6 +524,7 @@ impl DurableLog {
                         backend,
                         factory,
                         lock,
+                        gate,
                         database_id,
                         seq,
                         durable_lsn,
@@ -425,7 +537,9 @@ impl DurableLog {
                 ))
             }
             Err(error) => {
-                let _ = lock.unlock();
+                if let Some(lock) = &lock {
+                    let _ = lock.unlock();
+                }
                 Err(error)
             }
         }
@@ -493,6 +607,10 @@ impl DurableLog {
                 "checkpoint required before accepting more WAL data",
             ));
         }
+        let _gate = match &self.gate {
+            Some(gate) => Some(lock_gate(gate, false)?),
+            None => None,
+        };
         let next_lsn = self
             .durable_lsn
             .checked_add((FRAME + TRAILER + payload.len()) as u64)
@@ -557,6 +675,10 @@ impl DurableLog {
                 "checkpoint exceeds payload limit",
             ));
         }
+        let _gate = match &self.gate {
+            Some(gate) => Some(lock_gate(gate, false)?),
+            None => None,
+        };
         let mut data = Vec::with_capacity(48 + payload.len());
         data.extend_from_slice(CHECKPOINT_MAGIC);
         data.extend_from_slice(&self.database_id);
@@ -1079,7 +1201,7 @@ pub fn sidecar(path: &Path, suffix: &str) -> PathBuf {
     p.push(suffix);
     p.into()
 }
-fn reject_symlink(path: &Path) -> StorageResult<()> {
+pub(crate) fn reject_symlink(path: &Path) -> StorageResult<()> {
     if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
         return Err(StorageError::new(
             StorageErrorKind::Io,
@@ -1088,7 +1210,7 @@ fn reject_symlink(path: &Path) -> StorageResult<()> {
     }
     Ok(())
 }
-fn private_options() -> OpenOptions {
+pub(crate) fn private_options() -> OpenOptions {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
