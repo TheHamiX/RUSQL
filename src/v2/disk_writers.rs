@@ -888,7 +888,7 @@ pub(super) fn rebase_commit(
     let merged_snapshot = Snapshot {
         state: Arc::new(merged_state),
         layout: Arc::default(),
-        versioned: Arc::default(),
+        versioned: super::versioned_cell(use_versioning),
         pages: fresh.snapshot(),
         options: options.clone(),
         spill,

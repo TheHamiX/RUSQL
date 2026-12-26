@@ -64,6 +64,13 @@ fn layout_marker() -> Vec<Value> {
     // Separate keyspace above META/DATA/INDEX keys.
     vec![Value::Integer(3)]
 }
+/// Pre-filled version-marker cell for snapshots whose writer already knows
+/// whether the root uses `MVC1` records, avoiding a marker lookup per snapshot.
+pub(super) fn versioned_cell(versioned: bool) -> Arc<OnceLock<bool>> {
+    let cell = OnceLock::new();
+    let _ = cell.set(versioned);
+    Arc::new(cell)
+}
 fn number(n: u64) -> Value {
     Value::Blob(n.to_be_bytes().to_vec())
 }
@@ -1424,6 +1431,7 @@ struct CachedCatalog {
     generation: u64,
     state: Arc<State>,
     layout: Arc<OnceLock<IndexLayout>>,
+    versioned: Arc<OnceLock<bool>>,
 }
 struct Shared {
     store: DiskStore,
@@ -1977,13 +1985,14 @@ impl Database {
                 generation: seq,
                 state: Arc::new(Self::decode_catalog(&pages, &options)?),
                 layout: Arc::default(),
+                versioned: Arc::default(),
             });
         }
         let cached = shared.catalog_cache.as_ref().expect("cache initialized");
         Ok(Snapshot {
             state: cached.state.clone(),
             layout: cached.layout.clone(),
-            versioned: Arc::default(),
+            versioned: cached.versioned.clone(),
             pages,
             options,
             spill,
@@ -2020,7 +2029,7 @@ impl Database {
                 state: Arc::new(tx.state.clone()),
                 pages: tx.rows.snapshot(),
                 layout: Arc::default(),
-                versioned: Arc::default(),
+                versioned: versioned_cell(tx.versioned),
                 options: self.options.clone(),
                 spill: self.spill,
                 pragmas: self.pragmas,
@@ -2776,7 +2785,7 @@ fn view(tx: &Transaction, options: &Options, spill: Config) -> Snapshot {
         state: Arc::new(tx.state.clone()),
         pages: tx.rows.snapshot(),
         layout: Arc::default(),
-        versioned: Arc::default(),
+        versioned: versioned_cell(tx.versioned),
         options: options.clone(),
         spill,
         pragmas: crate::execution::PragmaSettings::default(),
