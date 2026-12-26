@@ -3,11 +3,11 @@ use super::{
     codec,
     disk_query::{self, DiskRead},
     disk_store::{DiskSnapshot, DiskStore, DiskTxn, PageBatch},
+    resources::{self, ConnectionResources, ResourceLimits, ResourceStats},
     spill::{
         buffered::{Relation, RelationBuilder},
         Config,
     },
-    resources::{self, ConnectionResources, ResourceLimits, ResourceStats},
     write_batch::{Identity, State},
     ColumnId, CommitReceipt, Error, ErrorKind, Options, Result, RowId, SnapshotMetrics, TableId,
     WriteBatch,
@@ -186,8 +186,7 @@ impl Snapshot {
     /// Live decode-cache, sort, spill and temporary-directory accounting for
     /// this snapshot's connection.
     pub fn resource_stats(&self) -> ResourceStats {
-        self.resources
-            .stats_with_pager(self.pages.pager_stats())
+        self.resources.stats_with_pager(self.pages.pager_stats())
     }
     /// Update the budgets enforced for subsequent reads on this snapshot.
     pub fn set_resource_limits(&self, limits: ResourceLimits) {
@@ -1890,8 +1889,9 @@ impl Database {
                     )?;
                     let key = row_key(tid, rid);
                     let encoded = encode_row(&row, self.options.pager_options.max_value_bytes)?;
-                    let value = write_value(&mut tx.rows, &key, Some(encoded.as_slice()), versioning)?
-                        .ok_or_else(|| sql_error("disk row version disappeared"))?;
+                    let value =
+                        write_value(&mut tx.rows, &key, Some(encoded.as_slice()), versioning)?
+                            .ok_or_else(|| sql_error("disk row version disappeared"))?;
                     batch.put(&mut tx.rows, key, value)?;
                     last = Some(explicit.unwrap_or(rid.0 as i64));
                 } else {
@@ -3083,8 +3083,8 @@ fn mutation_record(
     let rid = id(record
         .get(key_count)
         .ok_or_else(|| sql_error("missing mutation identity"))?)?;
-    let row = get_row(before, tid, RowId(rid))?
-        .ok_or_else(|| sql_error("missing statement row"))?;
+    let row =
+        get_row(before, tid, RowId(rid))?.ok_or_else(|| sql_error("missing statement row"))?;
     Ok((rid, row))
 }
 
@@ -5437,8 +5437,7 @@ fn schema_change(
                         let (rid, mut row) = row?;
                         row.push(value.clone());
                         let key = row_key(tid, RowId(rid));
-                        let encoded =
-                            encode_row(&row, options.pager_options.max_value_bytes)?;
+                        let encoded = encode_row(&row, options.pager_options.max_value_bytes)?;
                         let encoded =
                             write_value(&mut tx.rows, &key, Some(encoded.as_slice()), versioning)?
                                 .ok_or_else(|| sql_error("disk row version disappeared"))?;
@@ -5467,8 +5466,7 @@ fn schema_change(
                         let (rid, mut row) = row?;
                         row.remove(position);
                         let key = row_key(tid, RowId(rid));
-                        let encoded =
-                            encode_row(&row, options.pager_options.max_value_bytes)?;
+                        let encoded = encode_row(&row, options.pager_options.max_value_bytes)?;
                         let encoded =
                             write_value(&mut tx.rows, &key, Some(encoded.as_slice()), versioning)?
                                 .ok_or_else(|| sql_error("disk row version disappeared"))?;

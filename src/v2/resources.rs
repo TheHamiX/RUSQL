@@ -209,10 +209,7 @@ impl ConnectionResources {
     }
 
     pub(crate) fn limits(&self) -> ResourceLimits {
-        self.limits
-            .lock()
-            .map(|limits| *limits)
-            .unwrap_or_default()
+        self.limits.lock().map(|limits| *limits).unwrap_or_default()
     }
 
     fn counters(&self) -> std::sync::MutexGuard<'_, Counters> {

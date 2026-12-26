@@ -204,9 +204,7 @@ impl ReadNode {
         }
         fn inline_bytes(value: &ValueRef) -> usize {
             value.inline.as_ref().map_or(0, |bytes| {
-                bytes
-                    .len()
-                    .saturating_add(2 * std::mem::size_of::<usize>())
+                bytes.len().saturating_add(2 * std::mem::size_of::<usize>())
             })
         }
         match self {
@@ -220,9 +218,11 @@ impl ReadNode {
             Self::Full(Node::Branch(entries)) => entries
                 .capacity()
                 .saturating_mul(std::mem::size_of::<(Key, PageId)>())
-                .saturating_add(entries.iter().fold(0usize, |n, (key, _)| {
-                    n.saturating_add(key_bytes(key))
-                })),
+                .saturating_add(
+                    entries
+                        .iter()
+                        .fold(0usize, |n, (key, _)| n.saturating_add(key_bytes(key))),
+                ),
             Self::Flat(page) => key_bytes(&page.prefix)
                 .saturating_add(
                     page.suffix
@@ -234,9 +234,11 @@ impl ReadNode {
                         .capacity()
                         .saturating_mul(std::mem::size_of::<ValueRef>()),
                 )
-                .saturating_add(page.values.iter().fold(0usize, |n, value| {
-                    n.saturating_add(inline_bytes(value))
-                }))
+                .saturating_add(
+                    page.values
+                        .iter()
+                        .fold(0usize, |n, value| n.saturating_add(inline_bytes(value))),
+                )
                 .saturating_add(
                     page.children
                         .capacity()

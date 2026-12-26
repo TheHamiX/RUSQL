@@ -946,12 +946,7 @@ fn value_in_bounds(term: &Term, value: &Value) -> bool {
     true
 }
 
-fn term_selectivity(
-    table: &Table,
-    stats: Option<&TableStats>,
-    rows: f64,
-    term: &Term,
-) -> f64 {
+fn term_selectivity(table: &Table, stats: Option<&TableStats>, rows: f64, term: &Term) -> f64 {
     if rows <= 0.0 {
         return 0.0;
     }
@@ -1376,11 +1371,7 @@ fn source_for_qualifier(sources: &[JoinSource<'_>], qualifier: &str) -> Option<u
     found
 }
 
-fn expression_sources(
-    expr: &Expr,
-    sources: &[JoinSource<'_>],
-    deps: &mut BTreeSet<usize>,
-) -> bool {
+fn expression_sources(expr: &Expr, sources: &[JoinSource<'_>], deps: &mut BTreeSet<usize>) -> bool {
     let mut pending = vec![expr];
     while let Some(expr) = pending.pop() {
         match expr {
@@ -1407,8 +1398,7 @@ fn left_expr_references_joined(
     joined: &BTreeSet<usize>,
 ) -> bool {
     let mut deps = BTreeSet::new();
-    expression_sources(expr, sources, &mut deps)
-        && deps.iter().any(|dep| joined.contains(dep))
+    expression_sources(expr, sources, &mut deps) && deps.iter().any(|dep| joined.contains(dep))
 }
 
 fn and_terms<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
@@ -1515,12 +1505,16 @@ fn score_less(
     cost_b: f64,
     index_b: usize,
 ) -> bool {
-    let rows = rows_a.partial_cmp(&rows_b).unwrap_or(std::cmp::Ordering::Equal);
+    let rows = rows_a
+        .partial_cmp(&rows_b)
+        .unwrap_or(std::cmp::Ordering::Equal);
     match rows {
         std::cmp::Ordering::Less => true,
         std::cmp::Ordering::Greater => false,
         std::cmp::Ordering::Equal => {
-            let cost = cost_a.partial_cmp(&cost_b).unwrap_or(std::cmp::Ordering::Equal);
+            let cost = cost_a
+                .partial_cmp(&cost_b)
+                .unwrap_or(std::cmp::Ordering::Equal);
             match cost {
                 std::cmp::Ordering::Less => true,
                 std::cmp::Ordering::Greater => false,
@@ -1543,9 +1537,11 @@ pub(crate) fn plan_join_order(
     if from.arguments.is_some() || from.joins.is_empty() {
         return None;
     }
-    if from.joins.iter().any(|join| {
-        join.kind != crate::ast::JoinKind::Inner || join.arguments.is_some()
-    }) {
+    if from
+        .joins
+        .iter()
+        .any(|join| join.kind != crate::ast::JoinKind::Inner || join.arguments.is_some())
+    {
         return None;
     }
     if crate::query::has_local_relation(bindings, &from.name)
@@ -1582,7 +1578,10 @@ pub(crate) fn plan_join_order(
         });
     }
     let mut labels = BTreeSet::new();
-    if sources.iter().any(|source| !labels.insert(source.label.to_ascii_lowercase())) {
+    if sources
+        .iter()
+        .any(|source| !labels.insert(source.label.to_ascii_lowercase()))
+    {
         return None;
     }
     let mut left_scope = crate::validate::table_scope(sources[0].table, &sources[0].label);
@@ -1677,9 +1676,8 @@ pub(crate) fn plan_join_order(
         .expect("at least one join source");
     let mut assigned = vec![false; predicates.len()];
     let mut joined: BTreeSet<usize> = BTreeSet::new();
-    let mut remaining: BTreeSet<usize> = (0..sources.len())
-        .filter(|index| *index != first)
-        .collect();
+    let mut remaining: BTreeSet<usize> =
+        (0..sources.len()).filter(|index| *index != first).collect();
     let mut left_rows = filtered_rows[first];
     joined.insert(first);
     let mut first_terms = Vec::new();
@@ -1719,7 +1717,12 @@ pub(crate) fn plan_join_order(
         }
         let mut best: Option<(usize, f64, f64, Vec<usize>, Option<Expr>)> = None;
         for (candidate, newly) in evaluate {
-            let on = conjoin(newly.iter().map(|index| predicates[*index].0.clone()).collect());
+            let on = conjoin(
+                newly
+                    .iter()
+                    .map(|index| predicates[*index].0.clone())
+                    .collect(),
+            );
             let right_rows = filtered_rows[candidate];
             let mut left_names = Vec::new();
             for &index in &joined {
@@ -1745,10 +1748,12 @@ pub(crate) fn plan_join_order(
                 if let Some((left_index, left_column)) =
                     resolve_join_pair(left_expr, &sources, &joined)
                 {
-                    let left_stats =
-                        catalog.stats.get(&sources[left_index].table.name.to_ascii_lowercase());
-                    let right_stats =
-                        catalog.stats.get(&sources[candidate].table.name.to_ascii_lowercase());
+                    let left_stats = catalog
+                        .stats
+                        .get(&sources[left_index].table.name.to_ascii_lowercase());
+                    let right_stats = catalog
+                        .stats
+                        .get(&sources[candidate].table.name.to_ascii_lowercase());
                     let pair_selectivity = stats::join_selectivity(
                         left_stats,
                         &left_column,
@@ -1783,16 +1788,18 @@ pub(crate) fn plan_join_order(
                     .map(|(_, cost)| cost)
                     .unwrap_or_else(|| scan_cost_of(catalog, sources[candidate].table))
             };
-            let replace = best.as_ref().is_none_or(|(old_source, old_rows, old_cost, _, _)| {
-                score_less(
-                    output_rows,
-                    access_cost,
-                    candidate,
-                    *old_rows,
-                    *old_cost,
-                    *old_source,
-                )
-            });
+            let replace = best
+                .as_ref()
+                .is_none_or(|(old_source, old_rows, old_cost, _, _)| {
+                    score_less(
+                        output_rows,
+                        access_cost,
+                        candidate,
+                        *old_rows,
+                        *old_cost,
+                        *old_source,
+                    )
+                });
             if replace {
                 best = Some((candidate, output_rows, access_cost, newly, on));
             }

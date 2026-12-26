@@ -56,11 +56,8 @@ fn walk<'a>(
         if bytes.len().saturating_sub(cursor) < 9 {
             return Err(corrupt("truncated disk version header"));
         }
-        let sequence = u64::from_le_bytes(
-            bytes[cursor..cursor + 8]
-                .try_into()
-                .expect("eight bytes"),
-        );
+        let sequence =
+            u64::from_le_bytes(bytes[cursor..cursor + 8].try_into().expect("eight bytes"));
         cursor += 8;
         let kind = bytes[cursor];
         cursor += 1;
@@ -74,11 +71,8 @@ fn walk<'a>(
                 if bytes.len().saturating_sub(cursor) < 8 {
                     return Err(corrupt("truncated disk version length"));
                 }
-                let len = u64::from_le_bytes(
-                    bytes[cursor..cursor + 8]
-                        .try_into()
-                        .expect("eight bytes"),
-                );
+                let len =
+                    u64::from_le_bytes(bytes[cursor..cursor + 8].try_into().expect("eight bytes"));
                 cursor += 8;
                 let len = usize::try_from(len)
                     .ok()
@@ -195,11 +189,11 @@ fn encode_entries(entries: &[(u64, Option<&[u8]>)]) -> crate::Result<Vec<u8>> {
 }
 
 /// Drop versions that no snapshot at or above `watermark` can reach.
-fn prune<'a>(
-    entries: &mut Vec<(u64, Option<&'a [u8]>)>,
-    watermark: u64,
-) {
-    if let Some(base) = entries.iter().rposition(|(version, _)| *version <= watermark) {
+fn prune<'a>(entries: &mut Vec<(u64, Option<&'a [u8]>)>, watermark: u64) {
+    if let Some(base) = entries
+        .iter()
+        .rposition(|(version, _)| *version <= watermark)
+    {
         if entries[base].1.is_none() {
             entries.retain(|(version, _)| *version > watermark);
         } else {

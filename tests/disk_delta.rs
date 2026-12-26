@@ -96,7 +96,10 @@ fn commits_record_row_delta_frames_and_verify_their_encoding() {
         tx.remove(key(1)).unwrap();
         store.commit(tx).unwrap();
         assert_eq!(store.snapshot().get(&key(1)).unwrap(), None);
-        assert_eq!(store.snapshot().get(&key(2)).unwrap(), Some(b"two".to_vec()));
+        assert_eq!(
+            store.snapshot().get(&key(2)).unwrap(),
+            Some(b"two".to_vec())
+        );
     }
     let bytes = std::fs::read(&path).unwrap();
     let list = frames(&bytes);
@@ -132,8 +135,15 @@ fn commits_record_row_delta_frames_and_verify_their_encoding() {
     changed[at + 40 + len + 20..at + 40 + len + 24].copy_from_slice(&crc.to_le_bytes());
     std::fs::write(&path, &changed).unwrap();
     let report = Database::verify_storage_file(&path).unwrap();
-    assert!(report.violated().contains(&"root.delta"), "{}", report.render());
-    assert_eq!(DiskStore::open(&path, options).unwrap_err().kind, StorageErrorKind::Corruption);
+    assert!(
+        report.violated().contains(&"root.delta"),
+        "{}",
+        report.render()
+    );
+    assert_eq!(
+        DiskStore::open(&path, options).unwrap_err().kind,
+        StorageErrorKind::Corruption
+    );
 }
 
 #[test]
@@ -152,7 +162,10 @@ fn page_region_writes_and_deferred_manifest_reduce_write_volume() {
     }
     store.commit(tx).unwrap();
     let written = io_counters().write_bytes - before;
-    assert!(written < 16 * 1024, "20 small updates wrote {written} bytes");
+    assert!(
+        written < 16 * 1024,
+        "20 small updates wrote {written} bytes"
+    );
     // Ordinary commits defer the redundant manifest; verification accepts an
     // older manifest and a writable open refreshes it.
     let manifest = std::fs::read(sidecar(&path, ".pages.root")).unwrap();
@@ -166,7 +179,10 @@ fn page_region_writes_and_deferred_manifest_reduce_write_volume() {
     let manifest = std::fs::read(sidecar(&path, ".pages.root")).unwrap();
     let generation = u64::from_le_bytes(manifest[32..40].try_into().unwrap());
     assert_eq!(generation, 1);
-    assert_eq!(store.snapshot().get(&key(1)).unwrap(), Some(vec![b'a' + 19; 64]));
+    assert_eq!(
+        store.snapshot().get(&key(1)).unwrap(),
+        Some(vec![b'a' + 19; 64])
+    );
 }
 
 #[test]

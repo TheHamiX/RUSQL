@@ -1,8 +1,8 @@
 //! Read-only consistency checks against one immutable, authoritative root.
 //! Free pages, previous generations and temporary migration keys may coexist
 //! with live data. They are not part of the current SQL index inventory.
-use super::*;
 use super::versions;
+use super::*;
 use std::collections::BTreeMap;
 
 impl Snapshot {
@@ -132,7 +132,9 @@ impl Snapshot {
                             }
                             Ok(())
                         })
-                        .map_err(|e| sql_error(format!("invalid disk index version: {}", e.message)))?;
+                        .map_err(|e| {
+                            sql_error(format!("invalid disk index version: {}", e.message))
+                        })?;
                         if versions::index_live(&bytes, true, sequence)? {
                             actual += 1;
                         }

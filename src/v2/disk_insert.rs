@@ -200,9 +200,13 @@ impl Transaction {
                 if !crate::storage::pager::key_fits(&key) {
                     return Err(sql_error("index key does not fit a page").into());
                 }
-                let value =
-                    versions::write_record(&mut self.rows, &key, Some(versions::EMPTY), versioning)?
-                        .ok_or_else(|| sql_error("disk index version disappeared"))?;
+                let value = versions::write_record(
+                    &mut self.rows,
+                    &key,
+                    Some(versions::EMPTY),
+                    versioning,
+                )?
+                .ok_or_else(|| sql_error("disk index version disappeared"))?;
                 entries.push((key, value));
                 if digested {
                     entries.push((index_flag_key(plan.tid, i), vec![1]));

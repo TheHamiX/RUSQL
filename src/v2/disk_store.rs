@@ -254,14 +254,7 @@ impl DiskStore {
         options: PagerOptions,
         limits: PagerLimits,
     ) -> StorageResult<Self> {
-        Self::open_mode(
-            path,
-            options,
-            OpenMode::OpenOrCreate,
-            None,
-            None,
-            limits,
-        )
+        Self::open_mode(path, options, OpenMode::OpenOrCreate, None, None, limits)
     }
     /// Open with per-instance observers that also see recovery boundaries.
     pub fn open_with_observers(
@@ -287,14 +280,7 @@ impl DiskStore {
         options: PagerOptions,
         limits: PagerLimits,
     ) -> StorageResult<Self> {
-        Self::open_mode(
-            path,
-            options,
-            OpenMode::CreateNew,
-            None,
-            None,
-            limits,
-        )
+        Self::open_mode(path, options, OpenMode::CreateNew, None, None, limits)
     }
     pub(crate) fn open_existing_with_limits(
         path: &Path,

@@ -2,8 +2,8 @@
 //! snapshots. `Database` and `Snapshot` use authoritative disk roots. The explicit
 //! `MemoryDatabase` and `MemorySnapshot` reference adapter uses resident catalogs.
 mod codec;
-mod disk_delta;
 pub mod disk;
+mod disk_delta;
 pub use disk::{Database, Snapshot};
 pub mod disk_query;
 pub mod disk_store;
@@ -16,7 +16,6 @@ pub mod spill;
 mod write_batch;
 
 pub use crate::storage::wal::CommitReceipt;
-pub use resources::{ResourceLimits, ResourceStats};
 use crate::storage::{wal::DurableLog, StorageError, StorageErrorKind};
 use crate::{
     ast::Statement,
@@ -26,6 +25,7 @@ use crate::{
     Limits, PreparedStatement, QueryLimits, QueryResult, Value,
 };
 pub use ids::{ColumnId, RowId, TableId};
+pub use resources::{ResourceLimits, ResourceStats};
 use std::{
     collections::{BTreeMap, HashSet},
     fmt,

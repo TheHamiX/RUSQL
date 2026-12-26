@@ -368,9 +368,7 @@ fn manifest_action(path: &Path, live: Option<&PagerRoot>) -> String {
     let generation = u64_le(&data, 32);
     let lsn = u64_le(&data, 40);
     let current = match live {
-        Some(root) => {
-            generation == root.generation && root_page == root.root && lsn == root.lsn
-        }
+        Some(root) => generation == root.generation && root_page == root.root && lsn == root.lsn,
         None => generation == 0 && root_page == 0 && lsn == 0,
     };
     if current {
@@ -405,15 +403,12 @@ fn build_recovery_report(path: &Path, walk: &FileWalk) -> RecoveryReport {
             truncated_journal_bytes = wal.torn_bytes;
         }
     }
-    let truncated_page_bytes = std::fs::metadata(sidecar(path, ".pages"))
-        .map_or(0, |meta| meta.len() % 4096);
+    let truncated_page_bytes =
+        std::fs::metadata(sidecar(path, ".pages")).map_or(0, |meta| meta.len() % 4096);
     RecoveryReport {
         checkpoint_seq,
         journal_base_seq: walk.wal.as_ref().map_or(0, |wal| wal.base_seq),
-        journal_frames: walk
-            .wal
-            .as_ref()
-            .map_or(0, |wal| wal.frames.len() as u64),
+        journal_frames: walk.wal.as_ref().map_or(0, |wal| wal.frames.len() as u64),
         skipped_frames,
         replayed,
         truncate_offset,

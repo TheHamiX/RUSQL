@@ -353,13 +353,8 @@ fn describe_planned_join(
         let label = &tables[step.source].1;
         let table_name = &tables[step.source].2;
         if position == 0 {
-            let predicate = plan::conjoin(
-                step.on
-                    .iter()
-                    .chain(step.filter.iter())
-                    .cloned()
-                    .collect(),
-            );
+            let predicate =
+                plan::conjoin(step.on.iter().chain(step.filter.iter()).cloned().collect());
             let choice = plan::plan_access_details(
                 catalog,
                 table,
@@ -428,12 +423,9 @@ fn describe_select(
         return Ok(());
     };
     if !memory {
-        if let Some(join_plan) = plan::plan_join_order(
-            catalog,
-            from,
-            select.where_clause.as_ref(),
-            bindings,
-        ) {
+        if let Some(join_plan) =
+            plan::plan_join_order(catalog, from, select.where_clause.as_ref(), bindings)
+        {
             return describe_planned_join(catalog, from, &join_plan, bindings, details);
         }
     }

@@ -187,8 +187,8 @@ impl ColumnStats {
                     {
                         right_run += 1;
                     }
-                    equal_pairs = equal_pairs
-                        .saturating_add((left_run as u128) * (right_run as u128));
+                    equal_pairs =
+                        equal_pairs.saturating_add((left_run as u128) * (right_run as u128));
                     left += left_run;
                     right += right_run;
                 }
@@ -264,9 +264,8 @@ impl ColumnSketch {
         } else if sample_len == 0 {
             0
         } else {
-            let scaled = (distinct_sample as u128)
-                .saturating_mul(self.present as u128)
-                / sample_len as u128;
+            let scaled =
+                (distinct_sample as u128).saturating_mul(self.present as u128) / sample_len as u128;
             u64::try_from(scaled).unwrap_or(u64::MAX).min(self.present)
         };
         ColumnStats {
@@ -370,7 +369,9 @@ impl TableStats {
                 }
                 let distinct_sample = sample_distinct(&sample);
                 if distinct_sample > distinct {
-                    return Err(Error::new("column statistics sample exceeds distinct count"));
+                    return Err(Error::new(
+                        "column statistics sample exceeds distinct count",
+                    ));
                 }
                 if columns
                     .insert(
@@ -500,7 +501,9 @@ pub(crate) fn join_selectivity(
         return Some(0.0);
     }
     let left_col = left_stats.columns.get(&left_column.to_ascii_lowercase())?;
-    let right_col = right_stats.columns.get(&right_column.to_ascii_lowercase())?;
+    let right_col = right_stats
+        .columns
+        .get(&right_column.to_ascii_lowercase())?;
     if left_col.present == 0 || right_col.present == 0 {
         return Some(0.0);
     }

@@ -1074,9 +1074,7 @@ fn run_prefix(
             if crate::pragma::is_oldest_pinned_commit_seq(name) {
                 let columns = crate::pragma::schema(name, argument.as_ref())?;
                 let rows = if let Some(sequence) = context.source.oldest_pinned_commit_seq() {
-                    vec![vec![Value::Integer(
-                        sequence.min(i64::MAX as u64) as i64
-                    )]]
+                    vec![vec![Value::Integer(sequence.min(i64::MAX as u64) as i64)]]
                 } else {
                     vec![vec![Value::Null]]
                 };
@@ -1446,7 +1444,11 @@ fn base_candidates<'a>(
             .source
             .index_only_batches(&from.name, &scan)?
             .ok_or_else(|| Error::new("covering index is unavailable"))?;
-        index_row_scan(batches, choice.column_positions.clone(), table.columns.len())
+        index_row_scan(
+            batches,
+            choice.column_positions.clone(),
+            table.columns.len(),
+        )
     } else {
         let table = context.table(&from.name)?;
 
@@ -1545,11 +1547,7 @@ fn source_planned(
 ) -> Result<(Relation, Names)> {
     let mut sources: Vec<(&Table, String, String)> = Vec::with_capacity(1 + from.joins.len());
     let base_label = crate::query::table_label(&from.name, &from.alias);
-    sources.push((
-        context.table(&from.name)?,
-        base_label,
-        from.name.clone(),
-    ));
+    sources.push((context.table(&from.name)?, base_label, from.name.clone()));
     for join in &from.joins {
         sources.push((
             context.table(&join.table)?,
@@ -1558,7 +1556,10 @@ fn source_planned(
         ));
     }
     let catalog = context.source.catalog();
-    let first = join_plan.steps.first().ok_or_else(|| Error::new("empty join plan"))?;
+    let first = join_plan
+        .steps
+        .first()
+        .ok_or_else(|| Error::new("empty join plan"))?;
     let table = sources[first.source].0;
     let label = &sources[first.source].1;
     let table_name = &sources[first.source].2;
@@ -1612,8 +1613,7 @@ fn source_planned(
     }
     plan::record_actual(label, count as u64);
     let mut rows = out.finish()?;
-    let mut blocks: Vec<(usize, usize, usize)> =
-        vec![(first.source, 0, table.columns.len())];
+    let mut blocks: Vec<(usize, usize, usize)> = vec![(first.source, 0, table.columns.len())];
     for step in join_plan.steps.iter().skip(1) {
         let right = sources[step.source].0;
         let right_label = &sources[step.source].1;
@@ -1623,31 +1623,25 @@ fn source_planned(
         let right_names = crate::exec::column_names(right_label, &right.columns);
         let indexed = match &on {
             Some(condition) => {
-                let pairs = join_equality_pairs(
-                    condition,
-                    right_label,
-                    &right.columns,
-                    &left_names,
-                );
+                let pairs =
+                    join_equality_pairs(condition, right_label, &right.columns, &left_names);
                 let available: BTreeSet<String> = pairs
                     .iter()
                     .map(|(column, _)| column.to_ascii_lowercase())
                     .collect();
-                plan::choose_equality_prefix_plan(catalog, right, &available).map(
-                    |(columns, _)| {
-                        let exprs = columns
-                            .iter()
-                            .map(|column| {
-                                pairs
-                                    .iter()
-                                    .find(|(name, _)| name.eq_ignore_ascii_case(column))
-                                    .map(|(_, expr)| expr.clone())
-                                    .expect("planned join column")
-                            })
-                            .collect::<Vec<_>>();
-                        (columns, exprs)
-                    },
-                )
+                plan::choose_equality_prefix_plan(catalog, right, &available).map(|(columns, _)| {
+                    let exprs = columns
+                        .iter()
+                        .map(|column| {
+                            pairs
+                                .iter()
+                                .find(|(name, _)| name.eq_ignore_ascii_case(column))
+                                .map(|(_, expr)| expr.clone())
+                                .expect("planned join column")
+                        })
+                        .collect::<Vec<_>>();
+                    (columns, exprs)
+                })
             }
             None => None,
         };

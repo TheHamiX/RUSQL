@@ -105,11 +105,7 @@ fn clean_checkpointed_report_is_read_only_and_cli_matches() {
     assert!(rendered.contains("manifest: up to date"), "{rendered}");
     assert_eq!(before, directory_snapshot(&temp.0));
 
-    let output = cli()
-        .arg(&path)
-        .arg("--recovery-report")
-        .output()
-        .unwrap();
+    let output = cli().arg(&path).arg("--recovery-report").output().unwrap();
     assert!(output.status.success(), "{output:?}");
     assert_eq!(
         String::from_utf8(output.stdout).unwrap().trim(),
@@ -175,16 +171,9 @@ fn pending_report_lists_replayed_frames_and_planned_truncations_without_repair()
     assert!(rendered.contains("manifest: needs re-pin"), "{rendered}");
     assert_eq!(before, directory_snapshot(&temp.0));
 
-    let output = cli()
-        .arg(&path)
-        .arg("--recovery-report")
-        .output()
-        .unwrap();
+    let output = cli().arg(&path).arg("--recovery-report").output().unwrap();
     assert!(output.status.success(), "{output:?}");
-    assert_eq!(
-        String::from_utf8(output.stdout).unwrap().trim(),
-        rendered
-    );
+    assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), rendered);
     assert_eq!(before, directory_snapshot(&temp.0));
 
     let mut db = Database::open(&path).unwrap();
@@ -222,7 +211,8 @@ fn open_handle_report_names_poisoned_live_state() {
     let temp = Temp::new("poison");
     let path = temp.path();
     let mut db = Database::open(&path).unwrap();
-    db.execute_atomic("CREATE TABLE t(id INTEGER PRIMARY KEY)").unwrap();
+    db.execute_atomic("CREATE TABLE t(id INTEGER PRIMARY KEY)")
+        .unwrap();
     db.execute_sql("INSERT INTO t VALUES (1)").unwrap();
     db.set_storage_observer(Some(Arc::new(|barrier| {
         if barrier == WalBarrier::AfterSync {
@@ -241,7 +231,10 @@ fn open_handle_report_names_poisoned_live_state() {
         .any(|violation| violation.invariant == "owner.poisoned"));
     let rendered = report.render();
     assert!(rendered.contains("poisoned=true"), "{rendered}");
-    assert!(rendered.contains("violation [owner.poisoned]"), "{rendered}");
+    assert!(
+        rendered.contains("violation [owner.poisoned]"),
+        "{rendered}"
+    );
     drop(db);
     let mut db = Database::open(&path).unwrap();
     assert_eq!(
@@ -260,7 +253,10 @@ fn missing_and_malformed_files_render_without_panicking_or_creating_files() {
     let report = Database::recovery_report_file(&missing).unwrap();
     assert!(!report.is_ok());
     let rendered = report.render();
-    assert!(rendered.starts_with("recovery report: 2 violation(s)"), "{rendered}");
+    assert!(
+        rendered.starts_with("recovery report: 2 violation(s)"),
+        "{rendered}"
+    );
     assert!(rendered.contains("violation [wal.missing]"), "{rendered}");
     assert!(rendered.contains("violation [pages.missing]"), "{rendered}");
     assert!(!missing.exists());

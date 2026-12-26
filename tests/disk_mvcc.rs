@@ -35,10 +35,7 @@ fn select_rows(results: Vec<QueryResult>) -> Vec<Vec<Value>> {
 }
 
 fn disk_rows(db: &Database, sql: &str) -> Vec<Vec<Value>> {
-    db.query(sql)
-        .unwrap()
-        .map(|row| row.unwrap())
-        .collect()
+    db.query(sql).unwrap().map(|row| row.unwrap()).collect()
 }
 
 fn disk_exec_rows(db: &mut Database, sql: &str) -> Vec<Vec<Value>> {
@@ -67,11 +64,7 @@ fn assert_disk_matches(db: &Database, reference: &mut v2::MemoryDatabase, querie
     }
 }
 
-fn assert_pinned_matches(
-    disk: &v2::Snapshot,
-    reference: &v2::MemorySnapshot,
-    queries: &[&str],
-) {
+fn assert_pinned_matches(disk: &v2::Snapshot, reference: &v2::MemorySnapshot, queries: &[&str]) {
     for sql in queries {
         assert_eq!(
             disk_snapshot_rows(disk, sql),
@@ -101,29 +94,43 @@ fn long_lived_reader_keeps_fixed_snapshot_across_update_delete_chains() {
     let old = db.snapshot().unwrap();
     let old_seq = old.commit_seq();
     assert_eq!(db.oldest_pinned_commit_seq().unwrap(), Some(old_seq));
-    assert_eq!(disk_snapshot_rows(&old, "SELECT COUNT(*) FROM t"), vec![vec![Value::Integer(3)]]);
+    assert_eq!(
+        disk_snapshot_rows(&old, "SELECT COUNT(*) FROM t"),
+        vec![vec![Value::Integer(3)]]
+    );
 
     db.execute_sql("UPDATE t SET v=11,label='one-1' WHERE id=1")
         .unwrap();
     db.execute_sql("UPDATE t SET v=12 WHERE id=1").unwrap();
     db.execute_sql("DELETE FROM t WHERE id=2").unwrap();
-    db.execute_sql("INSERT INTO t VALUES (4,40,'four')").unwrap();
+    db.execute_sql("INSERT INTO t VALUES (4,40,'four')")
+        .unwrap();
     db.execute_sql("UPDATE t SET v=31 WHERE id=3").unwrap();
     db.execute_sql("DELETE FROM t WHERE id=3").unwrap();
     db.execute_sql("INSERT INTO t VALUES (3,33,'three-new')")
         .unwrap();
     db.execute_sql("DELETE FROM t WHERE id=4").unwrap();
-    db.execute_sql("INSERT INTO t VALUES (5,50,'five')").unwrap();
+    db.execute_sql("INSERT INTO t VALUES (5,50,'five')")
+        .unwrap();
     assert_eq!(db.oldest_pinned_commit_seq().unwrap(), Some(old_seq));
     assert_eq!(
-        disk_snapshot_rows(
-            &old,
-            "SELECT id, v, label FROM t ORDER BY id"
-        ),
+        disk_snapshot_rows(&old, "SELECT id, v, label FROM t ORDER BY id"),
         vec![
-            vec![Value::Integer(1), Value::Integer(10), Value::Text("one".into())],
-            vec![Value::Integer(2), Value::Integer(20), Value::Text("two".into())],
-            vec![Value::Integer(3), Value::Integer(30), Value::Text("three".into())],
+            vec![
+                Value::Integer(1),
+                Value::Integer(10),
+                Value::Text("one".into())
+            ],
+            vec![
+                Value::Integer(2),
+                Value::Integer(20),
+                Value::Text("two".into())
+            ],
+            vec![
+                Value::Integer(3),
+                Value::Integer(30),
+                Value::Text("three".into())
+            ],
         ]
     );
     assert_eq!(
@@ -141,18 +148,27 @@ fn long_lived_reader_keeps_fixed_snapshot_across_update_delete_chains() {
     assert_eq!(
         disk_rows(&db, "SELECT id, v, label FROM t ORDER BY id"),
         vec![
-            vec![Value::Integer(1), Value::Integer(12), Value::Text("one-1".into())],
-            vec![Value::Integer(3), Value::Integer(33), Value::Text("three-new".into())],
-            vec![Value::Integer(5), Value::Integer(50), Value::Text("five".into())],
+            vec![
+                Value::Integer(1),
+                Value::Integer(12),
+                Value::Text("one-1".into())
+            ],
+            vec![
+                Value::Integer(3),
+                Value::Integer(33),
+                Value::Text("three-new".into())
+            ],
+            vec![
+                Value::Integer(5),
+                Value::Integer(50),
+                Value::Text("five".into())
+            ],
         ]
     );
     assert!(disk_rows(&db, "SELECT id FROM t WHERE v=20").is_empty());
     assert_eq!(
         disk_rows(&db, "SELECT id FROM t WHERE v>=20 ORDER BY id"),
-        vec![
-            vec![Value::Integer(3)],
-            vec![Value::Integer(5)]
-        ]
+        vec![vec![Value::Integer(3)], vec![Value::Integer(5)]]
     );
     drop(old);
     assert_eq!(db.oldest_pinned_commit_seq().unwrap(), None);
@@ -327,7 +343,9 @@ fn differential_chains_rollback_checkpoint_reopen_match_reference_engines() {
     assert_disk_matches(&db, &mut reference, QUERIES);
     drop((old, reference_old));
     db.execute_sql("UPDATE t SET v=56 WHERE id=5").unwrap();
-    reference.execute_sql("UPDATE t SET v=56 WHERE id=5").unwrap();
+    reference
+        .execute_sql("UPDATE t SET v=56 WHERE id=5")
+        .unwrap();
     assert_disk_matches(&db, &mut reference, QUERIES);
     db.execute_sql("PRAGMA integrity_check").unwrap();
     let report = db.verify_storage().unwrap();
@@ -339,9 +357,7 @@ fn differential_chains_rollback_checkpoint_reopen_match_reference_engines() {
     for sql in mutations {
         legacy.execute_sql(sql).unwrap();
     }
-    legacy
-        .execute_sql("UPDATE t SET v=56 WHERE id=5")
-        .unwrap();
+    legacy.execute_sql("UPDATE t SET v=56 WHERE id=5").unwrap();
     for sql in QUERIES {
         assert_eq!(disk_rows(&db, sql), legacy_rows(&mut legacy, sql), "{sql}");
     }
@@ -349,8 +365,12 @@ fn differential_chains_rollback_checkpoint_reopen_match_reference_engines() {
     drop(db);
     let mut reopened = Database::open(&path).unwrap();
     assert_disk_matches(&reopened, &mut reference, QUERIES);
-    reopened.execute_sql("INSERT INTO t VALUES (7,70,'g')").unwrap();
-    reference.execute_sql("INSERT INTO t VALUES (7,70,'g')").unwrap();
+    reopened
+        .execute_sql("INSERT INTO t VALUES (7,70,'g')")
+        .unwrap();
+    reference
+        .execute_sql("INSERT INTO t VALUES (7,70,'g')")
+        .unwrap();
     assert_disk_matches(&reopened, &mut reference, QUERIES);
 }
 
@@ -392,7 +412,9 @@ fn api_and_pragma_expose_the_oldest_pinned_commit_sequence() {
     assert_eq!(metrics.oldest_snapshot_seq, Some(first_seq));
     assert!(metrics.retained_bytes > 0);
     assert!(metrics.pinned_snapshots >= 2);
-    assert!(db.execute_sql("PRAGMA oldest_pinned_commit_seq(1)").is_err());
+    assert!(db
+        .execute_sql("PRAGMA oldest_pinned_commit_seq(1)")
+        .is_err());
 
     drop(first);
     assert_eq!(

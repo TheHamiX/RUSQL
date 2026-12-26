@@ -6,15 +6,15 @@
 //! root after comparing their changed keys and merging disjoint catalog and
 //! metadata state. Overlapping changes produce a typed
 //! `StorageErrorKind::Conflict` without waiting or publishing partial work.
-use crate::storage::pager::{PagedSnapshot, RangeCursor};
-use crate::v2::disk_store::{DiskSnapshot, DiskStore, DiskTxn, PageBatch};
 use super::versions::{self, Versioning};
 use super::*;
 use crate::ast::TableConstraint;
 use crate::catalog::{Catalog, Table};
 use crate::execution::PragmaSettings;
 use crate::params::Bindings;
+use crate::storage::pager::{PagedSnapshot, RangeCursor};
 use crate::storage::wal::{CommitReceipt, StorageError, StorageErrorKind, StorageResult};
+use crate::v2::disk_store::{DiskSnapshot, DiskStore, DiskTxn, PageBatch};
 use crate::v2::write_batch::Identity;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -92,8 +92,10 @@ pub(super) struct IdAllocator {
 
 impl IdAllocator {
     pub(super) fn observe(&self, state: &State) {
-        self.next_table.fetch_max(state.next_table, Ordering::SeqCst);
-        self.next_column.fetch_max(state.next_column, Ordering::SeqCst);
+        self.next_table
+            .fetch_max(state.next_table, Ordering::SeqCst);
+        self.next_column
+            .fetch_max(state.next_column, Ordering::SeqCst);
         self.next_row.fetch_max(state.next_row, Ordering::SeqCst);
     }
 
@@ -101,12 +103,7 @@ impl IdAllocator {
         let mut current = counter.load(Ordering::SeqCst);
         loop {
             let next = current.checked_add(1)?;
-            match counter.compare_exchange(
-                current,
-                next,
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            ) {
+            match counter.compare_exchange(current, next, Ordering::SeqCst, Ordering::SeqCst) {
                 Ok(_) => return Some(next),
                 Err(actual) => current = actual,
             }
@@ -442,10 +439,7 @@ fn merge_state(
         .max(staged.next_column)
         .max(current.next_column)
         .max(seen_columns.iter().copied().max().unwrap_or(0));
-    let next_row = base
-        .next_row
-        .max(staged.next_row)
-        .max(current.next_row);
+    let next_row = base.next_row.max(staged.next_row).max(current.next_row);
     let tx_delta = staged.schema_version.saturating_sub(base.schema_version);
     let schema_version = if tx_delta > 0 {
         current
@@ -751,10 +745,9 @@ pub(super) fn rebase_commit(
     pragmas: PragmaSettings,
 ) -> StorageResult<CommitReceipt> {
     let current_root = store.live_root()?;
-    let final_seq = current_root
-        .generation
-        .checked_add(1)
-        .ok_or_else(|| StorageError::new(StorageErrorKind::NotCommitted, "commit sequence exhausted"))?;
+    let final_seq = current_root.generation.checked_add(1).ok_or_else(|| {
+        StorageError::new(StorageErrorKind::NotCommitted, "commit sequence exhausted")
+    })?;
     let current_versioned = pages_versioned(current_pages)?;
     let current_seq = current_pages.commit_seq();
 
@@ -804,7 +797,8 @@ pub(super) fn rebase_commit(
             // may prune older versions from a committed chain without changing
             // the value any snapshot sees, and that is not a write conflict.
             let current_raw = current_pages.page_get(&change.key)?;
-            let current_logical = logical_raw(current_raw.as_deref(), current_versioned, current_seq)?;
+            let current_logical =
+                logical_raw(current_raw.as_deref(), current_versioned, current_seq)?;
             if current_logical != change.base {
                 return Err(conflict(format!("write conflict on key {:?}", change.key)));
             }
@@ -813,10 +807,7 @@ pub(super) fn rebase_commit(
             if current != change.base {
                 let same_marker = marker_key(&change.key) && current == change.value;
                 if !same_marker {
-                    return Err(conflict(format!(
-                        "write conflict on key {:?}",
-                        change.key
-                    )));
+                    return Err(conflict(format!("write conflict on key {:?}", change.key)));
                 }
                 // Idempotent layout/index-digest/MVCC marker written by both.
                 continue;
@@ -870,10 +861,7 @@ pub(super) fn rebase_commit(
             }
         }
         if tx.versioned {
-            fresh.put(
-                versions::mvcc_marker_key(),
-                versions::MVCC_MARKER.to_vec(),
-            )?;
+            fresh.put(versions::mvcc_marker_key(), versions::MVCC_MARKER.to_vec())?;
         }
     } else {
         for change in apply.iter().filter(|change| data_or_index(&change.key)) {
@@ -896,8 +884,8 @@ pub(super) fn rebase_commit(
     }
 
     merged_state.commit_seq = final_seq;
-    let meta = codec::checkpoint(&merged_state, 0, options.max_wal_payload_bytes)
-        .map_err(v2_error)?;
+    let meta =
+        codec::checkpoint(&merged_state, 0, options.max_wal_payload_bytes).map_err(v2_error)?;
     fresh.put(vec![Value::Integer(super::META)], meta)?;
     super::gc_pages(&mut fresh).map_err(storage_error)?;
 
@@ -912,10 +900,7 @@ pub(super) fn rebase_commit(
         active_writers: Arc::new(AtomicUsize::new(0)),
         resources: crate::v2::resources::current_or_new(options.resource_limits),
     };
-    let control = ExecutionControl::new(
-        options.execution_limits,
-        options.cancellation.clone(),
-    );
+    let control = ExecutionControl::new(options.execution_limits, options.cancellation.clone());
     control.set_pragmas(pragmas);
     let empty = Bindings::empty();
     let bindings = Bindings::Controlled {

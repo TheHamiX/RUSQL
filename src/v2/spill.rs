@@ -62,8 +62,8 @@ struct Lease {
 impl Lease {
     fn charge(&self, bytes: u64) -> Result<()> {
         if let Some(resources) = &self.resources {
-            let amount = usize::try_from(bytes)
-                .map_err(|_| resources::budget_error("spill file bytes"))?;
+            let amount =
+                usize::try_from(bytes).map_err(|_| resources::budget_error("spill file bytes"))?;
             resources.reserve_spill(amount)?;
             self.accounted.fetch_add(bytes, AtomicOrdering::Relaxed);
         }
@@ -310,8 +310,8 @@ impl Relation {
             let row = row?;
             let resident = resident_bytes(&row);
             let charge = owned_row_bytes(&row);
-            let mut flush = !buffer.is_empty()
-                && used.saturating_add(resident) > self.config.run_bytes;
+            let mut flush =
+                !buffer.is_empty() && used.saturating_add(resident) > self.config.run_bytes;
             if !flush {
                 match reservation.grow(charge) {
                     Ok(()) => {}
@@ -547,10 +547,7 @@ pub(crate) fn resident_bytes(row: &[Value]) -> usize {
 /// Resident bytes of an owned row, using the row vector's real capacity.
 pub(crate) fn owned_row_bytes(row: &Row) -> usize {
     std::mem::size_of::<Row>()
-        .saturating_add(
-            row.capacity()
-                .saturating_mul(std::mem::size_of::<Value>()),
-        )
+        .saturating_add(row.capacity().saturating_mul(std::mem::size_of::<Value>()))
         .saturating_add(row.iter().fold(0usize, |n, v| {
             n.saturating_add(match v {
                 Value::Text(s) => s.capacity(),

@@ -92,27 +92,42 @@ fn analyze_sketches_indexed_columns_and_reports_estimated_actual_rows() {
     );
 
     let plan = plan_details(&mut db, "SELECT * FROM skew WHERE k = 2");
-    assert!(plan[0].starts_with("SEARCH skew USING INDEX ix_k"), "{plan:?}");
+    assert!(
+        plan[0].starts_with("SEARCH skew USING INDEX ix_k"),
+        "{plan:?}"
+    );
     assert!(plan[0].contains("(k=?)"), "{plan:?}");
     assert_eq!(reported_counts(&plan[0]), (1, 1));
 
     let plan = plan_details(&mut db, "SELECT * FROM skew WHERE k >= 10");
-    assert!(plan[0].starts_with("SEARCH skew USING INDEX ix_k"), "{plan:?}");
+    assert!(
+        plan[0].starts_with("SEARCH skew USING INDEX ix_k"),
+        "{plan:?}"
+    );
     assert!(plan[0].contains("k>=?"), "{plan:?}");
     assert_eq!(reported_counts(&plan[0]), (2, 2));
 
     let plan = plan_details(&mut db, "SELECT * FROM skew WHERE k BETWEEN 2 AND 11");
-    assert!(plan[0].contains("k>=?") && plan[0].contains("k<=?"), "{plan:?}");
+    assert!(
+        plan[0].contains("k>=?") && plan[0].contains("k<=?"),
+        "{plan:?}"
+    );
     assert_eq!(reported_counts(&plan[0]), (10, 10));
 
     db.checkpoint().unwrap();
     drop(db);
     let mut db = Database::open(temp.path()).unwrap();
     let plan = plan_details(&mut db, "SELECT * FROM skew WHERE k = 1");
-    assert!(plan[0].starts_with("SCAN skew"), "persisted sketch: {plan:?}");
+    assert!(
+        plan[0].starts_with("SCAN skew"),
+        "persisted sketch: {plan:?}"
+    );
     assert_eq!(reported_counts(&plan[0]).0, 90);
     let plan = plan_details(&mut db, "SELECT * FROM skew WHERE k = 10");
-    assert!(plan[0].starts_with("SEARCH skew USING INDEX ix_k"), "{plan:?}");
+    assert!(
+        plan[0].starts_with("SEARCH skew USING INDEX ix_k"),
+        "{plan:?}"
+    );
     assert_eq!(reported_counts(&plan[0]), (1, 1));
 }
 
@@ -171,7 +186,8 @@ fn filtered_join_side_is_chosen_as_driving_table_with_measured_estimates() {
     insert_ints(&mut db, "items", (0..100i64).map(|i| (i + 100, i)));
     db.execute_sql("ANALYZE").unwrap();
 
-    let sql = "SELECT * FROM items i JOIN owners o ON o.id = i.owner WHERE o.team = 2 ORDER BY i.id";
+    let sql =
+        "SELECT * FROM items i JOIN owners o ON o.id = i.owner WHERE o.team = 2 ORDER BY i.id";
     let plan = plan_details(&mut db, sql);
     assert_eq!(plan.len(), 2, "{plan:?}");
     assert!(plan[0].starts_with("SEARCH o "), "{plan:?}");

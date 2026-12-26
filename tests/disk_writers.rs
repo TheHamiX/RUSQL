@@ -126,7 +126,10 @@ fn disjoint_rows_and_tables_commit_concurrently() {
         rows(&mut reopened, "SELECT COUNT(*) FROM b"),
         vec![vec![Value::Integer(4)]]
     );
-    assert_eq!(scalar(&mut reopened, "SELECT COUNT(*) FROM a WHERE v='second'"), 1);
+    assert_eq!(
+        scalar(&mut reopened, "SELECT COUNT(*) FROM a WHERE v='second'"),
+        1
+    );
 }
 
 #[test]
@@ -181,8 +184,12 @@ fn overlapping_insert_and_unique_value_conflicts_are_typed() {
     let mut second = db.connect().unwrap();
     first.begin().unwrap();
     second.begin().unwrap();
-    first.execute_sql("INSERT INTO u VALUES (1, 'same')").unwrap();
-    second.execute_sql("INSERT INTO u VALUES (2, 'same')").unwrap();
+    first
+        .execute_sql("INSERT INTO u VALUES (1, 'same')")
+        .unwrap();
+    second
+        .execute_sql("INSERT INTO u VALUES (2, 'same')")
+        .unwrap();
     first.commit().unwrap();
     let error = second.commit().unwrap_err();
     assert_eq!(error.kind, ErrorKind::RetryConflict);
@@ -203,22 +210,12 @@ fn disjoint_schema_changes_merge_or_conflict_cleanly() {
     let mut second = db.connect().unwrap();
     first.begin().unwrap();
     second.begin().unwrap();
-    first
-        .execute_sql("CREATE TABLE c1(x INTEGER)")
-        .unwrap();
-    second
-        .execute_sql("CREATE TABLE c2(y INTEGER)")
-        .unwrap();
+    first.execute_sql("CREATE TABLE c1(x INTEGER)").unwrap();
+    second.execute_sql("CREATE TABLE c2(y INTEGER)").unwrap();
     first.commit().unwrap();
     second.commit().unwrap();
-    assert_eq!(
-        rows(&mut db, "SELECT x FROM c1"),
-        Vec::<Vec<Value>>::new()
-    );
-    assert_eq!(
-        rows(&mut db, "SELECT y FROM c2"),
-        Vec::<Vec<Value>>::new()
-    );
+    assert_eq!(rows(&mut db, "SELECT x FROM c1"), Vec::<Vec<Value>>::new());
+    assert_eq!(rows(&mut db, "SELECT y FROM c2"), Vec::<Vec<Value>>::new());
 }
 
 #[test]
@@ -279,7 +276,11 @@ fn snapshot_isolation_holds_across_rebased_commits() {
     second.commit().unwrap();
     assert!(db.snapshot().unwrap().commit_seq() > before_seq);
     assert_eq!(
-        match before.execute_sql("SELECT id, v FROM a ORDER BY id").unwrap().remove(0) {
+        match before
+            .execute_sql("SELECT id, v FROM a ORDER BY id")
+            .unwrap()
+            .remove(0)
+        {
             QueryResult::Select { rows, .. } => rows,
             other => panic!("expected SELECT, got {other:?}"),
         },

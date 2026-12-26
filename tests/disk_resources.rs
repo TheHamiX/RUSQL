@@ -14,7 +14,9 @@ use std::sync::{Mutex, MutexGuard};
 static SERIAL: Mutex<()> = Mutex::new(());
 
 fn serial() -> MutexGuard<'static, ()> {
-    SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 struct Scratch(PathBuf);
@@ -194,9 +196,7 @@ fn stats_api_pragma_and_limits_stay_in_sync() {
     };
     let mut db = Database::open_with_options(scratch.0.join("db"), options(limits)).unwrap();
     fill_table(&mut db, 120, 512);
-    let mut cursor = db
-        .query("SELECT id,body FROM t ORDER BY body")
-        .unwrap();
+    let mut cursor = db.query("SELECT id,body FROM t ORDER BY body").unwrap();
     let mut seen = 0;
     for row in &mut cursor {
         row.unwrap();
@@ -209,7 +209,10 @@ fn stats_api_pragma_and_limits_stay_in_sync() {
     assert_eq!(stats.sort_buffer_limit_bytes, limits.max_sort_buffer_bytes);
     assert_eq!(stats.spill_file_limit_bytes, limits.max_spill_file_bytes);
     assert_eq!(stats.temp_dir_limit_bytes, limits.max_temp_dir_bytes);
-    assert_eq!(stats.free_page_threshold, limits.free_page_reclaim_threshold);
+    assert_eq!(
+        stats.free_page_threshold,
+        limits.free_page_reclaim_threshold
+    );
     assert_eq!(stats.free_page_target, limits.free_page_reclaim_target);
     assert!(stats.cached_pages > 0);
     assert!(stats.cache_bytes >= stats.cached_pages * 4096);
@@ -256,14 +259,8 @@ fn stats_api_pragma_and_limits_stay_in_sync() {
     db.set_resource_limits(updated);
     let stats = db.resource_stats();
     assert_eq!(stats.cache_limit_bytes, updated.max_decode_cache_bytes);
-    assert_eq!(
-        stats.sort_buffer_limit_bytes,
-        updated.max_sort_buffer_bytes
-    );
-    assert_eq!(
-        stats.spill_file_limit_bytes,
-        updated.max_spill_file_bytes
-    );
+    assert_eq!(stats.sort_buffer_limit_bytes, updated.max_sort_buffer_bytes);
+    assert_eq!(stats.spill_file_limit_bytes, updated.max_spill_file_bytes);
     assert_eq!(stats.temp_dir_limit_bytes, updated.max_temp_dir_bytes);
     assert_eq!(stats.free_page_threshold, 32);
     assert_eq!(stats.free_page_target, 8);
@@ -278,8 +275,9 @@ fn stats_api_pragma_and_limits_stay_in_sync() {
 fn decode_cache_budget_returns_resource_limit_and_recovers() {
     let _serial = serial();
     let scratch = Scratch::new("cache");
-    let mut db = Database::open_with_options(scratch.0.join("db"), options(ResourceLimits::default()))
-        .unwrap();
+    let mut db =
+        Database::open_with_options(scratch.0.join("db"), options(ResourceLimits::default()))
+            .unwrap();
     fill_table(&mut db, 40, 600);
     let rows = db
         .query("SELECT count(*) FROM t")
@@ -333,9 +331,7 @@ fn sort_buffer_budget_spills_and_errors_when_rows_do_not_fit() {
         merge_fan_in: 4,
     });
     fill_table(&mut db, 240, 512);
-    let mut cursor = db
-        .query("SELECT id,body FROM t ORDER BY body")
-        .unwrap();
+    let mut cursor = db.query("SELECT id,body FROM t ORDER BY body").unwrap();
     let live = db.resource_stats();
     assert!(live.spill_file_bytes > 0);
     assert_eq!(live.temp_dir_bytes, live.spill_file_bytes);
@@ -386,11 +382,9 @@ fn sort_buffer_budget_spills_and_errors_when_rows_do_not_fit() {
 fn spill_and_temp_directory_quotas_are_enforced_separately() {
     let _serial = serial();
     let scratch = Scratch::new("quotas");
-    let mut db = Database::open_with_options(
-        scratch.0.join("db"),
-        options(ResourceLimits::default()),
-    )
-    .unwrap();
+    let mut db =
+        Database::open_with_options(scratch.0.join("db"), options(ResourceLimits::default()))
+            .unwrap();
     fill_table(&mut db, 400, 512);
     let sql = "SELECT id,body FROM t ORDER BY body";
 
@@ -538,28 +532,32 @@ fn free_page_threshold_reclaims_trailing_pages_after_rollback() {
     db.bulk_insert(
         "t",
         &[],
-        (0..20).map(|id| Ok(vec![Value::Integer(id), Value::Blob(payload(id as usize, 1000))])),
+        (0..20).map(|id| {
+            Ok(vec![
+                Value::Integer(id),
+                Value::Blob(payload(id as usize, 1000)),
+            ])
+        }),
     )
     .unwrap();
     db.commit().unwrap();
-    let baseline = std::fs::metadata(sidecar(&path, ".pages"))
-        .unwrap()
-        .len();
+    let baseline = std::fs::metadata(sidecar(&path, ".pages")).unwrap().len();
     db.begin().unwrap();
     db.bulk_insert(
         "t",
         &[],
-        (100..220).map(|id| Ok(vec![Value::Integer(id), Value::Blob(payload(id as usize, 3000))])),
+        (100..220).map(|id| {
+            Ok(vec![
+                Value::Integer(id),
+                Value::Blob(payload(id as usize, 3000)),
+            ])
+        }),
     )
     .unwrap();
-    let during = std::fs::metadata(sidecar(&path, ".pages"))
-        .unwrap()
-        .len();
+    let during = std::fs::metadata(sidecar(&path, ".pages")).unwrap().len();
     assert!(during > baseline);
     db.rollback().unwrap();
-    let after = std::fs::metadata(sidecar(&path, ".pages"))
-        .unwrap()
-        .len();
+    let after = std::fs::metadata(sidecar(&path, ".pages")).unwrap().len();
     let stats = db.resource_stats();
     assert!(stats.reclaimed_pages > 0);
     assert_eq!(stats.free_pages, 2);
@@ -720,9 +718,7 @@ fn bounded_rss_and_disk_on_large_dataset() {
     let executable = std::env::current_exe().unwrap();
     let mut command = std::process::Command::new("prlimit");
     command
-        .arg(format!(
-            "--as={CHILD_MEMORY_BYTES}:{CHILD_MEMORY_BYTES}"
-        ))
+        .arg(format!("--as={CHILD_MEMORY_BYTES}:{CHILD_MEMORY_BYTES}"))
         .arg("--")
         .arg(&executable)
         .args([

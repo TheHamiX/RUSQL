@@ -998,9 +998,7 @@ impl Inner {
         }
         match self.backend.set_len(last * PAGE as u64) {
             Ok(()) => {
-                self.reclaimed_pages = self
-                    .reclaimed_pages
-                    .saturating_add(removed.len() as u64);
+                self.reclaimed_pages = self.reclaimed_pages.saturating_add(removed.len() as u64);
             }
             Err(_) => {
                 self.free.extend(removed);
@@ -1032,10 +1030,8 @@ impl Inner {
         CACHE_MISSES.fetch_add(1, AtomicOrdering::Relaxed);
         loop {
             let over_pages = self.cache.len() >= self.options.cache_pages;
-            let over_bytes = self
-                .cached_bytes()
-                .saturating_add(PAGE_ALLOC_BYTES)
-                > self.cache_budget_bytes;
+            let over_bytes =
+                self.cached_bytes().saturating_add(PAGE_ALLOC_BYTES) > self.cache_budget_bytes;
             if !over_pages && !over_bytes {
                 break;
             }
@@ -1053,11 +1049,7 @@ impl Inner {
                 ));
             }
         }
-        if self
-            .cached_bytes()
-            .saturating_add(PAGE_ALLOC_BYTES)
-            > self.cache_budget_bytes
-        {
+        if self.cached_bytes().saturating_add(PAGE_ALLOC_BYTES) > self.cache_budget_bytes {
             return Err(err(
                 StorageErrorKind::Limit,
                 "resource budget exceeded: decode cache",
@@ -1156,8 +1148,8 @@ impl Inner {
         }
         let page = encode_page(id, kind, payload, generation, lsn)?;
         let mut old = [0u8; PAGE];
-        let have_old = self.partial_pages
-            && read_exact_at(self.backend.as_mut(), offset, &mut old).is_ok();
+        let have_old =
+            self.partial_pages && read_exact_at(self.backend.as_mut(), offset, &mut old).is_ok();
         self.observe(PagerBarrier::BeforePageWrite)?;
         if have_old {
             for (start, end) in [(0usize, 48usize), (48usize, PAGE)] {
@@ -1246,10 +1238,7 @@ impl Inner {
             &page[48..48 + u32at(page.as_ref(), 36) as usize],
         )?);
         let decoded_cost = DECODED_ALLOC_BYTES.saturating_add(node.heap_bytes());
-        while self
-            .cached_bytes()
-            .saturating_add(decoded_cost)
-            > self.cache_budget_bytes
+        while self.cached_bytes().saturating_add(decoded_cost) > self.cache_budget_bytes
             && self.cache.len() > 1
         {
             if !self.evict_cache_entry(Some(id)) {

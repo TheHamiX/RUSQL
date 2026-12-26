@@ -4,9 +4,7 @@
 
 use rusql::storage::fault::{FaultAction, FaultIo, FaultPlan, Operation};
 use rusql::storage::io::FileIo;
-use rusql::storage::pager::{
-    PagedMap, PagerBarrier, PagerObserver, PagerOptions,
-};
+use rusql::storage::pager::{PagedMap, PagerBarrier, PagerObserver, PagerOptions};
 use rusql::storage::wal::{
     sidecar, DurableLog, IoFactory, Observer, Recovery, ReplaceBarrier, StorageErrorKind,
     WalBarrier,
@@ -43,12 +41,7 @@ impl Drop for Temp {
 }
 
 fn fault_factory(plan: FaultPlan) -> IoFactory {
-    Arc::new(move |file: File| {
-        Ok(Box::new(FaultIo::new(
-            FileIo::new(file),
-            plan.clone(),
-        )))
-    })
+    Arc::new(move |file: File| Ok(Box::new(FaultIo::new(FileIo::new(file), plan.clone()))))
 }
 
 fn payloads(recovery: &Recovery) -> Vec<Vec<u8>> {
@@ -147,11 +140,7 @@ fn torn_wal_sector_at_every_prefix_recovers_clean_prefix() {
             if complete {
                 expected.push(payload.to_vec());
             }
-            assert_eq!(
-                payloads(&recovery),
-                expected,
-                "call={call} keep={keep}"
-            );
+            assert_eq!(payloads(&recovery), expected, "call={call} keep={keep}");
             let frame = 40 + payload.len() + 24;
             let expected_len = if complete { base + frame } else { base };
             assert_eq!(
@@ -207,20 +196,8 @@ fn torn_wal_sector_at_every_prefix_recovers_clean_prefix() {
 #[test]
 fn fault_plan_covers_short_zero_disk_full_and_reports_schedule() {
     let cases = [
-        (
-            Operation::Write,
-            1,
-            FaultAction::Short(5),
-            true,
-            "Short(5)",
-        ),
-        (
-            Operation::Write,
-            1,
-            FaultAction::Zero,
-            false,
-            "Zero",
-        ),
+        (Operation::Write, 1, FaultAction::Short(5), true, "Short(5)"),
+        (Operation::Write, 1, FaultAction::Zero, false, "Zero"),
         (
             Operation::Write,
             1,
@@ -244,7 +221,8 @@ fn fault_plan_covers_short_zero_disk_full_and_reports_schedule() {
         {
             let (mut log, _) = DurableLog::open(&path, 4096).unwrap();
             log.append(1, b"old").unwrap();
-            log.set_backend_factory(fault_factory(plan.clone())).unwrap();
+            log.set_backend_factory(fault_factory(plan.clone()))
+                .unwrap();
             let result = log.append(2, b"new");
             if survives {
                 result.unwrap();
@@ -289,7 +267,8 @@ fn dropped_and_reordered_fsyncs_keep_committed_state_clean() {
         {
             let (mut log, _) = DurableLog::open(&path, 4096).unwrap();
             log.append(1, b"old").unwrap();
-            log.set_backend_factory(fault_factory(plan.clone())).unwrap();
+            log.set_backend_factory(fault_factory(plan.clone()))
+                .unwrap();
             log.append(2, b"new").unwrap();
             if label == "ReorderSync" {
                 // The next write flushes the deferred sync before its own work.
@@ -329,7 +308,8 @@ fn dropped_and_reordered_fsyncs_keep_committed_state_clean() {
         {
             let (mut log, _) = DurableLog::open(&path, 4096).unwrap();
             log.append(1, b"old").unwrap();
-            log.set_backend_factory(fault_factory(plan.clone())).unwrap();
+            log.set_backend_factory(fault_factory(plan.clone()))
+                .unwrap();
             log.checkpoint(b"snap").unwrap();
             log.append(2, b"new").unwrap();
         }
@@ -416,7 +396,8 @@ fn dropped_and_reordered_page_syncs_keep_published_root_clean() {
             let mut map = PagedMap::open(&path, store_options()).unwrap();
             let plan = FaultPlan::new(21);
             plan.inject(Operation::SyncAll, 1, action);
-            map.set_backend_factory(fault_factory(plan.clone())).unwrap();
+            map.set_backend_factory(fault_factory(plan.clone()))
+                .unwrap();
             map.put(key(1), b"new".to_vec(), 2, 2).unwrap();
             let report = plan.report();
             assert!(report.contains(label), "{report}");
@@ -542,17 +523,24 @@ fn sql_torn_wal_frame_recovers_clean_state_and_passes_verifier() {
             }
         })))
         .unwrap();
-        let error = db.execute_sql("INSERT INTO t VALUES (2, 'two')").unwrap_err();
+        let error = db
+            .execute_sql("INSERT INTO t VALUES (2, 'two')")
+            .unwrap_err();
         assert_eq!(error.kind, rusql::v2::ErrorKind::OutcomeUnknown);
     }
     let report = Database::recovery_report_file(&path).unwrap();
     assert!(report.is_ok(), "{}", report.render());
     let journal_bytes = fs::metadata(&path).unwrap().len();
-    assert_eq!(report.truncated_journal_bytes, journal_bytes - before_journal);
+    assert_eq!(
+        report.truncated_journal_bytes,
+        journal_bytes - before_journal
+    );
     assert_eq!(report.truncate_offset, Some(before_journal));
     assert_eq!(report.replayed.len(), 1);
     assert_eq!(report.replayed[0].commit_seq, 1);
-    assert!(report.render().contains("recovery report: pending recovery"));
+    assert!(report
+        .render()
+        .contains("recovery report: pending recovery"));
 
     let mut db = Database::open(&path).unwrap();
     let check = db.verify_storage().unwrap();

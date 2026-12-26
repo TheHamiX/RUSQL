@@ -272,16 +272,10 @@ fn concurrent_writers_stress_target() {
     for writer in 0..writers {
         for row in 0..rows_per_writer {
             let id = (writer * rows_per_writer + row) as i64;
-            db.execute_params(
-                "INSERT INTO t VALUES (?, 0)",
-                &[Value::Integer(id)],
-            )
-            .unwrap();
-            db.execute_params(
-                "INSERT INTO u VALUES (?, 0)",
-                &[Value::Integer(id)],
-            )
-            .unwrap();
+            db.execute_params("INSERT INTO t VALUES (?, 0)", &[Value::Integer(id)])
+                .unwrap();
+            db.execute_params("INSERT INTO u VALUES (?, 0)", &[Value::Integer(id)])
+                .unwrap();
         }
     }
     db.commit().unwrap();
