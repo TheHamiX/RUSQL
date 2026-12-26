@@ -6428,9 +6428,11 @@ mod row_format_tests {
         // A decodable row can still be too short for the declared schema.
         let mut store = DiskStore::open(&scratch.0, Default::default()).unwrap();
         let mut tx = store.begin().unwrap();
+        let sequence = tx.sequence();
+        let row = encode_row(&vec![Value::Integer(1)], 4096).unwrap();
         tx.put(
             row_key(child, RowId(1)),
-            encode_row(&vec![Value::Integer(1)], 4096).unwrap(),
+            versions::initial_live(&row, sequence).unwrap(),
         )
         .unwrap();
         store.commit(tx).unwrap();
