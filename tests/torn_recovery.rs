@@ -70,7 +70,9 @@ fn key(n: i64) -> Vec<Value> {
     vec![Value::Integer(n)]
 }
 
-fn store_snapshot(store: &DiskStore) -> (u64, Vec<(Vec<Value>, Vec<u8>)>) {
+type StoredEntries = Vec<(Vec<Value>, Vec<u8>)>;
+
+fn store_snapshot(store: &DiskStore) -> (u64, StoredEntries) {
     let snapshot = store.snapshot();
     let rows = snapshot
         .scan(None, None)
