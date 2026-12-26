@@ -250,13 +250,17 @@ violation.
   snapshot lifetime (including every clone and cursor). The writer does not
   hold it; before reusing freed pages it probes it with a non-blocking
   exclusive lock. Readers therefore never block a writer and a writer never
-  blocks an open read snapshot.
+  blocks an open read snapshot. A writer snapshot also registers shared
+  presence while it exists; if registration fails, that pager stops page reuse
+  and holds a shared lock on its own page-lock descriptor so snapshots that
+  outlive the connection stay protected.
 - `NAME.gate.lock` is the commit gate. A disk writer serializes journal
   recovery, WAL frame append/sync and checkpoint rotation under an exclusive
   gate. A coexisting reader takes the gate shared only while it scans the
-  journal and checkpoint during open, then releases it. Gate waits are short
-  blocking OS waits; owner-lock contention still reports `Busy` without
-  waiting. Page-reuse probes are not taken under the gate.
+  journal and checkpoint during open, then releases it. Gate waits retry for
+  at most ten seconds before reporting `Busy`; owner-lock contention still
+  reports `Busy` without waiting. Page-reuse probes are not taken under the
+  gate. The gate must be a regular file.
 - Lock order for disk opens is journal lock (if any), then gate. Readers take
   the shared page lock before the shared gate. The writer page-reuse probe is
   non-blocking and never waits for a reader, so no cycle exists.
@@ -264,10 +268,12 @@ violation.
   read-only in the legacy mode: shared `NAME.lock` plus shared
   `NAME.pages.lock`, which excludes writers for the reader's lifetime. A
   writable open creates `NAME.gate.lock` and switches the database to the
-  coexisting mode. Read-only opens never create a missing lock file.
+  coexisting mode. A legacy read-only open that takes `Busy` while racing a
+  writable open that is creating the gate retries once in the coexisting mode
+  after the gate exists. Read-only opens never create a missing lock file.
 - Symlinks are rejected for the database, the checkpoint, the page file and
-  all lock and manifest sidecars. On Unix, hard-linked database and page files
-  are rejected: the owner lock relies on one path per inode.
+  all lock and manifest sidecars. On Unix, hard-linked database, page and
+  commit-gate files are rejected: the owner lock relies on one path per inode.
 - The database and page file must be regular files. A page file shorter than
   one page is invalid.
 - Separate connections created by `Database::connect` on one owner share the

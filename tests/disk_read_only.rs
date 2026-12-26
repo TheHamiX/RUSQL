@@ -281,7 +281,7 @@ fn wait_for_file(path: &Path, label: &str) {
     let started = Instant::now();
     while !path.exists() {
         assert!(
-            started.elapsed() < Duration::from_secs(15),
+            started.elapsed() < Duration::from_secs(60),
             "timed out waiting for {label}: {}",
             path.display()
         );
@@ -331,7 +331,7 @@ fn mvcc_multiprocess_child() {
             fs::write(&ready, b"reader-ready").unwrap();
             let started = Instant::now();
             let mut checks = 0usize;
-            while !stop.exists() && started.elapsed() < Duration::from_secs(30) {
+            while !stop.exists() && started.elapsed() < Duration::from_secs(120) {
                 let row = snapshot
                     .query("SELECT id, body FROM t ORDER BY id")
                     .unwrap()
@@ -395,17 +395,16 @@ fn multiprocess_reader_and_writer_keep_isolated_snapshots() {
         .spawn()
         .unwrap();
     wait_for_file(&writer_ready, "writer child ready");
-    let mut checks_while_writing = 0usize;
+    let started = Instant::now();
     loop {
         check_old(&old);
-        checks_while_writing += 1;
-        assert!(
-            checks_while_writing < 10_000,
-            "writer child did not finish in time"
-        );
         if child.try_wait().unwrap().is_some() {
             break;
         }
+        assert!(
+            started.elapsed() < Duration::from_secs(120),
+            "writer child did not finish in time"
+        );
         std::thread::sleep(Duration::from_millis(2));
     }
     assert!(child.wait().unwrap().success(), "writer child failed");

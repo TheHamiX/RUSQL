@@ -31,6 +31,17 @@ pub(crate) const ROOT_RECORD_BYTES: usize = RECORD_BYTES;
 /// record.
 pub(crate) const MAX_FRAME_BYTES: usize = 64 * 1024;
 
+/// Shared page-lock presence held while a read-only open scans the journal
+/// before the pager takes its own shared lock for the snapshot lifetime.
+struct SharedPresence(Option<std::fs::File>);
+impl Drop for SharedPresence {
+    fn drop(&mut self) {
+        if let Some(file) = &self.0 {
+            let _ = file.unlock();
+        }
+    }
+}
+
 struct PinEntry {
     count: usize,
     first: Instant,
@@ -101,14 +112,15 @@ impl PinRegistry {
         if !history {
             return false;
         }
-        let Ok(mut last) = self.last_gc.lock() else {
+        let Ok(last) = self.last_gc.lock() else {
             return false;
         };
-        if *last == Some(watermark) {
-            return false;
+        *last != Some(watermark)
+    }
+    fn note_gc(&self, watermark: u64) {
+        if let Ok(mut last) = self.last_gc.lock() {
+            *last = Some(watermark);
         }
-        *last = Some(watermark);
-        true
     }
 }
 
@@ -296,7 +308,19 @@ impl DiskStore {
         options: PagerOptions,
         limits: PagerLimits,
     ) -> StorageResult<DiskSnapshot> {
-        let store = Self::open_mode(path, options, OpenMode::ReadOnly, None, None, limits)?;
+        let store = match Self::open_mode(path, options, OpenMode::ReadOnly, None, None, limits) {
+            Ok(store) => store,
+            Err(error)
+                if error.kind == StorageErrorKind::Busy
+                    && sidecar(path, ".gate.lock").try_exists().unwrap_or(false) =>
+            {
+                // A writable open can create the commit gate between the legacy
+                // gate check and taking the shared owner lock. Retrying in the
+                // coexisting mode turns that transient race into a normal open.
+                Self::open_mode(path, options, OpenMode::ReadOnlyCoexist, None, None, limits)?
+            }
+            Err(error) => return Err(error),
+        };
         let mut snapshot = store.snapshot();
         snapshot._read_lease = Some(Arc::new(Mutex::new(store.log)));
         Ok(snapshot)
@@ -336,7 +360,7 @@ impl DiskStore {
         // Register reader presence before scanning the journal so a concurrent
         // commit cannot reclaim pages the snapshot is about to pin.
         let reader_presence = if effective == OpenMode::ReadOnlyCoexist {
-            Some(effective.lock(&page_lock)?)
+            Some(SharedPresence(Some(effective.lock(&page_lock)?)))
         } else {
             None
         };
@@ -384,12 +408,15 @@ impl DiskStore {
             }
         }
         let root = latest.or(checkpoint);
-        let mut pages =
-            PagedMap::open_shadow_with_limits(&page_path, options, effective, root, page_observer, limits)?;
+        let mut pages = PagedMap::open_shadow_with_limits(
+            &page_path,
+            options,
+            effective,
+            root,
+            page_observer,
+            limits,
+        )?;
         // The page map holds its own shared page lock for the snapshot lifetime.
-        if let Some(presence) = &reader_presence {
-            let _ = presence.unlock();
-        }
         drop(reader_presence);
         let root = root.unwrap_or(pages.root_descriptor()?);
         if let Some(checkpoint) = checkpoint {
@@ -568,7 +595,7 @@ impl DiskStore {
         // Nothing after the synced WAL append may report this commit as failed.
         // The manifest is a redundant cache and is published at checkpoints,
         // clean close and the next writable open instead of every commit.
-        let deferred = pages.install_shadow_deferred(root).err();
+        let deferred = self.pages.install_shadow_deferred(root).err();
         if self.manifest_error.is_none() {
             self.manifest_error = deferred;
         }
@@ -777,6 +804,9 @@ impl DiskTxn {
     }
     pub(crate) fn should_gc_versions(&self, watermark: u64, history: bool) -> bool {
         self.pins.should_gc(watermark, history)
+    }
+    pub(crate) fn note_gc_versions(&self, watermark: u64) {
+        self.pins.note_gc(watermark);
     }
     pub fn get(&self, key: &[Value]) -> StorageResult<Option<Vec<u8>>> {
         self.writer().snapshot().get(key)

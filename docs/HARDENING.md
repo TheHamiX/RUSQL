@@ -12,7 +12,8 @@ journal owner lock (`NAME.lock`). Disk read snapshots coexist with that writer
 across connections and processes: each snapshot holds the shared page lock
 (`NAME.pages.lock`) for its lifetime, serializes only the journal scan with the
 short commit gate (`NAME.gate.lock`), and makes commits skip in-place page
-reuse so pinned pages stay intact. A database without `NAME.gate.lock`
+reuse so pinned pages stay intact. Gate waits retry for at most ten seconds and
+report `Busy` on timeout. A database without `NAME.gate.lock`
 (created by an older binary) opens read-only in the legacy mode with shared
 `NAME.lock` and `NAME.pages.lock`, which excludes writers. The resident
 `MemoryDatabase` reference engines keep the legacy shared-reader and

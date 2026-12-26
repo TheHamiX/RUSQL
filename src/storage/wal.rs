@@ -204,20 +204,42 @@ impl Drop for GateHold {
         let _ = self.0.unlock();
     }
 }
+/// A stalled writer or reader must not block another connection forever. Gate
+/// sections are short, so a bounded wait tolerates scheduling delays and probe
+/// races without hanging the caller; actual timeouts report `Busy`.
+const GATE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 fn lock_gate(gate: &Arc<File>, shared: bool) -> StorageResult<GateHold> {
-    let file = gate.clone();
-    let result = if shared {
-        file.lock_shared()
-    } else {
-        file.lock()
-    };
-    result.map_err(|e| {
-        StorageError::new(
-            StorageErrorKind::Busy,
-            format!("database commit gate unavailable: {e}"),
-        )
-    })?;
-    Ok(GateHold(file))
+    let started = std::time::Instant::now();
+    loop {
+        let result = if shared {
+            gate.try_lock_shared()
+        } else {
+            gate.try_lock()
+        };
+        match result {
+            Ok(()) => return Ok(GateHold(gate.clone())),
+            Err(error)
+                if error.kind() == io::ErrorKind::WouldBlock && started.elapsed() < GATE_WAIT =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Err(error) => {
+                return Err(StorageError::new(
+                    StorageErrorKind::Busy,
+                    format!("database commit gate unavailable: {error}"),
+                ));
+            }
+        }
+    }
+}
+fn check_gate_file(file: &File) -> StorageResult<()> {
+    if !file.metadata()?.is_file() {
+        return Err(StorageError::new(
+            StorageErrorKind::Io,
+            "database commit gate must be a regular file",
+        ));
+    }
+    reject_file_alias(file)
 }
 
 pub struct DurableLog {
@@ -248,9 +270,6 @@ impl Drop for DurableLog {
     fn drop(&mut self) {
         if let Some(lock) = &self.lock {
             let _ = lock.unlock();
-        }
-        if let Some(gate) = &self.gate {
-            let _ = gate.unlock();
         }
     }
 }
@@ -347,6 +366,7 @@ impl DurableLog {
                         format!("database commit gate unavailable: {e}"),
                     )
                 })?;
+            check_gate_file(&gate)?;
             let gate = Arc::new(gate);
             let hold = lock_gate(&gate, true)?;
             (None, Some(gate), Some(hold))
@@ -361,6 +381,7 @@ impl DurableLog {
                 .create(true)
                 .truncate(false)
                 .open(&gate_path)?;
+            check_gate_file(&gate)?;
             let gate = Arc::new(gate);
             let hold = lock_gate(&gate, false)?;
             (Some(lock), Some(gate), Some(hold))

@@ -1906,22 +1906,21 @@ fn acquire_presence(inner: &Arc<Mutex<Inner>>) -> Option<Arc<ReaderLease>> {
         return None;
     }
     let lock_path = sidecar(&path, ".lock");
-    let file = match private_options().read(true).open(&lock_path) {
-        Ok(file) => file,
-        Err(_) => {
-            if let Ok(mut guard) = inner.lock() {
-                guard.presence_failed = true;
-            }
-            return None;
+    if let Ok(file) = private_options().read(true).open(&lock_path) {
+        if file.lock_shared().is_ok() {
+            return Some(Arc::new(ReaderLease(file)));
         }
-    };
-    if file.lock_shared().is_err() {
-        if let Ok(mut guard) = inner.lock() {
-            guard.presence_failed = true;
-        }
-        return None;
     }
-    Some(Arc::new(ReaderLease(file)))
+    // Registration failed. Disable reuse for this pager and fall back to a
+    // shared lock on the pager's own page-lock descriptor so snapshots that
+    // outlive this connection still block page reuse in later writers.
+    if let Ok(mut guard) = inner.lock() {
+        guard.presence_failed = true;
+        if let Some(lock) = &guard.lock {
+            let _ = lock.lock_shared();
+        }
+    }
+    None
 }
 /// True when no external process or reader connection holds the page owner
 /// lock. Readers keep it shared for their snapshot lifetime; a writer probe

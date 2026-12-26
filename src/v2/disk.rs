@@ -2947,7 +2947,9 @@ pub(super) fn gc_pages(rows: &mut DiskTxn) -> crate::Result<()> {
             .set(rows, versions::history_marker_key(), None)
             .map_err(sql_error)?;
     }
-    batch.flush(rows).map_err(sql_error)
+    batch.flush(rows).map_err(sql_error)?;
+    rows.note_gc_versions(watermark);
+    Ok(())
 }
 
 fn write_one(
@@ -5362,7 +5364,8 @@ fn schema_change(
             if !tx.state.identities.contains_key(&name) {
                 let tid = TableId(tx.allocate_table()?);
                 let mut ids = Vec::new();
-                for _ in &tx.state.catalog.tables[&name].columns {
+                let columns = tx.state.catalog.tables[&name].columns.len();
+                for _ in 0..columns {
                     ids.push(ColumnId(tx.allocate_column()?))
                 }
                 tx.state.identities.insert(
