@@ -974,7 +974,7 @@ fn term_selectivity(table: &Table, stats: Option<&TableStats>, rows: f64, term: 
     if let Some(values) = &term.in_values {
         let values: Vec<Value> = values
             .iter()
-            .filter(|value| value_in_bounds(term, *value))
+            .filter(|value| value_in_bounds(term, value))
             .cloned()
             .collect();
         if values.is_empty() {
@@ -1715,7 +1715,8 @@ pub(crate) fn plan_join_order(
                 evaluate.push((candidate, Vec::new()));
             }
         }
-        let mut best: Option<(usize, f64, f64, Vec<usize>, Option<Expr>)> = None;
+        type Candidate = (usize, f64, f64, Vec<usize>, Option<Expr>);
+        let mut best: Option<Candidate> = None;
         for (candidate, newly) in evaluate {
             let on = conjoin(
                 newly
@@ -1822,7 +1823,7 @@ pub(crate) fn plan_join_order(
 }
 
 thread_local! {
-    static ACTUAL_TRACE: RefCell<Option<BTreeMap<String, u64>>> = RefCell::new(None);
+    static ACTUAL_TRACE: RefCell<Option<BTreeMap<String, u64>>> = const { RefCell::new(None) };
 }
 
 /// Run a query while recording actual rows emitted by each planned table step.
@@ -1967,7 +1968,7 @@ fn index_residual_predicate(predicate: Option<&Expr>, index: &IndexInfo) -> Opti
     for term in query_terms {
         if !index_terms
             .iter()
-            .any(|index_term| crate::index::expressions_match(term, *index_term))
+            .any(|index_term| crate::index::expressions_match(term, index_term))
         {
             residual.push((*term).clone());
         }

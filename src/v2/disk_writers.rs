@@ -408,11 +408,7 @@ fn merge_state(
             if let Some(value) = c {
                 metadata.insert(key, value.clone());
             }
-        } else if c == b {
-            if let Some(value) = t {
-                metadata.insert(key, value.clone());
-            }
-        } else if t == c {
+        } else if c == b || t == c {
             if let Some(value) = t {
                 metadata.insert(key, value.clone());
             }

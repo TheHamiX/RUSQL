@@ -431,7 +431,7 @@ impl Drop for SortReservation {
 }
 
 thread_local! {
-    static ACTIVE: RefCell<Option<Arc<ConnectionResources>>> = RefCell::new(None);
+    static ACTIVE: RefCell<Option<Arc<ConnectionResources>>> = const { RefCell::new(None) };
 }
 
 /// Restores the previously active connection when a nested query unwinds.

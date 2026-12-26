@@ -138,7 +138,7 @@ impl ColumnStats {
         let matches = self
             .sample
             .iter()
-            .filter(|value| Self::in_range(*value, lower, upper))
+            .filter(|value| Self::in_range(value, lower, upper))
             .count();
         Some(self.present as f64 * matches as f64 / self.sample.len() as f64)
     }
@@ -156,7 +156,7 @@ impl ColumnStats {
         let matches = self
             .sample
             .iter()
-            .filter(|value| Self::in_range(*value, lower, upper))
+            .filter(|value| Self::in_range(value, lower, upper))
             .count();
         Some(matches as f64 / self.sample.len() as f64)
     }

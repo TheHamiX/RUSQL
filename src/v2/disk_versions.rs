@@ -9,6 +9,7 @@ use super::*;
 pub(super) const MVCC_MARKER: &[u8] = b"m1";
 pub(super) const EMPTY: &[u8] = &[];
 const VERSION_MAGIC: &[u8; 4] = b"MVC1";
+type VersionEntry<'a> = (u64, Option<&'a [u8]>);
 
 #[derive(Clone, Copy)]
 pub(super) struct Versioning {
@@ -148,7 +149,7 @@ pub(super) fn index_live(raw: &[u8], versioned: bool, sequence: u64) -> crate::R
     }
 }
 
-fn entries(bytes: &[u8]) -> crate::Result<Vec<(u64, Option<&[u8]>)>> {
+fn entries(bytes: &[u8]) -> crate::Result<Vec<VersionEntry<'_>>> {
     let mut out = Vec::new();
     walk(bytes, |sequence, payload| {
         out.push((sequence, payload));
@@ -157,7 +158,7 @@ fn entries(bytes: &[u8]) -> crate::Result<Vec<(u64, Option<&[u8]>)>> {
     Ok(out)
 }
 
-fn encode_entries(entries: &[(u64, Option<&[u8]>)]) -> crate::Result<Vec<u8>> {
+fn encode_entries(entries: &[VersionEntry<'_>]) -> crate::Result<Vec<u8>> {
     if entries.is_empty() || entries.len() > u32::MAX as usize {
         return Err(corrupt("invalid disk version count"));
     }
@@ -189,7 +190,7 @@ fn encode_entries(entries: &[(u64, Option<&[u8]>)]) -> crate::Result<Vec<u8>> {
 }
 
 /// Drop versions that no snapshot at or above `watermark` can reach.
-fn prune<'a>(entries: &mut Vec<(u64, Option<&'a [u8]>)>, watermark: u64) {
+fn prune(entries: &mut Vec<VersionEntry<'_>>, watermark: u64) {
     if let Some(base) = entries
         .iter()
         .rposition(|(version, _)| *version <= watermark)
