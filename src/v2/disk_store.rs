@@ -761,6 +761,10 @@ impl DiskSnapshot {
     pub fn oldest_pinned_age(&self) -> Option<Duration> {
         self.pins.age()
     }
+    /// Oldest pin other than one held for `sequence`.
+    pub fn oldest_pinned_commit_seq_excluding(&self, sequence: u64) -> Option<u64> {
+        self.pins.oldest_excluding(sequence)
+    }
 }
 impl DiskTxn {
     fn writer(&self) -> std::sync::MutexGuard<'_, PagerWrite> {

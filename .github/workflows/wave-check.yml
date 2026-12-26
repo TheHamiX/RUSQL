@@ -58,7 +58,7 @@ jobs:
             echo "=== TEST FAILURES ==="
             grep -E "^test .* \.\.\. FAILED$" test.log | sort -u | head -n 60
             echo "---"
-            awk '/^---- .* stdout ----$/ { print; getline; print; getline; print }' test.log | head -n 100
+            awk '/^---- .* stdout ----$/ { print; for (i = 0; i < 4; i++) { if (getline > 0) print } }' test.log | head -n 150
             echo "=== END TEST FAILURES ==="
           fi
           exit $status

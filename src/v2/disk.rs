@@ -162,6 +162,9 @@ pub struct Snapshot {
     versioned: Arc<OnceLock<bool>>,
     state: Arc<State>,
     pages: DiskSnapshot,
+    /// True for a short-lived statement snapshot owned by `Database::execute`;
+    /// engine-state PRAGMAs report pins held by other reads only.
+    transient: bool,
     options: Options,
     spill: Config,
     pragmas: crate::execution::PragmaSettings,
@@ -829,7 +832,12 @@ fn selected_index(
 
 impl DiskRead for Snapshot {
     fn oldest_pinned_commit_seq(&self) -> Option<u64> {
-        self.pages.oldest_pinned_commit_seq()
+        if self.transient {
+            self.pages
+                .oldest_pinned_commit_seq_excluding(self.pages.commit_seq())
+        } else {
+            self.pages.oldest_pinned_commit_seq()
+        }
     }
     fn active_writers(&self) -> usize {
         self.active_writers.load(Ordering::SeqCst)
@@ -1566,6 +1574,7 @@ impl Database {
             layout: Arc::default(),
             versioned: Arc::default(),
             pages,
+            transient: false,
             options,
             spill: Config::default(),
             pragmas: Default::default(),
@@ -1994,6 +2003,7 @@ impl Database {
             layout: cached.layout.clone(),
             versioned: cached.versioned.clone(),
             pages,
+            transient: false,
             options,
             spill,
             pragmas: Default::default(),
@@ -2030,6 +2040,7 @@ impl Database {
                 pages: tx.rows.snapshot(),
                 layout: Arc::default(),
                 versioned: versioned_cell(tx.versioned),
+                transient: false,
                 options: self.options.clone(),
                 spill: self.spill,
                 pragmas: self.pragmas,
@@ -2058,6 +2069,7 @@ impl Database {
             pages: snapshot.pages,
             layout: snapshot.layout,
             versioned: snapshot.versioned,
+            transient: false,
             options: snapshot.options,
             spill: snapshot.spill,
             pragmas: self.pragmas,
@@ -2633,8 +2645,10 @@ impl Database {
         };
         crate::params::preflight(s, &bindings)?;
         if crate::query::is_read(s) {
+            let mut snapshot = self.snapshot()?;
+            snapshot.transient = true;
             return Ok(disk_query::execute(
-                &self.snapshot()?,
+                &snapshot,
                 s,
                 &bindings,
                 self.options.query_limits,
@@ -2786,6 +2800,7 @@ fn view(tx: &Transaction, options: &Options, spill: Config) -> Snapshot {
         pages: tx.rows.snapshot(),
         layout: Arc::default(),
         versioned: versioned_cell(tx.versioned),
+        transient: false,
         options: options.clone(),
         spill,
         pragmas: crate::execution::PragmaSettings::default(),

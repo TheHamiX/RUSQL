@@ -889,6 +889,7 @@ pub(super) fn rebase_commit(
         state: Arc::new(merged_state),
         layout: Arc::default(),
         versioned: super::versioned_cell(use_versioning),
+        transient: false,
         pages: fresh.snapshot(),
         options: options.clone(),
         spill,

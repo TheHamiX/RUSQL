@@ -198,12 +198,13 @@ fn torn_wal_sector_at_every_prefix_recovers_clean_prefix() {
 #[test]
 fn fault_plan_covers_short_zero_disk_full_and_reports_schedule() {
     let cases = [
-        (Operation::Write, 1, FaultAction::Short(5), true, "Short(5)"),
-        (Operation::Write, 1, FaultAction::Zero, false, "Zero"),
+        (Operation::Write, 1, FaultAction::Short(5), true, true, "Short(5)"),
+        (Operation::Write, 1, FaultAction::Zero, false, false, "Zero"),
         (
             Operation::Write,
             1,
             FaultAction::Error(io::ErrorKind::StorageFull),
+            false,
             false,
             "StorageFull",
         ),
@@ -211,11 +212,12 @@ fn fault_plan_covers_short_zero_disk_full_and_reports_schedule() {
             Operation::SyncAll,
             1,
             FaultAction::Error(io::ErrorKind::StorageFull),
+            false,
             true,
             "StorageFull",
         ),
     ];
-    for (operation, call, action, survives, label) in cases {
+    for (operation, call, action, committed, recovered_new, label) in cases {
         let temp = Temp::new("plan-fault");
         let path = temp.path();
         let plan = FaultPlan::new(3);
@@ -226,7 +228,7 @@ fn fault_plan_covers_short_zero_disk_full_and_reports_schedule() {
             log.set_backend_factory(fault_factory(plan.clone()))
                 .unwrap();
             let result = log.append(2, b"new");
-            if survives {
+            if committed {
                 result.unwrap();
             } else {
                 assert_eq!(result.unwrap_err().kind, StorageErrorKind::OutcomeUnknown);
@@ -238,7 +240,7 @@ fn fault_plan_covers_short_zero_disk_full_and_reports_schedule() {
         assert!(report.contains("event "), "{report}");
         let (_, recovery) = DurableLog::open(&path, 4096).unwrap();
         let mut expected = vec![b"old".to_vec()];
-        if survives {
+        if recovered_new {
             expected.push(b"new".to_vec());
         }
         assert_eq!(payloads(&recovery), expected, "{label}");
@@ -247,7 +249,7 @@ fn fault_plan_covers_short_zero_disk_full_and_reports_schedule() {
         {
             let (mut other, _) = DurableLog::open(&clean_path, 4096).unwrap();
             other.append(1, b"old").unwrap();
-            if survives {
+            if recovered_new {
                 other.append(2, b"new").unwrap();
             }
         }

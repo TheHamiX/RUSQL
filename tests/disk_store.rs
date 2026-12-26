@@ -151,8 +151,26 @@ fn root_journal_replay_streams_past_the_legacy_aggregate_recovery_budget() {
         .open(&path)
         .unwrap();
     file.seek(SeekFrom::Start(64)).unwrap();
+    let mut head = [0u8; 40];
+    file.read_exact(&mut head).unwrap();
+    let payload_len = u64::from_le_bytes(head[8..16].try_into().unwrap()) as usize;
+    let mut payload = vec![0u8; payload_len];
+    file.read_exact(&mut payload).unwrap();
+    let mut tail = [0u8; 24];
+    file.read_exact(&mut tail).unwrap();
+    assert!(payload.len() >= 44);
+    // Normalize the first frame to a plain 44-byte DPR1 root record.
     let mut frame = [0u8; 108];
-    file.read_exact(&mut frame).unwrap();
+    frame[..40].copy_from_slice(&head);
+    frame[8..16].copy_from_slice(&44u64.to_le_bytes());
+    frame[40..84].copy_from_slice(&payload[..44]);
+    frame[40..44].copy_from_slice(b"DPR1");
+    frame[84..108].copy_from_slice(&tail);
+    frame[32..36].copy_from_slice(&checksum(&frame[..32]).to_le_bytes());
+    frame[104..108].copy_from_slice(&checksum(&frame[..84]).to_le_bytes());
+    file.seek(SeekFrom::Start(64)).unwrap();
+    file.set_len(64 + 108).unwrap();
+    file.write_all(&frame).unwrap();
     file.seek(SeekFrom::End(0)).unwrap();
     for sequence in 2u64..=11_000 {
         frame[16..24].copy_from_slice(&sequence.to_le_bytes());

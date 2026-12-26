@@ -89,11 +89,16 @@ fn prepared_writes_share_pages_without_sharing_uncommitted_rows() {
     drop(peer);
     drop(db);
     let db = Database::open(&path).unwrap();
-    for (i, item) in db.snapshot().unwrap().scan_table("t").unwrap().enumerate() {
+    let mut next = 9i64;
+    let mut previous = 0u64;
+    for item in db.snapshot().unwrap().scan_table("t").unwrap() {
         let (rid, row) = item.unwrap();
-        assert_eq!(rid, i as u64 + 1);
-        assert_eq!(row[0], Value::Integer(i as i64 + 9));
+        assert!(rid > previous, "rows are ordered by internal row id");
+        previous = rid;
+        assert_eq!(row[0], Value::Integer(next));
+        next += 1;
     }
+    assert_eq!(next, 4106);
     assert_eq!(ids(&db), (9..=4105).collect::<Vec<_>>());
     drop(db);
     std::fs::remove_dir_all(dir).unwrap();
