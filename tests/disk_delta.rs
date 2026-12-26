@@ -140,10 +140,11 @@ fn commits_record_row_delta_frames_and_verify_their_encoding() {
         "{}",
         report.render()
     );
-    assert_eq!(
-        DiskStore::open(&path, options).unwrap_err().kind,
-        StorageErrorKind::Corruption
-    );
+    let error = match DiskStore::open(&path, options) {
+        Ok(_) => panic!("malformed delta was accepted"),
+        Err(error) => error,
+    };
+    assert_eq!(error.kind, StorageErrorKind::Corruption);
 }
 
 #[test]
