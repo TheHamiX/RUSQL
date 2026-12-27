@@ -100,6 +100,8 @@ fn synchronous_value(value: &Value) -> Result<crate::execution::SyncMode> {
     use crate::execution::SyncMode;
     match value {
         Value::Null => Ok(SyncMode::Full),
+        Value::Boolean(false) => Ok(SyncMode::Off),
+        Value::Boolean(true) => Ok(SyncMode::Full),
         Value::Integer(0) => Ok(SyncMode::Off),
         Value::Integer(1) => Ok(SyncMode::Normal),
         Value::Integer(2) => Ok(SyncMode::Full),
