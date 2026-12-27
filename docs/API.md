@@ -10,13 +10,20 @@ The supported Rust surface is:
   `vacuum`, `backup`, `restore_backup`, `verify_storage`, `verify_storage_file`,
   `recovery_report`, `recovery_report_file`, `oldest_pinned_commit_seq`,
   `active_writers`, `snapshot_metrics`, `resource_stats`, `dump_sql`,
-  `restore_sql`, `schema_sql`.
+  `restore_sql`, `schema_sql`, `analyze_query`, `analyze_query_named`, `branch`,
+  `branch_at`; `Snapshot::analyze_query`, `Snapshot::branch`.
+- `rusql::analysis` (`QueryAnalysis`, `PlanStep`, `QueryCounters`,
+  `IndexSuggestion`), `rusql::v2::branch` (`Branch`, `BranchDiff`, `RowChange`,
+  `AuditEntry`) and `rusql::sdk` (`ConnectOptions`, `Migration`, query helpers).
 - `rusql::MemoryDatabase` for the explicit in-memory reference engine.
 - `rusql::{Value, Row, QueryResult, PreparedStatement, QueryCursor}`.
 - `rusql::{DatabaseOptions, DatabaseError, DatabaseResult, ErrorKind,
   ResourceLimits, ResourceStats, ExecutionLimits, QueryLimits, CancellationToken}`.
 - `rusql::storage` low-level contract types (`wal`, `pager`, `verify`, `fault`,
-  `recovery`) and `rusql::agent` (`Session`, `Policy`, `Access`, `Change`, `Review`).
+  `recovery`) and `rusql::agent` (`Session`, `Policy`, `Access`, `Change`,
+  `Review`, `RowFilter`, `ColumnPolicy`, `SessionAudit`; session `audit_log`,
+  row filters, column masking/hiding, write quotas, commit rate limits,
+  wall-clock deadlines and `serve_mcp_http`).
 
 Deprecation policy: additive changes only in 1.x; removals or signature changes
 require a major release. New options fields are additive and default to the
