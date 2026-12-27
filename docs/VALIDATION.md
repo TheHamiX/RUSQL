@@ -32,6 +32,17 @@ dropped/reordered fsyncs, recovery-boundary crashes compared with a clean run),
 plus `concurrent_writers_stress_target` in `tests/fuzz_stress.rs` and updated
 `tests/wal_recovery.rs`, `tests/storage_contract.rs` and `tests/fuzz_storage.rs`.
 
+Uncommitted follow-up improvements on top of that verified tree: a rebased
+multi-writer commit now returns replaced pages to the free list when its
+connection is the only active writer, transaction views cache and restore the
+index-layout and MVC1 markers across statement/savepoint rollback, committed
+generations seed those marker cells for the next snapshot, internal
+transaction reads and commit-delta snapshots skip per-call presence locks, and
+the read-only coexistence lock retry distinguishes contention from other lock
+errors. A lone-rebase page-reclaim test was added to `tests/disk_writers.rs`;
+the marker-hint and transient-snapshot paths are exercised by the existing
+storage suites. These changes await the next CI run.
+
 ## Merged main history
 
 The agent branch that produced the entries below was merged into `main` as a

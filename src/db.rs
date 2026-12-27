@@ -183,6 +183,7 @@ pub struct Database {
     busy_timeout: Duration,
     foreign_keys: bool,
     case_sensitive_like: bool,
+    synchronous: crate::execution::SyncMode,
     poisoned: Cell<bool>,
     lock: Option<std::fs::File>,
     path: Option<PathBuf>,
@@ -215,6 +216,7 @@ impl Database {
             busy_timeout: Duration::ZERO,
             foreign_keys: true,
             case_sensitive_like: false,
+            synchronous: crate::execution::SyncMode::Full,
             poisoned: Cell::new(false),
             lock: None,
             path: None,
@@ -284,6 +286,7 @@ impl Database {
             busy_timeout: options.busy_timeout,
             foreign_keys: true,
             case_sensitive_like: false,
+            synchronous: crate::execution::SyncMode::Full,
             poisoned: Cell::new(false),
             lock: Some(lock),
             path: Some(target),
@@ -343,6 +346,7 @@ impl Database {
             foreign_keys: self.foreign_keys,
             case_sensitive_like: self.case_sensitive_like,
             busy_timeout_ms: self.busy_timeout.as_millis().min(u64::MAX as u128) as u64,
+            synchronous: self.synchronous,
         }
     }
 
@@ -350,6 +354,7 @@ impl Database {
         self.foreign_keys = settings.foreign_keys;
         self.case_sensitive_like = settings.case_sensitive_like;
         self.busy_timeout = Duration::from_millis(settings.busy_timeout_ms);
+        self.synchronous = settings.synchronous;
     }
 
     fn session_pragma(&mut self, statement: &Statement) -> Result<Option<QueryResult>> {

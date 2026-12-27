@@ -7,6 +7,9 @@ mod write;
 
 pub use write::{Change, Review};
 
+/// Version of the newline-delimited JSON wire protocol and MCP tool schema.
+pub const API_VERSION: &str = "1";
+
 use crate::{
     ast::Statement,
     json::{render_compact, Json},
@@ -350,6 +353,33 @@ impl Session {
         check_sequence(args, snapshot.commit_seq())?;
         let mut result = match op {
             "schema" => self.schema(&snapshot, args)?,
+            "schema_context" => self.schema_context(&snapshot, args)?,
+            "counters" => {
+                only(args, &["commit_seq", "preview_id"])?;
+                let stats = snapshot.resource_stats();
+                object([
+                    ("api_version", string(API_VERSION)),
+                    ("commit_seq", string(snapshot.commit_seq().to_string())),
+                    (
+                        "cache_bytes",
+                        number(usize::try_from(stats.cache_bytes).unwrap_or(usize::MAX)),
+                    ),
+                    (
+                        "cache_peak_bytes",
+                        number(usize::try_from(stats.cache_peak_bytes).unwrap_or(usize::MAX)),
+                    ),
+                    ("cached_pages", number(stats.cached_pages)),
+                    ("free_pages", number(stats.free_pages)),
+                    (
+                        "spill_file_bytes",
+                        number(usize::try_from(stats.spill_file_bytes).unwrap_or(usize::MAX)),
+                    ),
+                    (
+                        "temp_dir_bytes",
+                        number(usize::try_from(stats.temp_dir_bytes).unwrap_or(usize::MAX)),
+                    ),
+                ])
+            }
             "query" | "explain" => self.read(&snapshot, op, args)?,
             _ => return Err(denied("operation is unavailable for this session")),
         };

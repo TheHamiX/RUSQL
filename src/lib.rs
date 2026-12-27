@@ -55,6 +55,7 @@ mod query_limits;
 mod render;
 mod returning;
 mod schema;
+pub mod sdk;
 pub mod statement;
 mod statement_cache;
 mod stats;
@@ -65,6 +66,8 @@ mod validate;
 pub mod value;
 
 pub use cursor::QueryCursor;
+/// Current on-disk format generation reported by `PRAGMA format_version`.
+pub const FORMAT_VERSION: u32 = 5;
 pub use db::{Database as MemoryDatabase, Limits, OpenOptions};
 pub use error::{Error, Result};
 pub use exec::QueryResult;

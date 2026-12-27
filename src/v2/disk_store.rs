@@ -192,6 +192,7 @@ pub struct DiskStore {
     manifest_error: Option<StorageError>,
     pins: Arc<PinRegistry>,
     manifest_dirty: bool,
+    sync_pages: bool,
 }
 
 pub struct DiskSnapshot {
@@ -417,7 +418,7 @@ impl DiskStore {
         // The WAL descriptor is authoritative even when the last process died
         // before replacing the page manifest. This only repins a root; no rows
         // or indexes are reconstructed at open.
-        pages.snapshot_at(root)?;
+        pages.snapshot_at_transient(root)?;
         if !effective.is_read_only() {
             pages.install_shadow(root)?;
         }
@@ -428,6 +429,7 @@ impl DiskStore {
             manifest_error: None,
             pins: Arc::new(PinRegistry::default()),
             manifest_dirty: false,
+            sync_pages: true,
         })
     }
     pub fn snapshot(&self) -> DiskSnapshot {
@@ -496,11 +498,11 @@ impl DiskStore {
         }
         keys.sort();
         keys.dedup();
-        let base = match self.pages.snapshot_at(pages.base()) {
+        let base = match self.pages.snapshot_at_transient(pages.base()) {
             Ok(snapshot) => snapshot,
             Err(_) => return encode(root).to_vec(),
         };
-        let current = pages.snapshot();
+        let current = pages.snapshot_transient();
         let mut deltas: Vec<(Vec<Value>, Option<Vec<u8>>)> = Vec::new();
         let mut size = 48usize;
         for key in keys {
@@ -541,6 +543,23 @@ impl DiskStore {
         frame
     }
     pub fn commit(&mut self, txn: DiskTxn) -> StorageResult<CommitReceipt> {
+        self.commit_with_writer_limit(txn, 1)
+    }
+    /// Publish a rebased transaction. When it is the only active writer, its
+    /// own superseded pager handle plus the fresh writer make two pager
+    /// writers, so replaced pages can still return to the free list.
+    pub(crate) fn commit_rebased(
+        &mut self,
+        txn: DiskTxn,
+        writer_limit: usize,
+    ) -> StorageResult<CommitReceipt> {
+        self.commit_with_writer_limit(txn, writer_limit)
+    }
+    fn commit_with_writer_limit(
+        &mut self,
+        txn: DiskTxn,
+        writer_limit: usize,
+    ) -> StorageResult<CommitReceipt> {
         if self.is_poisoned() {
             return Err(error(
                 StorageErrorKind::OutcomeUnknown,
@@ -557,7 +576,11 @@ impl DiskStore {
                 "stale disk transaction root",
             ));
         }
-        let root = pages.prepare()?;
+        let root = if self.sync_pages {
+            pages.prepare()?
+        } else {
+            pages.prepare_with_sync(false)?
+        };
         if root.generation
             != self
                 .log
@@ -577,7 +600,7 @@ impl DiskStore {
         let receipt = self.log.append(root.generation, &frame)?;
         // The root descriptor is durable, so pages orphaned by this transaction
         // can return to the free list when no snapshot reader is alive.
-        pages.release_freed();
+        pages.release_freed(writer_limit);
         // Nothing after the synced WAL append may report this commit as failed.
         // The manifest is a redundant cache and is published at checkpoints,
         // clean close and the next writable open instead of every commit.
@@ -695,6 +718,11 @@ impl DiskStore {
     pub fn set_page_observer(&mut self, observer: Option<PagerObserver>) -> StorageResult<()> {
         self.pages.set_observer(observer)
     }
+    /// Apply the connection's PRAGMA synchronous policy to subsequent commits.
+    pub fn set_sync_mode(&mut self, sync_wal: bool, sync_pages: bool) {
+        self.log.set_sync_commits(sync_wal);
+        self.sync_pages = sync_pages;
+    }
 }
 impl DiskSnapshot {
     /// Reject exports into this live database's journal or recovery files,
@@ -799,10 +827,19 @@ impl DiskTxn {
         self.pins.note_gc(watermark);
     }
     pub fn get(&self, key: &[Value]) -> StorageResult<Option<Vec<u8>>> {
-        self.writer().snapshot().get(key)
+        self.writer().snapshot_transient().get(key)
     }
     pub fn scan(&self, lower: Option<Vec<Value>>, upper: Option<Vec<Value>>) -> RangeCursor {
         self.writer().snapshot().scan(lower, upper)
+    }
+    /// Scan for an internal read that drops the cursor before the connection
+    /// closes; skips the cross-process presence lock.
+    pub(crate) fn scan_transient(
+        &self,
+        lower: Option<Vec<Value>>,
+        upper: Option<Vec<Value>>,
+    ) -> RangeCursor {
+        self.writer().snapshot_transient().scan(lower, upper)
     }
     pub fn snapshot(&self) -> DiskSnapshot {
         let pages = self.writer().snapshot();

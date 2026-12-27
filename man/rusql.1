@@ -1,0 +1,57 @@
+.TH RUSQL 1 "2026-12-25" "RUSQL 1.0" "User Commands"
+.SH NAME
+rusql \- disk-backed SQL database engine and command line shell
+.SH SYNOPSIS
+.B rusql
+.I DATABASE
+[\-e SQL | \-f FILE] [\-\-atomic] [\-\-checkpoint]
+.br
+.B rusql
+.I DATABASE
+\-\-verify\-storage | \-\-recovery\-report | \-\-backup OUT
+.br
+.B rusql
+(\-\-agent | \-\-mcp)
+.I DATABASE
+[options]
+.SH DESCRIPTION
+RUSQL is an embedded SQL database engine with zero core dependencies. The
+primary engine stores rows in checksummed disk pages, journals commits through
+a synced WAL and supports MVCC snapshots, opt-in concurrent writers and crash
+recovery.
+.SH OPTIONS
+.TP
+.B \-\-atomic
+Execute all statements in one transaction.
+.TP
+.B \-\-checkpoint
+Checkpoint the database and exit.
+.TP
+.B \-\-verify\-storage
+Walk the journal, checkpoint, page file and manifest read-only.
+.TP
+.B \-\-recovery\-report
+Show what recovery would replay or truncate without touching files.
+.TP
+.B \-\-backup OUT
+Copy a consistent snapshot while writers continue.
+.TP
+.B \-\-restore\-backup SOURCE
+Restore SOURCE into a fresh DATABASE path.
+.TP
+.B \-\-import SOURCE
+Migrate a portable snapshot, legacy file or SQLite database.
+.TP
+.B \-\-export DEST
+Write an exact portable snapshot.
+.TP
+.B \-\-vacuum DEST
+Write a compacted fresh database.
+.TP
+.B \-\-agent
+Serve newline-delimited JSON sessions on stdin/stdout.
+.TP
+.B \-\-mcp
+Serve MCP tools over stdio.
+.SH SEE ALSO
+Documentation in docs/: GUIDE.md, FORMAT.md, SERVER.md, API.md.

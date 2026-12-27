@@ -121,7 +121,12 @@ impl Database {
                             }
                             let tx = self.tx.as_ref().unwrap();
                             tx.flush_inserts()?;
-                            saved = Some((tx.rows.savepoint(), tx.state.clone()));
+                            saved = Some((
+                                tx.rows.savepoint(),
+                                tx.state.clone(),
+                                tx.layout,
+                                tx.versioned,
+                            ));
                         }
                         self.execute_inner(&statement, true)?;
                     }
@@ -146,12 +151,12 @@ impl Database {
                 Ok(())
             }
             Err(error) => {
-                if let Some((save, state)) = saved {
+                if let Some((save, state, layout, versioned)) = saved {
                     if own {
                         self.rollback()?;
                     } else {
                         let tx = self.tx.as_mut().unwrap();
-                        tx.restore(&save, state)?;
+                        tx.restore(&save, state, layout, versioned)?;
                     }
                 }
                 Err(error)

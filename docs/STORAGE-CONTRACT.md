@@ -252,10 +252,12 @@ violation.
   snapshot lifetime (including every clone and cursor). The writer does not
   hold it; before reusing freed pages it probes it with a non-blocking
   exclusive lock. Readers therefore never block a writer and a writer never
-  blocks an open read snapshot. A writer snapshot also registers shared
-  presence while it exists; if registration fails, that pager stops page reuse
-  and holds a shared lock on its own page-lock descriptor so snapshots that
-  outlive the connection stay protected.
+  blocks an open read snapshot. Public writer snapshots also register shared
+  presence while they exist; transient internal reads and commit-delta
+  snapshots inside the live writer connection rely on the pager's live-snapshot
+  count. If registration fails, that pager stops page reuse and holds a shared
+  lock on its own page-lock descriptor so snapshots that outlive the
+  connection stay protected.
 - `NAME.gate.lock` is the commit gate. A disk writer serializes journal
   recovery, WAL frame append/sync and checkpoint rotation under an exclusive
   gate. A coexisting reader takes the gate shared only while it scans the
@@ -334,11 +336,13 @@ checkpointed root. A torn journal tail is truncated only on writable opens.
   publishes a single root record. Pages of a rolled-back transaction are never
   published.
 - A page may be overwritten in place only when no snapshot is live
-  (`live == 0`), the transaction is the only writer (`writers == 1`), no
-  external reader holds the shared page lock, the page id stays above the
-  smallest child id needed by the new path, and the page is not the protected
-  checkpoint page. `alloc_page` enforces the id and checkpoint rules;
-  `release_freed` enforces the writer, snapshot and external-reader rules.
+  (`live == 0`), no other writer transaction is active (the transaction is the
+  only writer; a rebased commit whose own superseded pager handle is still
+  open may reclaim while only its connection is active), no external reader
+  holds the shared page lock, the page id stays above the smallest child id
+  needed by the new path, and the page is not the protected checkpoint page.
+  `alloc_page` enforces the id and checkpoint rules; `release_freed` enforces
+  the writer, snapshot and external-reader rules.
 - The free list holds pages that left published trees plus private pages of
   abandoned transactions. It exists only in the open connection; a fresh
   process starts with an empty list. A free page is never reachable from the

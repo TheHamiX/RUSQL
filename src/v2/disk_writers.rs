@@ -197,6 +197,11 @@ impl WriterRegistry {
         self.active.contains_key(&connection)
     }
 
+    /// Number of connections currently holding an active write transaction.
+    pub(super) fn count(&self) -> usize {
+        self.active.len()
+    }
+
     /// Admit a transaction. In default single-writer mode every transaction
     /// holds the lease. With `multi_writer`, independent connections stage
     /// concurrently unless a connection explicitly requested the lease.
@@ -694,7 +699,7 @@ fn upgrade_root_to_versioned(fresh: &mut DiskTxn, final_seq: u64) -> StorageResu
     let data_low = vec![Value::Integer(super::DATA)];
     let data_high = vec![Value::Integer(super::DATA + 1)];
     let mut batch = PageBatch::default();
-    for item in fresh.scan(Some(data_low), Some(data_high)) {
+    for item in fresh.scan_transient(Some(data_low), Some(data_high)) {
         let (key, raw) = item?;
         if key.len() != 3 || key[0] != Value::Integer(super::DATA) {
             return Err(StorageError::new(
@@ -709,7 +714,7 @@ fn upgrade_root_to_versioned(fresh: &mut DiskTxn, final_seq: u64) -> StorageResu
     let index_low = vec![Value::Integer(super::INDEX)];
     let index_high = vec![Value::Integer(super::INDEX + 1)];
     let mut batch = PageBatch::default();
-    for item in fresh.scan(Some(index_low), Some(index_high)) {
+    for item in fresh.scan_transient(Some(index_low), Some(index_high)) {
         let (key, raw) = item?;
         if key.len() < 4 || key[0] != Value::Integer(super::INDEX) {
             return Err(StorageError::new(
@@ -739,6 +744,7 @@ pub(super) fn rebase_commit(
     options: &Options,
     spill: Config,
     pragmas: PragmaSettings,
+    writer_limit: usize,
 ) -> StorageResult<CommitReceipt> {
     let current_root = store.live_root()?;
     let final_seq = current_root.generation.checked_add(1).ok_or_else(|| {
@@ -909,5 +915,5 @@ pub(super) fn rebase_commit(
         .map_err(|error| conflict(format!("write conflict: {}", error.message)))?;
     drop(merged_snapshot);
 
-    store.commit(fresh)
+    store.commit_rebased(fresh, writer_limit)
 }

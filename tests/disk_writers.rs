@@ -321,6 +321,42 @@ fn checkpoint_rejects_active_writers_and_succeeds_after_commit() {
 }
 
 #[test]
+fn lone_rebased_commit_reclaims_its_replaced_pages() {
+    let temp = Temp::new();
+    let path = temp.db();
+    drop(setup(&path));
+    // Reopen so the free list starts empty.
+    let db = Database::open_multi_writer(&path).unwrap();
+    let mut first = db.connect().unwrap();
+    let mut second = db.connect().unwrap();
+    second.begin().unwrap();
+    first.begin().unwrap();
+    first
+        .execute_sql("UPDATE a SET v = 'first' WHERE id = 1")
+        .unwrap();
+    first.commit().unwrap();
+    // The second connection was still active, so `first` could not reclaim.
+    assert_eq!(db.resource_stats().free_pages, 0);
+    second
+        .execute_sql("UPDATE b SET v = 'second' WHERE id = 1")
+        .unwrap();
+    // `second` is now the only active writer; its rebased commit can return
+    // the pages it replaced to the free list.
+    second.commit().unwrap();
+    assert!(db.resource_stats().free_pages > 0);
+    drop((first, second, db));
+    let mut reopened = Database::open(&path).unwrap();
+    assert_eq!(
+        rows(&mut reopened, "SELECT v FROM a WHERE id = 1"),
+        vec![vec![Value::Text("first".into())]]
+    );
+    assert_eq!(
+        rows(&mut reopened, "SELECT v FROM b WHERE id = 1"),
+        vec![vec![Value::Text("second".into())]]
+    );
+}
+
+#[test]
 fn active_writers_pragma_is_read_only_and_available_in_other_engines() {
     let temp = Temp::new();
     let path = temp.db();

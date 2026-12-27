@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RUSQL Studio</title>
+<style>
+body{font-family:system-ui,sans-serif;margin:0;background:#101418;color:#e6edf3}
+header{padding:12px 18px;background:#161b22;border-bottom:1px solid #30363d;display:flex;gap:12px;align-items:center}
+h1{font-size:16px;margin:0;font-weight:600}
+main{display:grid;grid-template-columns:1fr;gap:12px;padding:14px;max-width:1100px;margin:auto}
+textarea{width:100%;min-height:110px;background:#0d1117;color:#e6edf3;border:1px solid #30363d;border-radius:6px;padding:10px;font-family:ui-monospace,monospace}
+button{background:#238636;color:#fff;border:0;border-radius:6px;padding:8px 14px;cursor:pointer}
+button.secondary{background:#30363d}
+pre{background:#0d1117;border:1px solid #30363d;border-radius:6px;padding:10px;overflow:auto;max-height:55vh}
+.bar{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+#status{font-size:13px;color:#8b949e}
+</style>
+</head>
+<body>
+<header><h1>RUSQL Studio</h1><span id="status">not connected</span></header>
+<main>
+  <div class="bar">
+    <button class="secondary" onclick="call({op:'schema'})">Schema</button>
+    <button onclick="runQuery()">Run query</button>
+    <button class="secondary" onclick="call({op:'explain',sql:sql(),params:[]})">Explain</button>
+    <button class="secondary" onclick="preview()">Preview</button>
+    <button onclick="commitPreview()">Commit preview</button>
+    <button class="secondary" onclick="discardPreview()">Discard</button>
+    <span id="preview"></span>
+  </div>
+  <textarea id="sql">SELECT 1 AS answer;</textarea>
+  <pre id="output">Results appear here.</pre>
+</main>
+<script>
+let previewId = null;
+function sql() { return document.getElementById('sql').value; }
+function render(value) {
+  document.getElementById('output').textContent = JSON.stringify(value, null, 2);
+}
+async function call(request) {
+  const status = document.getElementById('status');
+  try {
+    const response = await fetch('/call', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(request)});
+    const data = await response.json();
+    render(data);
+    status.textContent = data.ok ? 'ok' : 'error';
+    if (request.op === 'preview' && data.ok) {
+      previewId = data.result.preview_id;
+      document.getElementById('preview').textContent = 'preview ' + previewId;
+    }
+    if ((request.op === 'commit' || request.op === 'discard') && data.ok) {
+      previewId = null;
+      document.getElementById('preview').textContent = '';
+    }
+  } catch (error) { status.textContent = String(error); }
+}
+function runQuery() { call({op: 'query', sql: sql(), params: []}); }
+function preview() { call({op: 'preview', sql: sql(), params: []}); }
+function commitPreview() { if (previewId) call({op: 'commit', preview_id: previewId}); }
+function discardPreview() { if (previewId) call({op: 'discard', preview_id: previewId}); }
+</script>
+</body>
+</html>

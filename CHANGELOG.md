@@ -1,6 +1,15 @@
 # Changelog
 
-## Unreleased
+## 1.0.0 - 2026-12-25
+
+- **Upgrade notice.** Back up the database before writing with this release. The reader accepts earlier row, page and journal formats; earlier binaries cannot read newly written packed pages, versioned row/index records (`MVC1`) or row-level delta journal frames (`DPR2`). [Migration procedure](docs/DISK.md#file-compatibility-and-migration).
+- Add `PRAGMA synchronous=FULL|NORMAL|OFF` (FULL default), `PRAGMA wal_checkpoint` and a group-append WAL primitive; document the crash windows in the production guide.
+- Add online `Database::backup`, `backup_incremental`, `verify_backup`, `restore_backup` and CLI `--backup` / `--restore-backup`.
+- Add the `rusql-migrate` standalone tool with dry-run, verification and in-place rollback copies, plus PostgreSQL/MySQL SQL dump import (`v2::disk::dump_import`).
+- Add the official Rust SDK facade (`rusql::sdk`), Python SDK (`sdk/python`), Node.js SDK (`sdk/node`), `rusql-server` TCP/HTTP server doc and browser GUI (`gui/index.html`).
+- Publish the format specification (`docs/FORMAT.md`, `PRAGMA format_version`, committed golden generation fixtures), platform matrix, frozen API/error catalogue, threat model, production guide, CLI completions and man page.
+- Add the large-dataset generator/test, soak workflow, optional DuckDB benchmark driver and AI-assisted schema migration assistant.
+- Add agent API version marker, `schema_context` and `counters` ops; keep the MCP tool annotations.
 
 - **Upgrade notice.** Back up the database before writing with the unreleased code. The reader accepts earlier row, page and journal formats; earlier binaries cannot read newly written packed pages, versioned row/index records (`MVC1`) or row-level delta journal frames (`DPR2`). [Migration procedure](docs/DISK.md#file-compatibility-and-migration).
 - Cut durable write amplification for updates, deletes and per-statement commits: commits record sorted row-level record deltas in variable-size `DPR2` journal frames (falling back to the 44-byte `DPR1` root record for large transactions), shadow-page writes update only changed page regions, and ordinary commits defer the redundant `.pages.root` manifest to checkpoints, clean close and writable opens. The storage verifier detects malformed deltas as `root.delta`; Full durability still syncs pages before the WAL commit decision and recovers committed roots across torn frames and crashes. Existing DPR1 files remain readable; add `tests/disk_delta.rs` and update contract, recovery and manifest-fault coverage.

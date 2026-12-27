@@ -54,12 +54,31 @@ impl Default for ExecutionLimits {
     }
 }
 
+/// Durability policy exposed as `PRAGMA synchronous`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum SyncMode {
+    Off,
+    Normal,
+    #[default]
+    Full,
+}
+impl SyncMode {
+    pub(crate) fn code(self) -> i64 {
+        match self {
+            Self::Off => 0,
+            Self::Normal => 1,
+            Self::Full => 2,
+        }
+    }
+}
+
 /// Connection-local PRAGMA settings threaded through execution.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PragmaSettings {
     pub foreign_keys: bool,
     pub case_sensitive_like: bool,
     pub busy_timeout_ms: u64,
+    pub synchronous: SyncMode,
 }
 
 impl Default for PragmaSettings {
@@ -68,6 +87,7 @@ impl Default for PragmaSettings {
             foreign_keys: true,
             case_sensitive_like: false,
             busy_timeout_ms: 0,
+            synchronous: SyncMode::Full,
         }
     }
 }

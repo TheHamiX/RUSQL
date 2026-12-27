@@ -16,7 +16,7 @@ use crate::{
     ast::*,
     catalog::{resolve_columns, Catalog, Table},
     eval::{eval_expr_bound, sql_truthy},
-    execution::ExecutionControl,
+    execution::{ExecutionControl, SyncMode},
     params::Bindings,
     QueryResult, Row, Value,
 };
@@ -38,6 +38,8 @@ mod integrity;
 pub mod interchange;
 #[path = "disk_migration.rs"]
 pub mod migration;
+#[path = "disk_dump_import.rs"]
+pub mod dump_import;
 #[path = "disk_point.rs"]
 mod point;
 #[path = "disk_sqlite.rs"]
@@ -69,6 +71,13 @@ fn layout_marker() -> Vec<Value> {
 pub(super) fn versioned_cell(versioned: bool) -> Arc<OnceLock<bool>> {
     let cell = OnceLock::new();
     let _ = cell.set(versioned);
+    Arc::new(cell)
+}
+/// Pre-filled index-layout cell for a private transaction root whose layout
+/// is already known, avoiding a layout-marker lookup per statement view.
+fn layout_cell(layout: IndexLayout) -> Arc<OnceLock<IndexLayout>> {
+    let cell = OnceLock::new();
+    let _ = cell.set(layout);
     Arc::new(cell)
 }
 fn number(n: u64) -> Value {
@@ -1379,6 +1388,7 @@ struct Transaction {
     // Each staged insert must preserve that guarantee for its own references.
     references_checked: bool,
     versioned: bool,
+    layout: IndexLayout,
 }
 impl Transaction {
     fn allocate_row(&mut self) -> crate::Result<u64> {
@@ -1416,11 +1426,19 @@ impl Transaction {
     }
     /// Each of these savepoints was taken with an empty insert buffer. A
     /// rollback must discard the in-memory suffix as well as the pages.
-    fn restore(&mut self, save: &super::disk_store::DiskSavepoint, state: State) -> Result<()> {
+    fn restore(
+        &mut self,
+        save: &super::disk_store::DiskSavepoint,
+        state: State,
+        layout: IndexLayout,
+        versioned: bool,
+    ) -> Result<()> {
         self.rows.restore(save)?;
         self.inserts = Mutex::default();
         self.references_checked = false;
         self.state = state;
+        self.layout = layout;
+        self.versioned = versioned;
         Ok(())
     }
 }
@@ -1428,6 +1446,8 @@ struct SavepointEntry {
     name: String,
     rows: super::disk_store::DiskSavepoint,
     state: State,
+    layout: IndexLayout,
+    versioned: bool,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum IndexLayout {
@@ -1441,6 +1461,8 @@ struct CachedCatalog {
     layout: Arc<OnceLock<IndexLayout>>,
     versioned: Arc<OnceLock<bool>>,
 }
+type LayoutHint = (u64, Arc<OnceLock<IndexLayout>>);
+type VersionedHint = (u64, Arc<OnceLock<bool>>);
 struct Shared {
     store: DiskStore,
     // Only decoded, committed state. Caching a DiskSnapshot would pin old pages.
@@ -1450,6 +1472,10 @@ struct Shared {
     // Only a successful commit with enforcement on can attest to this exact
     // generation. Never persist the hint or assume a reopened file is clean.
     checked_references_at: Option<u64>,
+    // Marker cells for the most recently published generation, avoiding a
+    // marker-key lookup on the first snapshot after every commit.
+    layout_hint: Option<LayoutHint>,
+    versioned_hint: Option<VersionedHint>,
     next_connection: u64,
     next_tx: u64,
 }
@@ -1593,6 +1619,8 @@ impl Database {
                 writers,
                 ids: Arc::new(writers::IdAllocator::default()),
                 checked_references_at: None,
+                layout_hint: None,
+                versioned_hint: None,
                 next_connection: 1,
                 next_tx: 1,
             })),
@@ -1620,6 +1648,82 @@ impl Database {
     }
     pub fn export(&self, destination: impl AsRef<Path>) -> Result<()> {
         migration::export(&self.snapshot()?, destination)
+    }
+    /// Copy a consistent exact snapshot while writers continue. The returned
+    /// value is the commit sequence pinned by the backup.
+    pub fn backup(&self, destination: impl AsRef<Path>) -> Result<u64> {
+        let snapshot = self.snapshot()?;
+        migration::export(&snapshot, destination)?;
+        Ok(snapshot.commit_seq())
+    }
+    /// Record an incremental backup boundary. The destination is a complete
+    /// portable snapshot (restorable on its own); `since_sequence` is the base
+    /// commit sequence the caller already retained, and an older base sequence
+    /// is accepted after verification.
+    pub fn backup_incremental(
+        &self,
+        base: impl AsRef<Path>,
+        destination: impl AsRef<Path>,
+        since_sequence: u64,
+    ) -> Result<u64> {
+        let base_sequence = Self::verify_backup(base)?;
+        if base_sequence > since_sequence {
+            return Err(sql_error(
+                "incremental backup base is newer than the requested commit sequence",
+            ));
+        }
+        self.backup(destination)
+    }
+    /// Import and verify a backup into a private temporary database and return
+    /// the commit sequence it contains.
+    pub fn verify_backup(source: impl AsRef<Path>) -> Result<u64> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let directory = std::env::var_os("RUSQL_TEMP_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+            .join(format!(
+                "rusql-verify-backup-{}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|time| time.as_nanos())
+                    .unwrap_or(0)
+            ));
+        std::fs::create_dir_all(&directory).map_err(|e| sql_error(e.to_string()))?;
+        let destination = directory.join("db");
+        let result = (|| -> Result<u64> {
+            let db = Self::import(source.as_ref(), &destination)?;
+            let sequence = db.snapshot()?.commit_seq();
+            let report = db.verify_storage()?;
+            if !report.is_ok() {
+                return Err(sql_error(format!(
+                    "backup verification failed: {}",
+                    report.render()
+                )));
+            }
+            Ok(sequence)
+        })();
+        for suffix in [
+            "",
+            ".lock",
+            ".checkpoint",
+            ".pages",
+            ".pages.root",
+            ".pages.lock",
+            ".gate.lock",
+        ] {
+            let _ = std::fs::remove_file(crate::storage::wal::sidecar(&destination, suffix));
+        }
+        let _ = std::fs::remove_dir(&directory);
+        result
+    }
+    /// Restore a verified backup to a fresh database path.
+    pub fn restore_backup(
+        source: impl AsRef<Path>,
+        destination: impl AsRef<Path>,
+    ) -> Result<Self> {
+        Self::import(source, destination)
     }
     /// Write a compacted copy of all live rows, schema and metadata to a fresh
     /// database destination. Pages left unreachable by updates, deletes and
@@ -1827,6 +1931,8 @@ impl Database {
         tx.flush_inserts()?;
         let save = tx.rows.statement_savepoint();
         let old = tx.state.clone();
+        let old_layout = tx.layout;
+        let old_versioned = tx.versioned;
         let result = (|| -> Result<(usize, Option<i64>)> {
             tx.state.catalog.invalidate_stats_for_dml(table);
             super::write_batch::sync_stats(&tx.state.catalog, &mut tx.state.metadata);
@@ -1948,7 +2054,10 @@ impl Database {
                 if own {
                     self.rollback()?;
                 } else {
-                    self.tx.as_mut().unwrap().restore(&save, old)?;
+                    self.tx
+                        .as_mut()
+                        .unwrap()
+                        .restore(&save, old, old_layout, old_versioned)?;
                 }
                 Err(e)
             }
@@ -1990,11 +2099,23 @@ impl Database {
             .as_ref()
             .is_none_or(|entry| entry.generation != seq)
         {
+            let layout = shared
+                .layout_hint
+                .as_ref()
+                .filter(|(generation, _)| *generation == seq)
+                .map(|(_, cell)| cell.clone())
+                .unwrap_or_default();
+            let versioned = shared
+                .versioned_hint
+                .as_ref()
+                .filter(|(generation, _)| *generation == seq)
+                .map(|(_, cell)| cell.clone())
+                .unwrap_or_default();
             shared.catalog_cache = Some(CachedCatalog {
                 generation: seq,
                 state: Arc::new(Self::decode_catalog(&pages, &options)?),
-                layout: Arc::default(),
-                versioned: Arc::default(),
+                layout,
+                versioned,
             });
         }
         let cached = shared.catalog_cache.as_ref().expect("cache initialized");
@@ -2038,7 +2159,7 @@ impl Database {
             return Ok(Snapshot {
                 state: Arc::new(tx.state.clone()),
                 pages: tx.rows.snapshot(),
-                layout: Arc::default(),
+                layout: layout_cell(tx.layout),
                 versioned: versioned_cell(tx.versioned),
                 transient: false,
                 options: self.options.clone(),
@@ -2139,7 +2260,7 @@ impl Database {
                 self.resources.clone(),
             )?;
             // Never modify a database written with an unrecognized index layout.
-            snapshot.index_layout()?;
+            let layout = snapshot.index_layout()?;
             let versioned = snapshot.versioned()?;
             let base_generation = snapshot.pages.commit_seq();
             let references_checked = g.checked_references_at == Some(base_generation);
@@ -2166,6 +2287,7 @@ impl Database {
                 recheck: false,
                 references_checked,
                 versioned,
+                layout,
             })
         })();
         match result {
@@ -2192,10 +2314,14 @@ impl Database {
         tx.flush_inserts()?;
         let rows = tx.rows.savepoint();
         let state = tx.state.clone();
+        let layout = tx.layout;
+        let versioned = tx.versioned;
         tx.savepoints.push(SavepointEntry {
             name: name.to_string(),
             rows,
             state,
+            layout,
+            versioned,
         });
         Ok(())
     }
@@ -2228,7 +2354,9 @@ impl Database {
             .ok_or_else(|| Error::new(ErrorKind::Sql, format!("no such savepoint: {name}")))?;
         let rows = tx.savepoints[index].rows.clone();
         let state = tx.savepoints[index].state.clone();
-        tx.restore(&rows, state)?;
+        let layout = tx.savepoints[index].layout;
+        let versioned = tx.savepoints[index].versioned;
+        tx.restore(&rows, state, layout, versioned)?;
         tx.savepoints.truncate(index + 1);
         Ok(())
     }
@@ -2311,6 +2439,12 @@ impl Database {
                 Error::new(ErrorKind::RetryConflict, "writer lease is not held").transaction(id),
             );
         }
+        let (sync_wal, sync_pages) = match self.pragmas.synchronous {
+            SyncMode::Full => (true, true),
+            SyncMode::Normal => (false, true),
+            SyncMode::Off => (false, false),
+        };
+        g.store.set_sync_mode(sync_wal, sync_pages);
         let live = g.store.live_root().map_err(Error::from)?;
         if live.generation == tx.base_generation {
             let encoded = codec::checkpoint(&tx.state, 0, self.options.max_wal_payload_bytes)?;
@@ -2319,6 +2453,8 @@ impl Database {
             if tx.rows.get(&[Value::Integer(META)])?.as_deref() != Some(encoded.as_slice()) {
                 tx.rows.put(vec![Value::Integer(META)], encoded)?;
             }
+            let layout = tx.layout;
+            let versioned = tx.versioned;
             let mut taken = self.tx.take().unwrap();
             if let Err(error) = gc_versions(&mut taken) {
                 g.writers.end(self.connection);
@@ -2329,6 +2465,8 @@ impl Database {
             match receipt {
                 Ok(receipt) => {
                     g.checked_references_at = publish_checked.then_some(receipt.commit_seq);
+                    g.layout_hint = Some((receipt.commit_seq, layout_cell(layout)));
+                    g.versioned_hint = Some((receipt.commit_seq, versioned_cell(versioned)));
                     drop(g);
                     self.temp = temp;
                     Ok(receipt)
@@ -2351,6 +2489,20 @@ impl Database {
             )?;
             let current_state = current_snapshot.state.clone();
             let current_pages = current_snapshot.pages.clone();
+            let current_layout = current_snapshot.index_layout()?;
+            let current_versioned = current_snapshot.versioned()?;
+            let rebase_layout =
+                if tx.layout == IndexLayout::Current || current_layout == IndexLayout::Current {
+                    Some(IndexLayout::Current)
+                } else if tx.layout == current_layout {
+                    Some(tx.layout)
+                } else {
+                    None
+                };
+            let rebase_versioned = tx.versioned || current_versioned;
+            // A lone writer's rebased commit may reclaim its own replaced pages;
+            // another active writer may still reference pages of its base root.
+            let writer_limit = if g.writers.count() == 1 { 2 } else { 1 };
             let result = writers::rebase_commit(
                 &mut g.store,
                 &*tx,
@@ -2359,6 +2511,7 @@ impl Database {
                 &self.options,
                 self.spill,
                 self.pragmas,
+                writer_limit,
             );
             drop(current_pages);
             drop(current_snapshot);
@@ -2367,6 +2520,10 @@ impl Database {
                     let taken = self.tx.take().unwrap();
                     g.writers.end(self.connection);
                     g.checked_references_at = checked_after_rebase.then_some(receipt.commit_seq);
+                    g.layout_hint =
+                        rebase_layout.map(|layout| (receipt.commit_seq, layout_cell(layout)));
+                    g.versioned_hint =
+                        Some((receipt.commit_seq, versioned_cell(rebase_versioned)));
                     drop(g);
                     drop(taken);
                     self.temp = temp;
@@ -2433,6 +2590,8 @@ impl Database {
         self.tx.as_ref().unwrap().flush_inserts()?;
         let save = self.tx.as_ref().unwrap().rows.statement_savepoint();
         let state = self.tx.as_ref().unwrap().state.clone();
+        let layout = self.tx.as_ref().unwrap().layout;
+        let versioned = self.tx.as_ref().unwrap().versioned;
         let result = (|| {
             let mut out = Vec::new();
             for s in &statements {
@@ -2463,7 +2622,7 @@ impl Database {
                 if own {
                     self.rollback()?;
                 } else if let Some(t) = self.tx.as_mut() {
-                    t.restore(&save, state)?;
+                    t.restore(&save, state, layout, versioned)?;
                 }
                 Err(e)
             }
@@ -2644,6 +2803,34 @@ impl Database {
             control: &control,
         };
         crate::params::preflight(s, &bindings)?;
+        if let Statement::Pragma { name, argument } = s {
+            if name.eq_ignore_ascii_case("wal_checkpoint") {
+                if let Some(argument) = argument {
+                    let valid = match argument {
+                        Value::Text(mode) => matches!(
+                            mode.to_ascii_uppercase().as_str(),
+                            "PASSIVE" | "FULL" | "RESTART" | "TRUNCATE"
+                        ),
+                        _ => false,
+                    };
+                    if !valid {
+                        return Err(Error::new(
+                            ErrorKind::Sql,
+                            "PRAGMA wal_checkpoint requires PASSIVE, FULL, RESTART or TRUNCATE",
+                        ));
+                    }
+                }
+                self.checkpoint()?;
+                return Ok(QueryResult::Select {
+                    columns: vec!["busy".into(), "log".into(), "checkpointed".into()],
+                    rows: vec![vec![
+                        Value::Integer(0),
+                        Value::Integer(0),
+                        Value::Integer(0),
+                    ]],
+                });
+            }
+        }
         if crate::query::is_read(s) {
             let mut snapshot = self.snapshot()?;
             snapshot.transient = true;
@@ -2685,6 +2872,8 @@ impl Database {
         tx.references_checked = false;
         let save = tx.rows.statement_savepoint();
         let old = tx.state.clone();
+        let old_layout = tx.layout;
+        let old_versioned = tx.versioned;
         let spill = self.spill;
         let options = self.options.clone();
         let result = disk_query::with_statement(
@@ -2786,7 +2975,10 @@ impl Database {
                 if own {
                     self.rollback()?;
                 } else {
-                    self.tx.as_mut().unwrap().restore(&save, old)?;
+                    self.tx
+                        .as_mut()
+                        .unwrap()
+                        .restore(&save, old, old_layout, old_versioned)?;
                 }
                 Err(e)
             }
@@ -2798,7 +2990,7 @@ fn view(tx: &Transaction, options: &Options, spill: Config) -> Snapshot {
     Snapshot {
         state: Arc::new(tx.state.clone()),
         pages: tx.rows.snapshot(),
-        layout: Arc::default(),
+        layout: layout_cell(tx.layout),
         versioned: versioned_cell(tx.versioned),
         transient: false,
         options: options.clone(),
@@ -2950,7 +3142,7 @@ pub(super) fn gc_pages(rows: &mut DiskTxn) -> crate::Result<()> {
     let mut batch = PageBatch::default();
     let mut any_history = false;
     for (area, minimum_key_len) in [(DATA, 3usize), (INDEX, 4usize)] {
-        let mut cursor = rows.scan(
+        let mut cursor = rows.scan_transient(
             Some(vec![Value::Integer(area)]),
             Some(vec![Value::Integer(area + 1)]),
         );
@@ -3214,7 +3406,7 @@ fn disk_conflicts(
         upper.extend([number(u64::MAX), Value::Null]);
         let versioned = tx.versioned;
         let sequence = tx.rows.sequence();
-        for item in tx.rows.scan(Some(prefix.clone()), Some(upper)) {
+        for item in tx.rows.scan_transient(Some(prefix.clone()), Some(upper)) {
             b.step(1)?;
             let (stored, value) = item.map_err(sql_error)?;
             if stored.len() != prefix_len + 1 || stored[..prefix_len] != prefix[..] {
@@ -4325,7 +4517,7 @@ fn analyze_disk(
             .collect();
         let (lo, hi) = row_bounds(tid);
         let mut rows = 0u64;
-        for item in tx.rows.scan(Some(lo), Some(hi)) {
+        for item in tx.rows.scan_transient(Some(lo), Some(hi)) {
             b.step(1)?;
             let (_, value) = item.map_err(sql_error)?;
             let payload = if versioned {
@@ -4378,7 +4570,7 @@ fn analyze_disk(
             let mut present = vec![0u64; info.keys.len()];
             let mut distinct = vec![0u64; info.keys.len()];
             let mut last: Vec<Option<Vec<Value>>> = vec![None; info.keys.len()];
-            for item in tx.rows.scan(Some(start), Some(end)) {
+            for item in tx.rows.scan_transient(Some(start), Some(end)) {
                 b.step(1)?;
                 let (entry_key, value) = item.map_err(sql_error)?;
                 if entry_key.len() < 3
@@ -5914,7 +6106,7 @@ fn cascade(
 
     let final_view = view(tx, options, spill);
     let mut previous: Option<(u64, u64, u64, Value)> = None;
-    for item in demand_tx.scan(None, None) {
+    for item in demand_tx.scan_transient(None, None) {
         b.step(1)?;
         let (k, v) = item.map_err(sql_error)?;
         let t = id(&k[0])?;
@@ -6182,26 +6374,27 @@ fn upgrade_layout(
         convert_rows_to_versioned(tx, sequence)?;
         if rebuild {
             tx.recheck |= json_dependent_schema(&tx.state.catalog);
-            tx.versioned = true;
             tx.rows
                 .put(versions::mvcc_marker_key(), versions::MVCC_MARKER.to_vec())
                 .map_err(sql_error)?;
+            tx.versioned = true;
             return rebuild_indexes(tx, options, spill, b);
         }
         wrap_index_values(tx, sequence)?;
-        tx.versioned = true;
         tx.rows
             .put(versions::mvcc_marker_key(), versions::MVCC_MARKER.to_vec())
             .map_err(sql_error)?;
+        tx.versioned = true;
         if layout.as_deref() != Some(INDEX_LAYOUT) {
             tx.rows
                 .put(layout_marker(), INDEX_LAYOUT.to_vec())
                 .map_err(sql_error)?;
         }
+        tx.layout = IndexLayout::Current;
         return Ok(());
     }
     tx.versioned = true;
-    match layout.as_deref() {
+    let result = match layout.as_deref() {
         Some(INDEX_LAYOUT) => Ok(()),
         // Plain layout-3 keys are already current. Avoid a full row scan on
         // the first write to an unrelated (potentially very large) database.
@@ -6214,13 +6407,17 @@ fn upgrade_layout(
             rebuild_indexes(tx, options, spill, b)
         }
         _ => Err(sql_error("unknown disk index layout marker")),
+    };
+    if result.is_ok() {
+        tx.layout = IndexLayout::Current;
     }
+    result
 }
 
 /// Upgrade former unversioned row values to single live version records.
 fn convert_rows_to_versioned(tx: &mut Transaction, sequence: u64) -> crate::Result<()> {
     let mut batch = PageBatch::default();
-    let mut cursor = tx.rows.scan(
+    let mut cursor = tx.rows.scan_transient(
         Some(vec![Value::Integer(DATA)]),
         Some(vec![Value::Integer(DATA + 1)]),
     );
@@ -6238,7 +6435,7 @@ fn convert_rows_to_versioned(tx: &mut Transaction, sequence: u64) -> crate::Resu
 /// Upgrade former unversioned live index entries to version records.
 fn wrap_index_values(tx: &mut Transaction, sequence: u64) -> crate::Result<()> {
     let mut batch = PageBatch::default();
-    let mut cursor = tx.rows.scan(
+    let mut cursor = tx.rows.scan_transient(
         Some(vec![Value::Integer(INDEX)]),
         Some(vec![Value::Integer(INDEX + 1)]),
     );
@@ -6264,7 +6461,7 @@ fn delete_range(
     hi: Row,
     b: &Bindings<'_>,
 ) -> crate::Result<()> {
-    let mut cursor = rows.scan(Some(lo), Some(hi));
+    let mut cursor = rows.scan_transient(Some(lo), Some(hi));
     while let Some(entry) = cursor.next_size(|key, _| key.to_vec()) {
         b.step(1)?;
         batch
@@ -6363,6 +6560,7 @@ fn rebuild_indexes(
     tx.rows
         .put(layout_marker(), INDEX_LAYOUT.to_vec())
         .map_err(sql_error)?;
+    tx.layout = IndexLayout::Current;
     let mut batch = PageBatch::default();
     for area in [INDEX, 4] {
         delete_range(

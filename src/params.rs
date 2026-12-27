@@ -265,6 +265,13 @@ impl<'a> Bindings<'a> {
             control.set_pragmas(settings);
         }
     }
+    pub(crate) fn set_synchronous(&self, value: crate::execution::SyncMode) {
+        if let Some(control) = self.control() {
+            let mut settings = control.pragmas();
+            settings.synchronous = value;
+            control.set_pragmas(settings);
+        }
+    }
 }
 pub(crate) fn preflight_expr(expr: &Expr, bindings: &Bindings<'_>) -> Result<()> {
     preflight_nodes(vec![(Node::Expr(expr), 1)], bindings)

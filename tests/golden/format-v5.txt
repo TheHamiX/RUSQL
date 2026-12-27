@@ -1,0 +1,6 @@
+generation=5
+journal=RUSQLW2
+payload=DPR1,DPR2
+page=RUSQLPG2
+manifest=RUSQLP2
+records=MVC1

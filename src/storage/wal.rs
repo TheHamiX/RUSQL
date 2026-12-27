@@ -145,8 +145,9 @@ impl OpenMode {
             loop {
                 match lock.try_lock_shared() {
                     Ok(()) => break,
-                    Err(e) if started.elapsed() < std::time::Duration::from_millis(50) => {
-                        let _ = e;
+                    Err(std::fs::TryLockError::WouldBlock)
+                        if started.elapsed() < std::time::Duration::from_millis(50) =>
+                    {
                         std::thread::sleep(std::time::Duration::from_millis(1));
                     }
                     Err(e) => {
@@ -253,6 +254,7 @@ pub struct DurableLog {
     recovery_bytes: usize,
     max_payload: usize,
     poisoned: bool,
+    sync_commits: bool,
     observer: Option<Observer>,
 }
 impl fmt::Debug for DurableLog {
@@ -550,6 +552,7 @@ impl DurableLog {
                         recovery_bytes,
                         max_payload: max_payload_bytes,
                         poisoned: false,
+                        sync_commits: true,
                         observer,
                     },
                     recovery,
@@ -579,6 +582,10 @@ impl DurableLog {
     }
     pub fn set_observer(&mut self, observer: Option<Observer>) {
         self.observer = observer;
+    }
+    /// Whether `append` syncs the journal before acknowledging a commit.
+    pub(crate) fn set_sync_commits(&mut self, sync: bool) {
+        self.sync_commits = sync;
     }
     pub fn last_commit_seq(&self) -> u64 {
         self.seq
@@ -665,9 +672,11 @@ impl DurableLog {
                 &tail,
             )?;
             self.observe(WalBarrier::AfterMarker)?;
-            self.observe(WalBarrier::BeforeSync)?;
-            self.backend.sync_all()?;
-            self.observe(WalBarrier::AfterSync)?;
+            if self.sync_commits {
+                self.observe(WalBarrier::BeforeSync)?;
+                self.backend.sync_all()?;
+                self.observe(WalBarrier::AfterSync)?;
+            }
             Ok(())
         })();
         result.map_err(|e| StorageError::new(StorageErrorKind::OutcomeUnknown, e.to_string()))?;
@@ -680,6 +689,118 @@ impl DurableLog {
             commit_seq: seq,
             durable_lsn: self.durable_lsn,
         })
+    }
+    /// Append several transaction payloads in order and issue at most one
+    /// journal sync, letting concurrent writers share a commit durability point.
+    pub fn append_group(
+        &mut self,
+        records: &[(u64, &[u8])],
+    ) -> StorageResult<Vec<CommitReceipt>> {
+        if self.poisoned {
+            return Err(StorageError::new(
+                StorageErrorKind::OutcomeUnknown,
+                "connection requires reopen/recovery",
+            ));
+        }
+        if records.is_empty() {
+            return Ok(Vec::new());
+        }
+        let limit = self
+            .max_payload
+            .saturating_mul(64)
+            .clamp(1024 * 1024, 256 * 1024 * 1024);
+        let mut frames = Vec::with_capacity(records.len());
+        let mut seq = self.seq;
+        let mut lsn = self.durable_lsn;
+        let mut recovery_bytes = self.recovery_bytes;
+        for (tx_id, payload) in records {
+            if payload.len() > self.max_payload {
+                return Err(StorageError::new(
+                    StorageErrorKind::Limit,
+                    "transaction exceeds WAL payload limit",
+                ));
+            }
+            let add = FRAME + TRAILER + payload.len();
+            let next_bytes = recovery_bytes.checked_add(add).ok_or_else(|| {
+                StorageError::new(StorageErrorKind::Limit, "recovery size overflow")
+            })?;
+            if next_bytes > limit {
+                return Err(StorageError::new(
+                    StorageErrorKind::Limit,
+                    "checkpoint required before accepting more WAL data",
+                ));
+            }
+            seq = seq.checked_add(1).ok_or_else(|| {
+                StorageError::new(StorageErrorKind::NotCommitted, "commit sequence exhausted")
+            })?;
+            let next_lsn = lsn.checked_add(add as u64).ok_or_else(|| {
+                StorageError::new(StorageErrorKind::NotCommitted, "LSN exhausted")
+            })?;
+            frames.push((*tx_id, *payload, seq, next_lsn));
+            lsn = next_lsn;
+            recovery_bytes = next_bytes;
+        }
+        let _gate = match &self.gate {
+            Some(gate) => Some(lock_gate(gate, false)?),
+            None => None,
+        };
+        let observer = self.observer.clone();
+        let observe = |barrier: WalBarrier| -> io::Result<()> {
+            if let Some(callback) = &observer {
+                callback(barrier)?;
+            }
+            Ok(())
+        };
+        let position = self.file.metadata()?.len();
+        self.poisoned = true;
+        let mut receipts = Vec::with_capacity(frames.len());
+        let result = (|| -> io::Result<()> {
+            let mut offset = position;
+            for &(tx_id, payload, commit_seq, next_lsn) in &frames {
+                let mut h = [0u8; FRAME];
+                h[..4].copy_from_slice(b"TXN2");
+                h[4..8].copy_from_slice(&1u32.to_le_bytes());
+                h[8..16].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+                h[16..24].copy_from_slice(&tx_id.to_le_bytes());
+                h[24..32].copy_from_slice(&commit_seq.to_le_bytes());
+                let crc = checksum(&h[..32]);
+                h[32..36].copy_from_slice(&crc.to_le_bytes());
+                let mut tail = [0u8; TRAILER];
+                tail[..4].copy_from_slice(b"CMIT");
+                tail[4..12].copy_from_slice(&tx_id.to_le_bytes());
+                tail[12..20].copy_from_slice(&commit_seq.to_le_bytes());
+                tail[20..24].copy_from_slice(&checksum_parts(&[&h, payload]).to_le_bytes());
+                observe(WalBarrier::BeforeWrite)?;
+                write_all_at(self.backend.as_mut(), offset, &h)?;
+                observe(WalBarrier::AfterHeader)?;
+                write_all_at(self.backend.as_mut(), offset + FRAME as u64, payload)?;
+                observe(WalBarrier::AfterPayload)?;
+                write_all_at(
+                    self.backend.as_mut(),
+                    offset + FRAME as u64 + payload.len() as u64,
+                    &tail,
+                )?;
+                observe(WalBarrier::AfterMarker)?;
+                offset += (FRAME + TRAILER + payload.len()) as u64;
+                receipts.push(CommitReceipt {
+                    tx_id,
+                    commit_seq,
+                    durable_lsn: next_lsn,
+                });
+            }
+            if self.sync_commits {
+                observe(WalBarrier::BeforeSync)?;
+                self.backend.sync_all()?;
+                observe(WalBarrier::AfterSync)?;
+            }
+            Ok(())
+        })();
+        result.map_err(|e| StorageError::new(StorageErrorKind::OutcomeUnknown, e.to_string()))?;
+        self.seq = seq;
+        self.durable_lsn = lsn;
+        self.recovery_bytes = recovery_bytes;
+        self.poisoned = false;
+        Ok(receipts)
     }
     pub fn checkpoint(&mut self, payload: &[u8]) -> StorageResult<()> {
         if self.poisoned {

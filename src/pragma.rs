@@ -13,7 +13,7 @@ pub(crate) const USER_VERSION_KEY: &str = "pragma:user_version";
 pub(crate) fn is_session_setter(name: &str) -> bool {
     matches!(
         name,
-        "foreign_keys" | "case_sensitive_like" | "busy_timeout" | "journal_mode"
+        "foreign_keys" | "case_sensitive_like" | "busy_timeout" | "journal_mode" | "synchronous"
     )
 }
 
@@ -96,6 +96,27 @@ fn journal_mode_value(value: &Value) -> Result<&'static str> {
     }
 }
 
+fn synchronous_value(value: &Value) -> Result<crate::execution::SyncMode> {
+    use crate::execution::SyncMode;
+    match value {
+        Value::Null => Ok(SyncMode::Full),
+        Value::Integer(0) => Ok(SyncMode::Off),
+        Value::Integer(1) => Ok(SyncMode::Normal),
+        Value::Integer(2) => Ok(SyncMode::Full),
+        Value::Text(text) => match text.to_ascii_lowercase().as_str() {
+            "0" | "off" => Ok(SyncMode::Off),
+            "1" | "normal" => Ok(SyncMode::Normal),
+            "2" | "full" => Ok(SyncMode::Full),
+            _ => Err(Error::new(
+                "PRAGMA synchronous requires FULL, NORMAL or OFF",
+            )),
+        },
+        _ => Err(Error::new(
+            "PRAGMA synchronous requires FULL, NORMAL or OFF",
+        )),
+    }
+}
+
 /// Validate and apply a connection-local PRAGMA setter.
 pub(crate) fn set_session(
     name: &str,
@@ -122,6 +143,13 @@ pub(crate) fn set_session(
             journal_mode_value(value)?;
             Ok(journal_select())
         }
+        "synchronous" => {
+            settings.synchronous = synchronous_value(value)?;
+            Ok(QueryResult::Select {
+                columns: vec!["synchronous".into()],
+                rows: vec![vec![Value::Integer(settings.synchronous.code())]],
+            })
+        }
         _ => Err(Error::new(format!("unsupported pragma: {name}"))),
     }
 }
@@ -140,6 +168,7 @@ pub(crate) fn set(
         bindings.set_foreign_keys(settings.foreign_keys);
         bindings.set_case_sensitive_like(settings.case_sensitive_like);
         bindings.set_busy_timeout_ms(settings.busy_timeout_ms);
+        bindings.set_synchronous(settings.synchronous);
         return Ok(result);
     }
     if name == "user_version" {
@@ -286,6 +315,9 @@ pub(crate) fn schema(name: &str, arg: Option<&Value>) -> Result<Vec<String>> {
             &["encoding"]
         }
         "journal_mode" => &["journal_mode"],
+        "synchronous" => &["synchronous"],
+        "format_version" => &["format_version"],
+        "wal_checkpoint" => &["busy", "log", "checkpointed"],
         "oldest_pinned_commit_seq" => {
             no_argument(name, arg)?;
             &["oldest_pinned_commit_seq"]
@@ -326,6 +358,7 @@ pub(crate) fn rows(
                 settings.busy_timeout_ms.min(i64::MAX as u64) as i64,
             )]],
             "journal_mode" => vec![vec![Value::Text("wal".into())]],
+            "synchronous" => vec![vec![Value::Integer(settings.synchronous.code())]],
             _ => Vec::new(),
         };
         return Ok((columns, rows));
@@ -513,6 +546,13 @@ pub(crate) fn rows(
         ]],
         "encoding" => vec![vec![Value::Text("UTF-8".into())]],
         "journal_mode" => vec![vec![Value::Text("wal".into())]],
+        "synchronous" => vec![vec![Value::Integer(settings.synchronous.code())]],
+        "format_version" => vec![vec![Value::Integer(i64::from(crate::FORMAT_VERSION))]],
+        "wal_checkpoint" => vec![vec![
+            Value::Integer(0),
+            Value::Integer(0),
+            Value::Integer(0),
+        ]],
         name if is_oldest_pinned_commit_seq(name) => vec![vec![Value::Null]],
         "active_writers" => vec![vec![Value::Integer(0)]],
         "resource_stats" => {

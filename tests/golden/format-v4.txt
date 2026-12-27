@@ -1,0 +1,6 @@
+generation=4
+journal=RUSQLW2
+payload=DPR1
+page=RUSQLPG2
+manifest=RUSQLP2
+records=unversioned

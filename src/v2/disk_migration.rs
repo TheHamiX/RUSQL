@@ -814,7 +814,7 @@ fn logical<R: Read>(
     if index > 0 {
         let low = vec![Value::Integer(9), number(epoch)];
         let high = vec![Value::Integer(9), number(epoch), Value::Blob(vec![255; 9])];
-        for item in tx.rows.scan(Some(low), Some(high)) {
+        for item in tx.rows.scan_transient(Some(low), Some(high)) {
             let (k, _) = item?;
             batch.set(&mut tx.rows, k, None)?;
         }
@@ -1078,6 +1078,8 @@ fn migrate_with_hook(
             writers,
             ids: Arc::new(super::writers::IdAllocator::default()),
             checked_references_at: None,
+            layout_hint: None,
+            versioned_hint: None,
             next_connection: 1,
             next_tx: 1,
         })),

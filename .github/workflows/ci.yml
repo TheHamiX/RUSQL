@@ -34,13 +34,13 @@ jobs:
       - run: cargo test --doc
       - run: cargo test --release --all-targets
       - if: runner.os == 'Linux'
-        name: Check interactive input and compare disk queries with SQLite
+        name: Check interactive input and agent drivers
         run: |
-          cargo build --bin rusql --example reviewed_agent
+          cargo build --bin rusql --bin rusql-memory --bin rusql-migrate --bin rusql-server --example reviewed_agent
           python3 -B tests/agent_protocol.py
           python3 -B tests/agent_review.py
           python3 -B tests/interactive_shell.py
-          python3 -B tests/sqlite_parity.py
+          python3 -B sdk/python/tests/test_smoke.py
       - run: cargo run --example prepared
       - if: runner.os != 'Windows'
         run: cargo run --example bench_scale -- 4096 512 256 8
@@ -52,6 +52,27 @@ jobs:
         run: cargo run --example disk -- ci-example.db
       - if: runner.os != 'Windows'
         run: cargo run --example v2
+  core-no-python:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Core suites without Python or libsqlite3
+        run: |
+          cargo test --lib --test sql --test disk_store --test disk_query \
+            --test disk_read_only --test disk_mvcc --test disk_writers \
+            --test pager --test wal_recovery --test storage_contract
+
+  sqlite-parity:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: SQLite import and parity comparison (optional)
+        run: |
+          cargo build --bin rusql
+          python3 -B tests/sqlite_parity.py
+
   optional:
     runs-on: ubuntu-latest
     strategy:

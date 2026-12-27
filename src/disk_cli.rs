@@ -32,6 +32,8 @@ struct Args {
     import: Option<String>,
     export: Option<String>,
     vacuum: Option<String>,
+    backup: Option<String>,
+    restore_backup: Option<String>,
     headers: Option<bool>,
     mode: Option<String>,
     separator: Option<String>,
@@ -70,6 +72,8 @@ Use a terminal for interactive SQL or pipe a script to stdin.
 --import SOURCE migrates to a fresh DATABASE (RUSQL formats or SQLite 3
 files); --export DEST writes an exact portable snapshot; --vacuum DEST
 writes a compacted fresh database with dead pages removed.
+--backup DEST copies a consistent snapshot while writers continue;
+--restore-backup SOURCE restores a backup into a fresh DATABASE.
 --verify-storage walks the journal, checkpoint, page file, root manifest
 and free list without repairing anything and names every violated
 invariant; it exits nonzero when any invariant is violated.
@@ -79,7 +83,8 @@ any invariant is violated.
 Output flags: -header | -noheader, -list | -tabs | -csv, -separator S,
 -nullvalue TEXT, -cmd COMMAND (run before input).
 PRAGMA setters: foreign_keys=ON|OFF, case_sensitive_like=ON|OFF,
-busy_timeout=MS, user_version=N, journal_mode=WAL.
+busy_timeout=MS, user_version=N, journal_mode=WAL,
+synchronous=FULL|NORMAL|OFF.
 Scripts accept sqlite3-style dot commands: .tables .schema .indexes
 .databases .mode .headers .footer .separator .nullvalue .read .import
 .dump .quit .help.
@@ -189,7 +194,7 @@ pub fn run() -> Result<(), String> {
                 println!("rusql {}", env!("CARGO_PKG_VERSION"));
                 return Ok(());
             }
-            "--import" | "--export" | "--vacuum" if !positional => {
+            "--import" | "--export" | "--vacuum" | "--backup" | "--restore-backup" if !positional => {
                 let value = words
                     .next()
                     .ok_or_else(|| format!("{word} requires a path"))?;
@@ -197,8 +202,12 @@ pub fn run() -> Result<(), String> {
                     &mut args.import
                 } else if word == "--export" {
                     &mut args.export
-                } else {
+                } else if word == "--vacuum" {
                     &mut args.vacuum
+                } else if word == "--backup" {
+                    &mut args.backup
+                } else {
+                    &mut args.restore_backup
                 };
                 if slot.replace(value).is_some() {
                     return Err(format!("{word} specified twice"));
@@ -351,12 +360,36 @@ pub fn run() -> Result<(), String> {
         options.pager_options.cache_pages = pages;
     }
     let max_sql = options.limits.max_sql_bytes;
-    let mut db = if let Some(source) = &args.import {
+    let mut db = if let Some(source) = &args.restore_backup {
+        if args.import.is_some() {
+            return Err("choose either --import or --restore-backup".into());
+        }
+        Database::restore_backup(source, &path)
+    } else if let Some(source) = &args.import {
         rusql::v2::disk::migration::migrate(source, &path, options)
     } else {
         Database::open_with_options(&path, options)
     }
     .map_err(|e| e.to_string())?;
+    if let Some(destination) = &args.backup {
+        if args.input.is_some()
+            || args.import.is_some()
+            || args.restore_backup.is_some()
+            || args.export.is_some()
+            || args.vacuum.is_some()
+            || args.checkpoint
+            || args.atomic
+            || !args.commands.is_empty()
+        {
+            return Err(
+                "--backup cannot be combined with SQL, import, restore, export, vacuum or --atomic"
+                    .into(),
+            );
+        }
+        let sequence = db.backup(destination).map_err(|e| e.to_string())?;
+        println!("backup commit_seq={sequence}");
+        return Ok(());
+    }
     if let Some(bytes) = args.sort_bytes {
         db.set_spill_config(Config {
             run_bytes: bytes,
@@ -409,6 +442,7 @@ pub fn run() -> Result<(), String> {
         }
         None if args.checkpoint
             || args.import.is_some()
+            || args.restore_backup.is_some()
             || args.export.is_some()
             || args.vacuum.is_some() =>
         {

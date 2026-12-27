@@ -154,7 +154,7 @@ impl Transaction {
                     }
                     let mut end = prefix.clone();
                     end.extend([number(u64::MAX), Value::Null]);
-                    for item in self.rows.scan(Some(prefix), Some(end)) {
+                    for item in self.rows.scan_transient(Some(prefix), Some(end)) {
                         let (_stored, value) = item.map_err(sql_error)?;
                         if versions::index_live(&value, true, versioning.seq)? {
                             return Ok(Some(true));

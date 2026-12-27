@@ -44,6 +44,7 @@ impl Session {
             return Err(Failure::new("not_found", "unknown table or view"));
         }
         let mut schema = object([
+            ("api_version", string(super::API_VERSION)),
             ("access", string(self.policy.access.label())),
             ("allow_schema", Json::Bool(self.policy.allow_schema)),
             ("write_tables", Json::Array(write_tables)),
@@ -76,6 +77,79 @@ impl Session {
         }
         Ok(schema)
     }
+
+    /// Compact schema context for prompt construction: DDL, per-table row
+    /// counts, bounded samples and index summaries within the result budget.
+    pub(super) fn schema_context(&self, snapshot: &Snapshot, args: Fields<'_>) -> Reply<Json> {
+        only(
+            args,
+            &["table", "max_rows", "commit_seq", "preview_id"],
+        )?;
+        let name = get(args, "table")
+            .map(|_| text(args, "table"))
+            .transpose()?;
+        let sample_rows = positive(args, "max_rows", 10)?;
+        let catalog = snapshot.catalog();
+        let include = |key: &str| name.is_none_or(|n| n.eq_ignore_ascii_case(key));
+        let budget = self.policy.max_result_bytes;
+        let mut ddl = Vec::new();
+        snapshot
+            .schema_sql(&mut ddl)
+            .map_err(Failure::from)?;
+        let ddl_text = String::from_utf8_lossy(&ddl).into_owned();
+        let ddl: String = ddl_text.chars().take(budget / 4).collect();
+        let mut tables = Vec::new();
+        for table in catalog.tables.values().filter(|t| include(&t.name)) {
+            let quoted = table.name.replace('"', "\"\"");
+            let count = snapshot
+                .query_params(&format!("SELECT COUNT(*) FROM \"{quoted}\""), &[])
+                .map_err(Failure::from)?
+                .next()
+                .transpose()
+                .map_err(Failure::from)?
+                .and_then(|row| row.into_iter().next())
+                .unwrap_or(Value::Null);
+            let count = sql_json_value(count)?;
+            let mut samples = Vec::new();
+            if let Ok(cursor) = snapshot.query_params(
+                &format!("SELECT * FROM \"{quoted}\" LIMIT ?"),
+                &[Value::Integer(sample_rows as i64)],
+            ) {
+                for row in cursor.take(sample_rows.min(4)) {
+                    let row = row.map_err(Failure::from)?;
+                    samples.push(Json::Array(
+                        row.iter().map(json_value).collect::<Reply<_>>()?,
+                    ));
+                }
+            }
+            let indexes = table
+                .indexes
+                .values()
+                .map(|index| {
+                    object([
+                        ("name", string(&index.name)),
+                        ("unique", Json::Bool(index.unique)),
+                        ("keys", number(index.keys.len())),
+                    ])
+                })
+                .collect::<Vec<_>>();
+            tables.push(object([
+                ("name", string(&table.name)),
+                ("row_count", count),
+                ("samples", Json::Array(samples)),
+                ("indexes", Json::Array(indexes)),
+            ]));
+        }
+        Ok(object([
+            ("api_version", string(super::API_VERSION)),
+            ("commit_seq", string(snapshot.commit_seq().to_string())),
+            ("ddl", string(ddl)),
+            ("tables", Json::Array(tables)),
+        ]))
+    }
+}
+fn sql_json_value(value: Value) -> Reply<Json> {
+    json_value(&value)
 }
 fn describe(catalog: &Catalog, table: &Table) -> Reply<Json> {
     let columns = table

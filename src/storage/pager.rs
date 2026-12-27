@@ -672,6 +672,18 @@ impl PagedMap {
         })
     }
     pub(crate) fn snapshot_at(&self, root: PagerRoot) -> StorageResult<PagedSnapshot> {
+        self.snapshot_at_with_presence(root, true)
+    }
+    /// Internal snapshot dropped before the pager closes; skips cross-process
+    /// presence registration.
+    pub(crate) fn snapshot_at_transient(&self, root: PagerRoot) -> StorageResult<PagedSnapshot> {
+        self.snapshot_at_with_presence(root, false)
+    }
+    fn snapshot_at_with_presence(
+        &self,
+        root: PagerRoot,
+        with_presence: bool,
+    ) -> StorageResult<PagedSnapshot> {
         {
             let mut inner = self
                 .inner
@@ -690,7 +702,11 @@ impl PagedMap {
             root: root.root,
             commit_seq: root.generation,
             lsn: root.lsn,
-            presence: acquire_presence(&self.inner),
+            presence: if with_presence {
+                acquire_presence(&self.inner)
+            } else {
+                None
+            },
         })
     }
     /// Called after the root descriptor has a durable journal receipt. Update
@@ -1375,13 +1391,25 @@ impl PagerWrite {
         self.current.generation
     }
     pub(crate) fn snapshot(&self) -> PagedSnapshot {
+        self.snapshot_with_presence(true)
+    }
+    /// Internal snapshot dropped before the connection closes; skips the
+    /// cross-process presence lock.
+    pub(crate) fn snapshot_transient(&self) -> PagedSnapshot {
+        self.snapshot_with_presence(false)
+    }
+    fn snapshot_with_presence(&self, with_presence: bool) -> PagedSnapshot {
         PagedSnapshot {
             live: register_live(&self.inner),
             inner: self.inner.clone(),
             root: self.current.root,
             commit_seq: self.current.generation,
             lsn: self.current.lsn,
-            presence: acquire_presence(&self.inner),
+            presence: if with_presence {
+                acquire_presence(&self.inner)
+            } else {
+                None
+            },
         }
     }
     pub(crate) fn savepoint(&self) -> PagerSavepoint {
@@ -1431,12 +1459,14 @@ impl PagerWrite {
     /// Release pages orphaned by this transaction after its root descriptor
     /// is durable. Live snapshot readers may still reach shadow pages, so any
     /// reader suppresses reuse; those pages stay on disk for offline vacuum.
-    pub(crate) fn release_freed(&mut self) {
+    /// `writer_limit` may be 2 for a rebased commit that supersedes its own
+    /// still-open pager handle when no other writer transaction is active.
+    pub(crate) fn release_freed(&mut self, writer_limit: usize) {
         if self.edits.garbage.is_empty() {
             return;
         }
         if let Ok(mut inner) = self.inner.lock() {
-            if inner.writers == 1
+            if inner.writers <= writer_limit.max(1)
                 && inner.live.load(AtomicOrdering::SeqCst) == 0
                 && !inner.presence_failed
                 && no_external_readers(&inner.path)
@@ -1527,6 +1557,12 @@ impl PagerWrite {
         Ok(())
     }
     pub(crate) fn prepare(&mut self) -> StorageResult<PagerRoot> {
+        self.prepare_with_sync(true)
+    }
+    /// Prepare the private root. When `sync` is false (PRAGMA synchronous=OFF)
+    /// page writes are published without a device flush; the journal durability
+    /// policy still controls when the commit becomes durable.
+    pub(crate) fn prepare_with_sync(&mut self, sync: bool) -> StorageResult<PagerRoot> {
         // Before the descriptor can reach the WAL or a migration checkpoint,
         // permanently disarm rollback reuse. A failed publication may have
         // an unknown outcome. Only release_freed may reclaim pages from here.
@@ -1541,16 +1577,18 @@ impl PagerWrite {
             .inner
             .lock()
             .map_err(|_| corrupt("pager lock poisoned"))?;
-        inner
-            .observe_io(PagerBarrier::BeforeDataSync)
-            .map_err(|e| err(StorageErrorKind::NotCommitted, e.to_string()))?;
-        inner
-            .backend
-            .sync_all()
-            .map_err(|e| err(StorageErrorKind::NotCommitted, e.to_string()))?;
-        inner
-            .observe_io(PagerBarrier::AfterDataSync)
-            .map_err(|e| err(StorageErrorKind::NotCommitted, e.to_string()))?;
+        if sync {
+            inner
+                .observe_io(PagerBarrier::BeforeDataSync)
+                .map_err(|e| err(StorageErrorKind::NotCommitted, e.to_string()))?;
+            inner
+                .backend
+                .sync_all()
+                .map_err(|e| err(StorageErrorKind::NotCommitted, e.to_string()))?;
+            inner
+                .observe_io(PagerBarrier::AfterDataSync)
+                .map_err(|e| err(StorageErrorKind::NotCommitted, e.to_string()))?;
+        }
         Ok(self.current)
     }
 }
