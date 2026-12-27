@@ -176,11 +176,11 @@ fn normalize_statement(statement: &str, dialect: DumpDialect) -> Option<String> 
                 let before = rest[..position]
                     .chars()
                     .next_back()
-                    .map_or(false, |c| c.is_alphanumeric() || c == '_');
+                    .is_some_and(|c| c.is_alphanumeric() || c == '_');
                 let after = rest[position + from.len()..]
                     .chars()
                     .next()
-                    .map_or(false, |c| c.is_alphanumeric() || c == '_');
+                    .is_some_and(|c| c.is_alphanumeric() || c == '_');
                 if before || after {
                     result.push_str(&rest[..position + from.len()]);
                     rest = &rest[position + from.len()..];

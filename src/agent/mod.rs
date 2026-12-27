@@ -451,21 +451,21 @@ impl Session {
                     ("commit_seq", string(snapshot.commit_seq().to_string())),
                     (
                         "cache_bytes",
-                        number(usize::try_from(stats.cache_bytes).unwrap_or(usize::MAX)),
+                        number(stats.cache_bytes),
                     ),
                     (
                         "cache_peak_bytes",
-                        number(usize::try_from(stats.cache_peak_bytes).unwrap_or(usize::MAX)),
+                        number(stats.cache_peak_bytes),
                     ),
                     ("cached_pages", number(stats.cached_pages)),
                     ("free_pages", number(stats.free_pages)),
                     (
                         "spill_file_bytes",
-                        number(usize::try_from(stats.spill_file_bytes).unwrap_or(usize::MAX)),
+                        number(stats.spill_file_bytes),
                     ),
                     (
                         "temp_dir_bytes",
-                        number(usize::try_from(stats.temp_dir_bytes).unwrap_or(usize::MAX)),
+                        number(stats.temp_dir_bytes),
                     ),
                 ])
             }

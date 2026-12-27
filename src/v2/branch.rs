@@ -285,8 +285,8 @@ impl Branch {
                 "{}\t{}\t{}\t{}",
                 entry.sequence,
                 entry.commit_seq,
-                entry.action.replace(|c| c == '\t' || c == '\n', " "),
-                entry.detail.replace(|c| c == '\t' || c == '\n', " ")
+                entry.action.replace(['\t', '\n'], " "),
+                entry.detail.replace(['\t', '\n'], " ")
             )?;
         }
         Ok(())
@@ -365,15 +365,13 @@ fn diff_table(
     if let Some(key) = key_position {
         let mut branch = BTreeMap::new();
         for row in branch_rows {
-            if let Some(value) = row.get(key) {
-                branch.insert(canonical(&[value.clone()]), row);
-            }
+            let Some(value) = row.get(key) else { continue };
+            branch.insert(canonical(std::slice::from_ref(value)), row);
         }
         let mut main = BTreeMap::new();
         for row in main_rows {
-            if let Some(value) = row.get(key) {
-                main.insert(canonical(&[value.clone()]), row);
-            }
+            let Some(value) = row.get(key) else { continue };
+            main.insert(canonical(std::slice::from_ref(value)), row);
         }
         let mut keys = branch
             .keys()

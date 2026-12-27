@@ -1195,7 +1195,7 @@ fn parse_tzif(data: &[u8]) -> Option<TimeZone> {
     }
     let version = data[4];
     let first = tzif_counts(data, 0)?;
-    if !matches!(version, b'2' | b'3' | b'4') {
+    if !(b'2'..=b'4').contains(&version) {
         return parse_tzif_block(data, 44, &first, 4, None);
     }
     let first_len = tzif_block_len(&first, 4)?;
@@ -1275,6 +1275,7 @@ fn parse_tzif_block(
     }))
 }
 
+#[cfg(test)]
 fn local_offset_ms_for(zone: &TimeZone, utc_millis: i64) -> Option<i64> {
     zone.offset_seconds_at(utc_millis.div_euclid(MS_SECOND))
         .checked_mul(MS_SECOND)

@@ -47,7 +47,7 @@ fn sdk_helpers_cover_typed_rows_transactions_and_migrations() {
         1
     );
     drop(db);
-    let mut db = Database::open_with_options(
+    let db = Database::open_with_options(
         &path,
         ConnectOptions {
             options: Default::default(),

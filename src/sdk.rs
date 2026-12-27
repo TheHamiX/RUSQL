@@ -31,9 +31,9 @@ pub fn connect(path: impl AsRef<Path>, options: ConnectOptions) -> DatabaseResul
 
 /// Run a read query and collect all rows.
 pub fn query_rows(db: &Database, sql: &str, params: &[Value]) -> DatabaseResult<Vec<Row>> {
-    let mut cursor = db.query_params(sql, params)?;
+    let cursor = db.query_params(sql, params)?;
     let mut rows = Vec::new();
-    while let Some(row) = cursor.next() {
+    for row in cursor {
         rows.push(row.map_err(DatabaseError::from)?);
     }
     Ok(rows)

@@ -76,10 +76,6 @@ impl Compiled {
             .unwrap_or(&[])
     }
 
-    pub(super) fn has_filter(&self, table: &str) -> bool {
-        self.filters.contains_key(&table.to_ascii_lowercase())
-    }
-
     pub(super) fn filter_negation(&self, table: &str) -> Option<String> {
         self.filter_sql
             .get(&table.to_ascii_lowercase())

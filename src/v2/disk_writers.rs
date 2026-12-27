@@ -736,6 +736,7 @@ fn upgrade_root_to_versioned(fresh: &mut DiskTxn, final_seq: u64) -> StorageResu
 
 /// Rebase and publish a transaction whose base root is no longer current.
 /// The caller holds the coordinator lock, so `final_seq` is reserved.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn rebase_commit(
     store: &mut DiskStore,
     tx: &super::Transaction,
