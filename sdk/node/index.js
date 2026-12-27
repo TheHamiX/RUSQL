@@ -13,7 +13,10 @@ class Connection {
   constructor(path, options = {}) {
     const binary = options.rusqlBin || process.env.RUSQL_BIN || 'rusql';
     const args = ['--agent', String(path)];
-    if (!options.readOnly) args.push('--allow-write');
+    if (!options.readOnly) {
+      args.push('--allow-write');
+      if (options.allowSchema) args.push('--allow-schema');
+    }
     this.child = spawn(binary, args, { stdio: ['pipe', 'pipe', 'pipe'] });
     this.lines = readline.createInterface({ input: this.child.stdout });
     this.pending = [];
@@ -63,7 +66,12 @@ class Connection {
   }
 
   async preview(sql, params = []) {
-    const result = await this.call('preview', { sql, params });
+    const statements = splitStatements(sql).map((part) => {
+      const statement = { sql: part };
+      if (params && params.length) statement.params = params;
+      return statement;
+    });
+    const result = await this.call('preview', { statements });
     this.previewId = result.preview_id;
     return result;
   }
@@ -89,6 +97,26 @@ class Connection {
     this.child.stdin.end();
     this.lines.close();
   }
+}
+
+function splitStatements(sql) {
+  const parts = [];
+  let current = '';
+  let quote = null;
+  for (const ch of sql) {
+    current += ch;
+    if (quote) {
+      if (ch === quote) quote = null;
+    } else if (ch === '\'' || ch === '"') {
+      quote = ch;
+    } else if (ch === ';') {
+      const part = current.replace(/;\s*$/, '').trim();
+      if (part) parts.push(part);
+      current = '';
+    }
+  }
+  if (current.trim()) parts.push(current.trim());
+  return parts;
 }
 
 function connect(path, options = {}) {

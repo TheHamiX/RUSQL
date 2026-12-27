@@ -1,7 +1,12 @@
 """Smoke test for the Python SDK against a built rusql binary."""
 import os
+import sys
 import tempfile
 from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(ROOT / "sdk" / "python"))
+os.environ.setdefault("RUSQL_BIN", str(ROOT / "target" / "debug" / "rusql"))
 
 from rusql import connect
 
@@ -9,7 +14,7 @@ from rusql import connect
 def main():
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory) / "sdk.db"
-        with connect(path, read_only=False) as db:
+        with connect(path, read_only=False, allow_schema=True) as db:
             result = db.preview(
                 "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT); "
                 "INSERT INTO t VALUES(1, 'ada')"

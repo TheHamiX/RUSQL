@@ -64,12 +64,21 @@ def _normalize(value):
 
 
 class Connection:
-    def __init__(self, path, *, read_only: bool = True, rusql_bin: str | None = None):
+    def __init__(
+        self,
+        path,
+        *,
+        read_only: bool = True,
+        rusql_bin: str | None = None,
+        allow_schema: bool = False,
+    ):
         self.path = str(Path(path))
         binary = rusql_bin or os.environ.get("RUSQL_BIN", "rusql")
         args = [binary, "--agent", self.path]
         if not read_only:
             args.append("--allow-write")
+            if allow_schema:
+                args.append("--allow-schema")
         self._proc = subprocess.Popen(
             args,
             stdin=subprocess.PIPE,
@@ -111,7 +120,13 @@ class Connection:
         return self.call("explain", sql=sql, params=params or [])
 
     def preview(self, sql: str, params=None):
-        result = self.call("preview", sql=sql, params=params or [])
+        statements = []
+        for part in _split_statements(sql):
+            statement = {"sql": part}
+            if params:
+                statement["params"] = params
+            statements.append(statement)
+        result = self.call("preview", statements=statements)
         self._preview_id = result.get("preview_id")
         return result
 
@@ -148,6 +163,30 @@ class Connection:
             except Exception:
                 pass
         self.close()
+
+
+def _split_statements(sql):
+    parts = []
+    current = []
+    quote = None
+    for ch in sql:
+        current.append(ch)
+        if quote:
+            if ch == quote:
+                quote = None
+        elif ch in ("'", '"'):
+            quote = ch
+        elif ch == ";":
+            part = "".join(current).strip()
+            if part.endswith(";"):
+                part = part[:-1].strip()
+            if part:
+                parts.append(part)
+            current = []
+    part = "".join(current).strip()
+    if part:
+        parts.append(part)
+    return parts
 
 
 def connect(path, **kwargs):

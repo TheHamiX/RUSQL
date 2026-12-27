@@ -9,7 +9,7 @@ async function main() {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'rusql-node-sdk-'));
   const dbPath = path.join(directory, 'sdk.db');
   try {
-    const writer = connect(dbPath, { readOnly: false });
+    const writer = connect(dbPath, { readOnly: false, allowSchema: true });
     const preview = await writer.preview(
       "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT); INSERT INTO t VALUES(1, 'ada')"
     );
