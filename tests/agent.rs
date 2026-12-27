@@ -315,8 +315,13 @@ fn mcp_client_elicitation_approves_or_declines_commits() {
         assert!(!response.is_empty(), "MCP server closed the transport");
         response
     };
-    let init = exchange(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":{"name":"test","version":"1"},"capabilities":{"elicitation":{}}}}"#);
-    assert!(init.contains("\"protocolVersion\":\"2025-06-18\""), "{init}");
+    let init = exchange(
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":{"name":"test","version":"1"},"capabilities":{"elicitation":{}}}}"#,
+    );
+    assert!(
+        init.contains("\"protocolVersion\":\"2025-06-18\""),
+        "{init}"
+    );
     writeln!(
         input,
         r#"{{"jsonrpc":"2.0","method":"notifications/initialized"}}"#
@@ -324,7 +329,9 @@ fn mcp_client_elicitation_approves_or_declines_commits() {
     .unwrap();
     input.flush().unwrap();
 
-    let preview = exchange(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"rusql_preview","arguments":{"statements":[{"sql":"DELETE FROM items WHERE id=2","expect_rows":1}]}}}"#);
+    let preview = exchange(
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"rusql_preview","arguments":{"statements":[{"sql":"DELETE FROM items WHERE id=2","expect_rows":1}]}}}"#,
+    );
     let preview_id = preview
         .split("\"preview_id\":\"")
         .nth(1)
@@ -359,7 +366,9 @@ fn mcp_client_elicitation_approves_or_declines_commits() {
     assert!(!accepted.contains("\"isError\":true"), "{accepted}");
     assert!(accepted.contains("\"commit_seq\""), "{accepted}");
 
-    let preview = exchange(r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"rusql_preview","arguments":{"statements":[{"sql":"DELETE FROM items WHERE id=1","expect_rows":1}]}}}"#);
+    let preview = exchange(
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"rusql_preview","arguments":{"statements":[{"sql":"DELETE FROM items WHERE id=1","expect_rows":1}]}}}"#,
+    );
     let preview_id = preview
         .split("\"preview_id\":\"")
         .nth(1)
@@ -391,7 +400,10 @@ fn mcp_client_elicitation_approves_or_declines_commits() {
     assert!(declined.contains("approval_denied"), "{declined}");
     drop(input);
     let status = child.wait().unwrap();
-    assert!(status.success(), "MCP server exited unsuccessfully: {status}");
+    assert!(
+        status.success(),
+        "MCP server exited unsuccessfully: {status}"
+    );
     let snapshot = Database::open_read_only(db.path()).unwrap();
     assert_eq!(
         snapshot

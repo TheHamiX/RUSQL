@@ -76,13 +76,9 @@ impl Session {
                         }
                         let started_with_preview =
                             matches!(&self.source, Source::Writer(w) if w.has_preview());
-                        let response = if let Some(response) = elicit_commit(
-                            self,
-                            &protocol,
-                            &job.message,
-                            &responses,
-                            &mut output,
-                        )? {
+                        let response = if let Some(response) =
+                            elicit_commit(self, &protocol, &job.message, &responses, &mut output)?
+                        {
                             Some(response)
                         } else {
                             protocol.handle(self, job.message)
@@ -323,9 +319,7 @@ fn elicit_commit<W: Write>(
         "rusql-elicit-{}",
         NEXT_ELICIT.fetch_add(1, Ordering::Relaxed)
     );
-    let prompt = format!(
-        "Approve committing {affected} staged row(s) from preview {preview_id}?"
-    );
+    let prompt = format!("Approve committing {affected} staged row(s) from preview {preview_id}?");
     let request_json = object([
         ("jsonrpc", string("2.0")),
         ("id", Json::String(server_id.clone())),
