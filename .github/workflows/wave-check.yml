@@ -30,7 +30,10 @@ jobs:
       - name: Clippy
         run: cargo clippy --all-targets --message-format=short -- -D warnings
       - name: Tests
-        run: cargo test --lib --tests
+        run: >
+          cargo test --lib --test agent --test agent_policies --test branching
+          --test json_tables --test pragmas --test query_analysis
+          --test disk_access_cost --test date_time_json --test schema_parser
       - name: Examples
         run: |
           cargo build --bin rusql --bin rusql-memory --bin rusql-migrate --bin rusql-server --example reviewed_agent
