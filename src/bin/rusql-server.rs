@@ -57,9 +57,11 @@ fn parse_args() -> Result<Config, String> {
 }
 
 fn session_for(config: &Config) -> Result<Session, String> {
-    let mut policy = Policy::default();
-    policy.access = config.access;
-    policy.tables = config.tables.clone();
+    let policy = Policy {
+        access: config.access,
+        tables: config.tables.clone(),
+        ..Policy::default()
+    };
     Session::open(&config.path, policy).map_err(|error| error.to_string())
 }
 
