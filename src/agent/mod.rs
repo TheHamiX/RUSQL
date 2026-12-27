@@ -449,24 +449,12 @@ impl Session {
                 object([
                     ("api_version", string(API_VERSION)),
                     ("commit_seq", string(snapshot.commit_seq().to_string())),
-                    (
-                        "cache_bytes",
-                        number(stats.cache_bytes),
-                    ),
-                    (
-                        "cache_peak_bytes",
-                        number(stats.cache_peak_bytes),
-                    ),
+                    ("cache_bytes", number(stats.cache_bytes)),
+                    ("cache_peak_bytes", number(stats.cache_peak_bytes)),
                     ("cached_pages", number(stats.cached_pages)),
                     ("free_pages", number(stats.free_pages)),
-                    (
-                        "spill_file_bytes",
-                        number(stats.spill_file_bytes),
-                    ),
-                    (
-                        "temp_dir_bytes",
-                        number(stats.temp_dir_bytes),
-                    ),
+                    ("spill_file_bytes", number(stats.spill_file_bytes)),
+                    ("temp_dir_bytes", number(stats.temp_dir_bytes)),
                 ])
             }
             "query" | "explain" => self.read(&snapshot, op, args)?,
