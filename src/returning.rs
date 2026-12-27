@@ -33,8 +33,10 @@ impl<'a> ReturningPlan<'a> {
             match item {
                 SelectItem::Star => {
                     for (index, column) in table.columns.iter().enumerate() {
-                        columns.push(column.name.clone());
-                        items.push(ReturningValue::Column(index));
+                        if !column.hidden {
+                            columns.push(column.name.clone());
+                            items.push(ReturningValue::Column(index));
+                        }
                     }
                 }
                 SelectItem::QualifiedStar(qualifier) => {
@@ -42,8 +44,10 @@ impl<'a> ReturningPlan<'a> {
                         return Err(Error::new(format!("no such table: {qualifier}")));
                     }
                     for (index, column) in table.columns.iter().enumerate() {
-                        columns.push(column.name.clone());
-                        items.push(ReturningValue::Column(index));
+                        if !column.hidden {
+                            columns.push(column.name.clone());
+                            items.push(ReturningValue::Column(index));
+                        }
                     }
                 }
                 SelectItem::Expr { expr, alias } => {

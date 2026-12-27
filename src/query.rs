@@ -895,6 +895,7 @@ pub(crate) fn materialized(
             default: None,
             autoincrement: false,
             collation: None,
+            hidden: false,
         });
     }
     Ok(Table {

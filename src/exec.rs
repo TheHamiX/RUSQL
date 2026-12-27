@@ -664,6 +664,7 @@ pub(crate) fn create_table_as(
             default: None,
             autoincrement: false,
             collation: None,
+            hidden: false,
         });
     }
     let mut table = Table {
@@ -931,7 +932,9 @@ pub(crate) fn ctas_static_types(
                     }
                     for source in sources.iter() {
                         for column in &source.columns {
-                            out.push(source.static_type(column));
+                            if !column.hidden {
+                                out.push(source.static_type(column));
+                            }
                         }
                     }
                 }
@@ -941,7 +944,9 @@ pub(crate) fn ctas_static_types(
                         if crate::eval::table_label_matches(&source.label, qualifier) {
                             found = true;
                             for column in &source.columns {
-                                out.push(source.static_type(column));
+                                if !column.hidden {
+                                    out.push(source.static_type(column));
+                                }
                             }
                         }
                     }
@@ -1451,6 +1456,7 @@ pub(crate) fn view_columns(
             default: None,
             autoincrement: false,
             collation: None,
+            hidden: false,
         });
     }
     Ok(columns)
@@ -2922,6 +2928,38 @@ pub(crate) fn select_rows(
     run_select(cat, sel, plan, bindings, query_limits)
 }
 
+fn hidden_source_columns(
+    cat: &Catalog,
+    from: &Option<crate::ast::TableRef>,
+    bindings: &Bindings<'_>,
+) -> Result<std::collections::BTreeSet<(String, String)>> {
+    let mut hidden = std::collections::BTreeSet::new();
+    let Some(from) = from else {
+        return Ok(hidden);
+    };
+    let mut collect = |name: &str, args: Option<&[Expr]>, alias: &Option<String>| -> Result<()> {
+        let table = crate::query::source_table(cat, bindings, name, args)?;
+        if table.columns.iter().any(|column| column.hidden) {
+            let label = crate::query::table_label(name, alias).to_ascii_lowercase();
+            for column in &table.columns {
+                if column.hidden {
+                    hidden.insert((label.clone(), column.name.to_ascii_lowercase()));
+                }
+            }
+        }
+        Ok(())
+    };
+    collect(&from.name, from.arguments.as_deref(), &from.alias)?;
+    for join in &from.joins {
+        collect(
+            &join.table,
+            join.arguments.as_deref(),
+            &join.alias,
+        )?;
+    }
+    Ok(hidden)
+}
+
 pub(crate) struct SelectPlan<'a> {
     pub(crate) projections: Vec<Proj<'a>>,
     pub(crate) names: Vec<String>,
@@ -2966,9 +3004,13 @@ pub(crate) fn plan_select<'a>(
     bindings: &Bindings<'_>,
 ) -> Result<SelectPlan<'a>> {
     let binding = validate::source_scope(cat, &sel.from, bindings)?;
+    let hidden = hidden_source_columns(cat, &sel.from, bindings)?;
     let layout: Vec<_> = binding
         .entries
         .iter()
+        .filter(|(table, column, _, _)| {
+            !hidden.contains(&(table.to_ascii_lowercase(), column.to_ascii_lowercase()))
+        })
         .map(|(t, c, _, collation)| (t.to_string(), c.to_string(), *collation))
         .collect();
     let projections = plan_projections(&sel.projections, &layout)?;

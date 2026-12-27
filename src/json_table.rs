@@ -16,9 +16,8 @@ pub(crate) fn schema(name: &str, args: &[Expr]) -> Result<&'static Table> {
         return Err(Error::new(format!("{name} expects one or two arguments")));
     }
     static TABLES: [OnceLock<Table>; 4] = [const { OnceLock::new() }; 4];
-    Ok(TABLES[index].get_or_init(|| Table {
-        name: NAMES[index].to_string(),
-        columns: [
+    Ok(TABLES[index].get_or_init(|| {
+        let mut columns: Vec<ColumnDef> = [
             "key", "value", "type", "atom", "id", "parent", "fullkey", "path",
         ]
         .into_iter()
@@ -35,10 +34,28 @@ pub(crate) fn schema(name: &str, args: &[Expr]) -> Result<&'static Table> {
             default: None,
             autoincrement: false,
             collation: None,
+            hidden: false,
         })
-        .collect(),
-        indexes: Default::default(),
-        rows: Vec::new(),
+        .collect();
+        for field in ["json", "root"] {
+            columns.push(ColumnDef {
+                name: field.into(),
+                data_type: DataType::Text,
+                not_null: false,
+                primary_key: false,
+                unique: false,
+                default: None,
+                autoincrement: false,
+                collation: None,
+                hidden: true,
+            });
+        }
+        Table {
+            name: NAMES[index].to_string(),
+            columns,
+            indexes: Default::default(),
+            rows: Vec::new(),
+        }
     }))
 }
 
@@ -174,6 +191,8 @@ fn append_key(path: &mut String, key: &Value) {
 #[derive(Default)]
 pub(crate) struct Rows {
     doc: Vec<u8>,
+    doc_text: String,
+    root_path: String,
     tree: bool,
     binary: bool,
     root: Option<(Node, String)>,
@@ -195,6 +214,11 @@ pub(crate) fn rows(name: &str, args: &[Expr], scope: &Scope, b: &Bindings<'_>) -
     if input.is_null() {
         return Ok(Rows::default());
     }
+    let root_path = path.clone();
+    let original = match &input {
+        Value::Text(text) => Some(text.clone()),
+        _ => None,
+    };
     let steps = parse_path_mode(&path, false).map_err(|_| Error::new("invalid JSON path"))?;
     let doc = match input {
         Value::Blob(data) if !data.starts_with(JSONB_MAGIC) => {
@@ -203,6 +227,11 @@ pub(crate) fn rows(name: &str, args: &[Expr], scope: &Scope, b: &Bindings<'_>) -
         }
         input => jsonb_encode(&json_input(input)?),
     };
+    let doc_text = original.unwrap_or_else(|| {
+        binary::decode(&doc)
+            .map(|json| render_compact(&json))
+            .unwrap_or_default()
+    });
     let tree = name.ends_with("_tree");
     let mut node = Node::at(&doc, 0, 0, doc.len(), Value::Null)?;
     let mut parent_path = String::from("$");
@@ -218,6 +247,8 @@ pub(crate) fn rows(name: &str, args: &[Expr], scope: &Scope, b: &Bindings<'_>) -
     }
     let mut rows = Rows {
         doc,
+        doc_text,
+        root_path,
         tree,
         binary: name.starts_with("jsonb_"),
         path,
@@ -288,6 +319,8 @@ impl Rows {
                 parent,
                 Value::Text(self.path.clone()),
                 Value::Text(path),
+                Value::Text(self.doc_text.clone()),
+                Value::Text(self.root_path.clone()),
             ],
         )))
     }

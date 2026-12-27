@@ -66,6 +66,7 @@ fn add_column_reuses_column_type_constraint_and_default_parsing() {
             default: Some(Value::Integer(-7)),
             autoincrement: false,
             collation: None,
+            hidden: false,
         }),
     };
     for sql in [
@@ -94,6 +95,39 @@ fn add_column_reuses_column_type_constraint_and_default_parsing() {
             ..
         } if value == "it's ready"
     ));
+}
+
+#[test]
+fn without_rowid_requires_a_primary_key_and_uses_the_native_layout() {
+    for sql in [
+        "CREATE TABLE t(k TEXT PRIMARY KEY, v INTEGER) WITHOUT ROWID",
+        "CREATE TABLE t(k TEXT, v INTEGER, PRIMARY KEY(k)) WITHOUT ROWID, STRICT",
+    ] {
+        assert!(matches!(
+            statement(sql),
+            Statement::CreateTable { .. } | Statement::CreateConstrainedTable { .. }
+        ));
+    }
+    for sql in [
+        "CREATE TABLE t(v INTEGER) WITHOUT ROWID",
+        "CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT, v INT) WITHOUT ROWID",
+        "CREATE TABLE t(id INTEGER PRIMARY KEY) WITHOUT",
+    ] {
+        assert!(parse_statements(sql).is_err(), "{sql}");
+    }
+    let mut db = rusql::MemoryDatabase::new();
+    db.execute_sql(
+        "CREATE TABLE t(k TEXT PRIMARY KEY, v INTEGER) WITHOUT ROWID;
+         INSERT INTO t VALUES('a', 2), ('b', 3);",
+    )
+    .unwrap();
+    let row = db
+        .query_params("SELECT v FROM t WHERE k = ?", &[Value::Text("b".into())])
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    assert_eq!(row, vec![Value::Integer(3)]);
 }
 
 #[test]

@@ -31,6 +31,7 @@ fn column(name: &str, ty: DataType, default: Option<Value>) -> ColumnDef {
         unique: false,
         autoincrement: false,
         collation: None,
+        hidden: false,
     }
 }
 

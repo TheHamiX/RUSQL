@@ -595,6 +595,72 @@ fn pragma_setters_persist_and_reopen_on_v2_and_disk_engines() {
 
 #[cfg(unix)]
 #[test]
+fn synchronous_wal_checkpoint_and_format_version_follow_connection_policy() {
+    use rusql::v2::disk::Database as DiskDatabase;
+
+    let dir = std::env::temp_dir().join(format!("rusql-pragma-sync-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("disk");
+    {
+        let mut db = DiskDatabase::open(&path).unwrap();
+        let select = |db: &mut DiskDatabase, sql: &str| -> Vec<Vec<Value>> {
+            let QueryResult::Select { rows, .. } =
+                db.execute_sql(sql).unwrap().pop().unwrap()
+            else {
+                panic!("expected rows for {sql}");
+            };
+            rows
+        };
+        assert_eq!(select(&mut db, "PRAGMA synchronous"), vec![vec![i(2)]]);
+        assert_eq!(select(&mut db, "PRAGMA format_version"), vec![vec![i(5)]]);
+        assert_eq!(
+            select(&mut db, "PRAGMA wal_checkpoint(PASSIVE)"),
+            vec![vec![i(0), i(0), i(0)]]
+        );
+        db.execute_sql("PRAGMA synchronous = NORMAL").unwrap();
+        assert_eq!(select(&mut db, "PRAGMA synchronous"), vec![vec![i(1)]]);
+        db.execute_sql("PRAGMA synchronous = OFF").unwrap();
+        assert_eq!(select(&mut db, "PRAGMA synchronous"), vec![vec![i(0)]]);
+        for (sql, message) in [
+            ("PRAGMA synchronous = STRICT", "FULL, NORMAL or OFF"),
+            ("PRAGMA synchronous = 7", "FULL, NORMAL or OFF"),
+            ("PRAGMA wal_checkpoint(SIDEWAYS)", "PASSIVE"),
+        ] {
+            let error = db.execute_sql(sql).unwrap_err();
+            assert!(error.message.contains(message), "{sql}: {error}");
+        }
+        db.execute_sql("CREATE TABLE t(id INTEGER PRIMARY KEY, body TEXT)")
+            .unwrap();
+        db.execute_sql("INSERT INTO t VALUES(1, 'durable-enough')")
+            .unwrap();
+        db.execute_sql("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    }
+    let mut reopened = DiskDatabase::open(&path).unwrap();
+    let QueryResult::Select { rows, .. } = reopened
+        .execute_sql("SELECT body FROM t WHERE id = 1")
+        .unwrap()
+        .pop()
+        .unwrap()
+    else {
+        panic!("expected rows");
+    };
+    assert_eq!(rows, vec![vec![Value::Text("durable-enough".into())]]);
+    let QueryResult::Select { rows, .. } = reopened
+        .execute_sql("PRAGMA synchronous")
+        .unwrap()
+        .pop()
+        .unwrap()
+    else {
+        panic!("expected rows");
+    };
+    assert_eq!(rows, vec![vec![i(2)]]);
+    drop(reopened);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
 fn cli_pragma_setters_work_and_report_errors() {
     use std::process::Command;
 

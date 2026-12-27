@@ -190,6 +190,30 @@ fn suite<E: std::fmt::Debug>(mut query: impl FnMut(&str) -> Result<Vec<QueryResu
     let source =
         "WITH nested AS (SELECT value FROM json_each('[1,2,3]')) SELECT sum(value) FROM nested";
     assert_eq!(rows(query(source).unwrap()), vec![vec![i(6)]]);
+    let hidden =
+        "SELECT j.json, j.root, j.key, j.value FROM json_each('[7]') j";
+    assert_eq!(
+        rows(query(hidden).unwrap()),
+        vec![vec![s("[7]"), s("$"), i(0), i(7)]]
+    );
+    let rooted = "SELECT json, root FROM json_each('{\"a\":1}','$.a')";
+    assert_eq!(
+        rows(query(rooted).unwrap()),
+        vec![vec![s("{\"a\":1}"), s("$.a")]]
+    );
+    let tree_hidden = "SELECT json, root FROM json_tree('{\"a\":1}') WHERE key='a'";
+    assert_eq!(
+        rows(query(tree_hidden).unwrap()),
+        vec![vec![s("{\"a\":1}"), s("$")]]
+    );
+    let star_columns = query("SELECT j.* FROM json_each('[1]') j").unwrap();
+    let QueryResult::Select { columns, .. } = &star_columns[0] else {
+        panic!()
+    };
+    assert_eq!(
+        columns.as_slice(),
+        ["key", "value", "type", "atom", "id", "parent", "fullkey", "path"]
+    );
 }
 #[test]
 fn resident_json_tables() {

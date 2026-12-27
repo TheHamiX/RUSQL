@@ -323,7 +323,16 @@ fn apply_modifier(text: &str, floor: bool, millis: i64, subsec: &mut bool) -> Op
             *subsec = true;
             Some(millis)
         }
-        "localtime" | "utc" => Some(millis),
+        "localtime" => local_offset_ms(millis).and_then(|offset| millis.checked_add(offset)),
+        "utc" => {
+            // Interpret the value as local wall time and remove the local offset
+            // in effect at that instant. Offsets change at DST transitions, so
+            // refine once using the candidate UTC instant.
+            let offset = local_offset_ms(millis)?;
+            let candidate = millis.checked_sub(offset)?;
+            let offset = local_offset_ms(candidate).unwrap_or(offset);
+            millis.checked_sub(offset)
+        }
         "floor" | "ceiling" => Some(millis),
         "julianday" => None,
         "auto" | "unixepoch" => Some(millis),
@@ -795,4 +804,554 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
     let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
     let month = month_prime + if month_prime < 10 { 3 } else { -9 };
     (year + if month <= 2 { 1 } else { 0 }, month, day)
+}
+
+/// Resolved local timezone used by the `localtime` and `utc` modifiers.
+#[derive(Clone, Debug)]
+enum TimeZone {
+    Fixed(i64),
+    Posix(PosixZone),
+    Tzif(TzifZone),
+}
+
+impl TimeZone {
+    fn offset_seconds_at(&self, utc_seconds: i64) -> i64 {
+        match self {
+            Self::Fixed(offset) => *offset,
+            Self::Posix(zone) => zone.offset_seconds_at(utc_seconds),
+            Self::Tzif(zone) => zone.offset_seconds_at(utc_seconds),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct PosixZone {
+    standard_east: i64,
+    daylight: Option<(i64, PosixRule, PosixRule)>,
+}
+
+#[derive(Clone, Debug)]
+struct PosixRule {
+    kind: PosixRuleKind,
+    time: i64,
+}
+
+#[derive(Clone, Debug)]
+enum PosixRuleKind {
+    MonthWeekDay { month: i64, week: i64, weekday: i64 },
+    JulianNoLeap(i64),
+    Julian(i64),
+}
+
+impl PosixZone {
+    fn offset_seconds_at(&self, utc_seconds: i64) -> i64 {
+        let Some((daylight_east, start, end)) = &self.daylight else {
+            return self.standard_east;
+        };
+        let year = civil_from_days(utc_seconds.div_euclid(86_400)).0;
+        let start_utc = start.local_seconds(year).saturating_sub(self.standard_east);
+        let end_utc = end.local_seconds(year).saturating_sub(*daylight_east);
+        let active = if start_utc < end_utc {
+            utc_seconds >= start_utc && utc_seconds < end_utc
+        } else {
+            utc_seconds >= start_utc || utc_seconds < end_utc
+        };
+        if active {
+            *daylight_east
+        } else {
+            self.standard_east
+        }
+    }
+}
+
+impl PosixRule {
+    fn local_seconds(&self, year: i64) -> i64 {
+        let day = match self.kind {
+            PosixRuleKind::MonthWeekDay {
+                month,
+                week,
+                weekday,
+            } => {
+                let first = days_from_civil(year, month, 1);
+                let first_weekday = weekday_sunday0(first);
+                let mut day = 1 + (weekday - first_weekday).rem_euclid(7) + (week - 1) * 7;
+                let last = days_in_month(year, month);
+                if day > last {
+                    day -= 7;
+                }
+                first + day - 1
+            }
+            PosixRuleKind::JulianNoLeap(day) => {
+                let offset = day.saturating_sub(1);
+                days_from_civil(year, 1, 1) + offset
+            }
+            PosixRuleKind::Julian(day) => {
+                let leap = leap_year(year) && day >= 59;
+                days_from_civil(year, 1, 1) + day + i64::from(leap)
+            }
+        };
+        day.saturating_mul(86_400).saturating_add(self.time)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct TzifZone {
+    initial_east: i64,
+    transitions: Vec<(i64, i64)>,
+    footer: Option<PosixZone>,
+}
+
+impl TzifZone {
+    fn offset_seconds_at(&self, utc_seconds: i64) -> i64 {
+        if let Some((last, _)) = self.transitions.last() {
+            if utc_seconds > *last {
+                if let Some(footer) = &self.footer {
+                    return footer.offset_seconds_at(utc_seconds);
+                }
+            }
+        }
+        match self
+            .transitions
+            .binary_search_by_key(&utc_seconds, |(time, _)| *time)
+        {
+            Ok(mut index) => {
+                while index + 1 < self.transitions.len()
+                    && self.transitions[index + 1].0 == utc_seconds
+                {
+                    index += 1;
+                }
+                self.transitions[index].1
+            }
+            Err(0) => self.initial_east,
+            Err(index) => self.transitions[index - 1].1,
+        }
+    }
+}
+
+fn local_offset_ms(utc_millis: i64) -> Option<i64> {
+    local_timezone()
+        .offset_seconds_at(utc_millis.div_euclid(MS_SECOND))
+        .checked_mul(MS_SECOND)
+}
+
+fn local_timezone() -> &'static TimeZone {
+    static ZONE: std::sync::OnceLock<TimeZone> = std::sync::OnceLock::new();
+    ZONE.get_or_init(|| resolve_system_timezone().unwrap_or(TimeZone::Fixed(0)))
+}
+
+fn resolve_system_timezone() -> Option<TimeZone> {
+    if let Ok(value) = std::env::var("TZ") {
+        if value.is_empty() {
+            return Some(TimeZone::Fixed(0));
+        }
+        let spec = value.strip_prefix(':').unwrap_or(&value);
+        if let Ok(zone) = parse_posix(spec) {
+            return Some(TimeZone::Posix(zone));
+        }
+        if let Some(zone) = load_tzif(spec) {
+            return Some(TimeZone::Tzif(zone));
+        }
+        for root in [
+            "/usr/share/zoneinfo",
+            "/usr/share/lib/zoneinfo",
+            "/var/db/timezone/zoneinfo",
+        ] {
+            if let Some(zone) = load_tzif(&format!("{root}/{spec}")) {
+                return Some(TimeZone::Tzif(zone));
+            }
+        }
+        return None;
+    }
+    #[cfg(unix)]
+    if let Some(zone) = load_tzif("/etc/localtime") {
+        return Some(TimeZone::Tzif(zone));
+    }
+    None
+}
+
+fn load_tzif(path: &str) -> Option<TimeZone> {
+    if path.is_empty() || path.len() > 512 || path.contains("..") {
+        return None;
+    }
+    let data = std::fs::read(path).ok()?;
+    parse_tzif(&data)
+}
+
+fn parse_posix(input: &str) -> Result<PosixZone, ()> {
+    let bytes = input.as_bytes();
+    let mut at = 0usize;
+    skip_tz_name(bytes, &mut at)?;
+    let standard_west = parse_posix_offset(bytes, &mut at)?;
+    let standard_east = -standard_west;
+    let mut daylight_east = None;
+    if at < bytes.len() && bytes[at] != b',' {
+        skip_tz_name(bytes, &mut at)?;
+        let west = if at < bytes.len() && bytes[at] != b',' {
+            parse_posix_offset(bytes, &mut at)?
+        } else {
+            standard_west - 3_600
+        };
+        daylight_east = Some(-west);
+    }
+    let mut rules = None;
+    if at < bytes.len() {
+        if bytes[at] != b',' {
+            return Err(());
+        }
+        at += 1;
+        let start = parse_posix_rule(bytes, &mut at)?;
+        if bytes.get(at) != Some(&b',') {
+            return Err(());
+        }
+        at += 1;
+        let end = parse_posix_rule(bytes, &mut at)?;
+        if at != bytes.len() {
+            return Err(());
+        }
+        rules = Some((start, end));
+    }
+    Ok(PosixZone {
+        standard_east,
+        daylight: match (daylight_east, rules) {
+            (Some(daylight), Some((start, end))) => Some((daylight, start, end)),
+            _ => None,
+        },
+    })
+}
+
+fn skip_tz_name(bytes: &[u8], at: &mut usize) -> Result<(), ()> {
+    if bytes.get(*at) == Some(&b'<') {
+        *at += 1;
+        while *at < bytes.len() && bytes[*at] != b'>' {
+            if !bytes[*at].is_ascii_alphanumeric() && !matches!(bytes[*at], b'+' | b'-') {
+                return Err(());
+            }
+            *at += 1;
+        }
+        if bytes.get(*at) != Some(&b'>') {
+            return Err(());
+        }
+        *at += 1;
+        return Ok(());
+    }
+    let start = *at;
+    while *at < bytes.len() && bytes[*at].is_ascii_alphabetic() {
+        *at += 1;
+    }
+    if *at - start < 3 {
+        return Err(());
+    }
+    Ok(())
+}
+
+fn parse_digits(bytes: &[u8], at: &mut usize, max_digits: usize) -> Result<i64, ()> {
+    let start = *at;
+    let mut value = 0i64;
+    while *at < bytes.len()
+        && bytes[*at].is_ascii_digit()
+        && *at - start < max_digits
+    {
+        value = value * 10 + i64::from(bytes[*at] - b'0');
+        *at += 1;
+    }
+    if *at == start {
+        return Err(());
+    }
+    Ok(value)
+}
+
+/// POSIX offset: optional sign (leading `-` is east of UTC) and `hh[:mm[:ss]]`.
+/// Returns seconds west of UTC, matching POSIX text.
+fn parse_posix_offset(bytes: &[u8], at: &mut usize) -> Result<i64, ()> {
+    let mut sign = 1i64;
+    if let Some(&byte @ (b'+' | b'-')) = bytes.get(*at) {
+        if byte == b'-' {
+            sign = -1;
+        }
+        *at += 1;
+    }
+    let hours = parse_digits(bytes, at, 3)?;
+    let mut seconds = hours * 3_600;
+    if bytes.get(*at) == Some(&b':') {
+        *at += 1;
+        let minutes = parse_digits(bytes, at, 2)?;
+        if minutes > 59 {
+            return Err(());
+        }
+        seconds += minutes * 60;
+        if bytes.get(*at) == Some(&b':') {
+            *at += 1;
+            let secs = parse_digits(bytes, at, 2)?;
+            if secs > 59 {
+                return Err(());
+            }
+            seconds += secs;
+        }
+    }
+    Ok(sign * seconds)
+}
+
+fn parse_clock(bytes: &[u8], at: &mut usize) -> Result<i64, ()> {
+    let mut sign = 1i64;
+    if let Some(&byte @ (b'+' | b'-')) = bytes.get(*at) {
+        if byte == b'-' {
+            sign = -1;
+        }
+        *at += 1;
+    }
+    let hours = parse_digits(bytes, at, 3)?;
+    let mut seconds = hours * 3_600;
+    if bytes.get(*at) == Some(&b':') {
+        *at += 1;
+        let minutes = parse_digits(bytes, at, 2)?;
+        if minutes > 59 {
+            return Err(());
+        }
+        seconds += minutes * 60;
+        if bytes.get(*at) == Some(&b':') {
+            *at += 1;
+            let secs = parse_digits(bytes, at, 2)?;
+            if secs > 59 {
+                return Err(());
+            }
+            seconds += secs;
+        }
+    }
+    Ok(sign * seconds)
+}
+
+fn parse_posix_rule(bytes: &[u8], at: &mut usize) -> Result<PosixRule, ()> {
+    let kind = if bytes.get(*at) == Some(&b'M') {
+        *at += 1;
+        let month = parse_digits(bytes, at, 2)?;
+        if bytes.get(*at) != Some(&b'.') {
+            return Err(());
+        }
+        *at += 1;
+        let week = parse_digits(bytes, at, 1)?;
+        if bytes.get(*at) != Some(&b'.') {
+            return Err(());
+        }
+        *at += 1;
+        let weekday = parse_digits(bytes, at, 1)?;
+        if !(1..=12).contains(&month)
+            || !(1..=5).contains(&week)
+            || !(0..=6).contains(&weekday)
+        {
+            return Err(());
+        }
+        PosixRuleKind::MonthWeekDay {
+            month,
+            week,
+            weekday,
+        }
+    } else if bytes.get(*at) == Some(&b'J') {
+        *at += 1;
+        let day = parse_digits(bytes, at, 3)?;
+        if !(1..=365).contains(&day) {
+            return Err(());
+        }
+        PosixRuleKind::JulianNoLeap(day)
+    } else {
+        let day = parse_digits(bytes, at, 3)?;
+        if !(0..=365).contains(&day) {
+            return Err(());
+        }
+        PosixRuleKind::Julian(day)
+    };
+    let time = if bytes.get(*at) == Some(&b'/') {
+        *at += 1;
+        parse_clock(bytes, at)?
+    } else {
+        7_200
+    };
+    Ok(PosixRule { kind, time })
+}
+
+fn tzif_counts(data: &[u8], at: usize) -> Option<[usize; 6]> {
+    // Header layout: magic(4) version(1) reserved(15) then six counters.
+    let header = data.get(at..at + 44)?;
+    if &header[..4] != b"TZif" {
+        return None;
+    }
+    let mut counts = [0usize; 6];
+    for (index, slot) in counts.iter_mut().enumerate() {
+        let offset = 20 + index * 4;
+        *slot = u32::from_be_bytes(header[offset..offset + 4].try_into().ok()?) as usize;
+    }
+    Some(counts)
+}
+
+fn tzif_block_len(counts: &[usize; 6], time_size: usize) -> Option<usize> {
+    let [gmt, std, leap, time, types, chars] = *counts;
+    let mut len = time
+        .checked_mul(time_size)?
+        .checked_add(time)?
+        .checked_add(types.checked_mul(6)?)?
+        .checked_add(chars)?
+        .checked_add(leap.checked_mul(time_size.checked_add(4)?)?)?
+        .checked_add(std)?
+        .checked_add(gmt)?;
+    Some(len)
+}
+
+fn parse_tzif(data: &[u8]) -> Option<TimeZone> {
+    if data.len() < 44 || &data[..4] != b"TZif" {
+        return None;
+    }
+    let version = data[4];
+    let first = tzif_counts(data, 0)?;
+    if !matches!(version, b'2' | b'3' | b'4') {
+        return parse_tzif_block(data, 44, &first, 4, None);
+    }
+    let first_len = tzif_block_len(&first, 4)?;
+    let second = 44usize.checked_add(first_len)?;
+    if data.len() < second + 44 || &data.get(second..second + 4)? != b"TZif" {
+        return None;
+    }
+    let counts = tzif_counts(data, second)?;
+    let block = second + 44;
+    let block_len = tzif_block_len(&counts, 8)?;
+    let footer = data.get(block + block_len..).and_then(|bytes| {
+        let text = std::str::from_utf8(bytes).ok()?;
+        let line = text.lines().find(|line| !line.is_empty())?;
+        if line.starts_with("TZif") {
+            return None;
+        }
+        parse_posix(line).ok()
+    });
+    parse_tzif_block(data, block, &counts, 8, footer)
+}
+
+fn parse_tzif_block(
+    data: &[u8],
+    start: usize,
+    counts: &[usize; 6],
+    time_size: usize,
+    footer: Option<PosixZone>,
+) -> Option<TimeZone> {
+    let [_, _, _, time_count, type_count, _] = *counts;
+    if type_count == 0 {
+        return Some(TimeZone::Tzif(TzifZone {
+            initial_east: 0,
+            transitions: Vec::new(),
+            footer,
+        }));
+    }
+    let mut at = start;
+    let mut times = Vec::with_capacity(time_count);
+    for _ in 0..time_count {
+        let seconds = if time_size == 8 {
+            i64::from_be_bytes(data.get(at..at + 8)?.try_into().ok()?)
+        } else {
+            i64::from(i32::from_be_bytes(data.get(at..at + 4)?.try_into().ok()?))
+        };
+        at += time_size;
+        times.push(seconds);
+    }
+    let indices = data.get(at..at + time_count)?;
+    at += time_count;
+    let mut types = Vec::with_capacity(type_count);
+    for _ in 0..type_count {
+        let record = data.get(at..at + 6)?;
+        let offset = i32::from_be_bytes(record[..4].try_into().ok()?);
+        let daylight = record[4] != 0;
+        types.push((i64::from(offset), daylight));
+        at += 6;
+    }
+    if indices.iter().any(|index| usize::from(*index) >= type_count) {
+        return None;
+    }
+    let initial_east = types
+        .iter()
+        .find(|(_, daylight)| !*daylight)
+        .map_or(types[0].0, |(offset, _)| *offset);
+    let transitions = times
+        .into_iter()
+        .zip(indices)
+        .map(|(time, index)| (time, types[usize::from(*index)].0))
+        .collect();
+    Some(TimeZone::Tzif(TzifZone {
+        initial_east,
+        transitions,
+        footer,
+    }))
+}
+
+#[cfg(test)]
+mod timezone_tests {
+    use super::*;
+
+    #[test]
+    fn posix_offsets_and_dst_rules_follow_the_seconds_east_convention() {
+        let fixed = parse_posix("TST-3:30").unwrap();
+        assert_eq!(fixed.offset_seconds_at(0), 3 * 3_600 + 1_800);
+        let utc = parse_posix("UTC0").unwrap();
+        assert_eq!(utc.offset_seconds_at(0), 0);
+        assert_eq!(local_offset_ms_for(&utc, 1_000), Some(0));
+        // US Eastern: standard -5h, daylight -4h, second Sunday of March to
+        // first Sunday of November.
+        let eastern = parse_posix("EST5EDT,M3.2.0,M11.1.0").unwrap();
+        let winter = days_from_civil(2026, 1, 15) * 86_400;
+        let summer = days_from_civil(2026, 7, 15) * 86_400;
+        assert_eq!(eastern.offset_seconds_at(winter), -5 * 3_600);
+        assert_eq!(eastern.offset_seconds_at(summer), -4 * 3_600);
+        // 2026-03-08 07:00 UTC is the transition into daylight time.
+        let transition = days_from_civil(2026, 3, 8) * 86_400 + 7 * 3_600;
+        assert_eq!(eastern.offset_seconds_at(transition - 1), -5 * 3_600);
+        assert_eq!(eastern.offset_seconds_at(transition), -4 * 3_600);
+    }
+
+    #[test]
+    fn tzif_parser_reads_a_minimal_transition_table_and_footer() {
+        let mut bytes = vec![0u8; 44];
+        bytes[..4].copy_from_slice(b"TZif");
+        bytes[4] = b'2';
+        // One transition at 1000, two types (standard +1800, daylight +3600).
+        let counts = [0u32, 0, 0, 1, 2, 0];
+        for (index, value) in counts.iter().enumerate() {
+            let offset = 20 + index * 4;
+            bytes[offset..offset + 4].copy_from_slice(&value.to_be_bytes());
+        }
+        bytes.extend_from_slice(&1000i32.to_be_bytes());
+        bytes.push(1);
+        bytes.extend_from_slice(&1800i32.to_be_bytes());
+        bytes.extend_from_slice(&[0, 0]);
+        bytes.extend_from_slice(&3600i32.to_be_bytes());
+        bytes.extend_from_slice(&[1, 0]);
+        // Second header and 64-bit block.
+        let mut second = vec![0u8; 44];
+        second[..4].copy_from_slice(b"TZif");
+        second[4] = b'2';
+        let counts = [0u32, 0, 0, 1, 2, 0];
+        for (index, value) in counts.iter().enumerate() {
+            let offset = 20 + index * 4;
+            second[offset..offset + 4].copy_from_slice(&value.to_be_bytes());
+        }
+        bytes.extend_from_slice(&second);
+        bytes.extend_from_slice(&1000i64.to_be_bytes());
+        bytes.push(1);
+        bytes.extend_from_slice(&1800i32.to_be_bytes());
+        bytes.extend_from_slice(&[0, 0]);
+        bytes.extend_from_slice(&3600i32.to_be_bytes());
+        bytes.extend_from_slice(&[1, 0]);
+        bytes.extend_from_slice(b"\nUTC0\n");
+        let zone = parse_tzif(&bytes).unwrap();
+        assert_eq!(zone.offset_seconds_at(0), 1800);
+        assert_eq!(zone.offset_seconds_at(2000), 3600);
+    }
+
+    #[test]
+    fn localtime_and_utc_round_trip_with_the_system_zone() {
+        let value = "2026-07-15 12:00:00";
+        let parsed = parse_iso(value).unwrap();
+        let local = apply_modifier("localtime", false, parsed, &mut false).unwrap();
+        let back = apply_modifier("utc", false, local, &mut false).unwrap();
+        assert_eq!(back, parsed);
+    }
+}
+
+fn local_offset_ms_for(zone: &TimeZone, utc_millis: i64) -> Option<i64> {
+    zone.offset_seconds_at(utc_millis.div_euclid(MS_SECOND))
+        .checked_mul(MS_SECOND)
 }

@@ -216,6 +216,9 @@ pub struct ColumnDef {
     pub autoincrement: bool,
     /// Optional declared column collation (`None` means default BINARY).
     pub collation: Option<Collation>,
+    /// Hidden virtual-table column, excluded from `*` expansion but addressable
+    /// by name (used by JSON table-valued functions).
+    pub hidden: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -1140,6 +1140,7 @@ impl Catalog {
                         default,
                         autoincrement,
                         collation,
+                        hidden: false,
                     });
                 }
                 "CONS" => {

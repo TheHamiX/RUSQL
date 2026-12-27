@@ -262,8 +262,10 @@ pub fn scan_source(
                     }
                 }
                 for (i, c) in table.columns.iter().enumerate() {
-                    projections.push(BoundExpr::Column(i));
-                    columns.push(c.name.clone());
+                    if !c.hidden {
+                        projections.push(BoundExpr::Column(i));
+                        columns.push(c.name.clone());
+                    }
                 }
             }
             SelectItem::Expr { expr, alias } => {

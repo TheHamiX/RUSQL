@@ -1870,7 +1870,9 @@ fn required_columns_for_index(
         match item {
             crate::ast::SelectItem::Star => {
                 for column in &table.columns {
-                    required.insert(column.name.to_ascii_lowercase());
+                    if !column.hidden {
+                        required.insert(column.name.to_ascii_lowercase());
+                    }
                 }
             }
             crate::ast::SelectItem::QualifiedStar(name) => {
@@ -1881,7 +1883,9 @@ fn required_columns_for_index(
                     return None;
                 }
                 for column in &table.columns {
-                    required.insert(column.name.to_ascii_lowercase());
+                    if !column.hidden {
+                        required.insert(column.name.to_ascii_lowercase());
+                    }
                 }
             }
             crate::ast::SelectItem::Expr { expr, .. } => pending.push(expr),

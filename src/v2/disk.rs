@@ -4710,6 +4710,7 @@ fn create_table_as_disk(
             default: None,
             autoincrement: false,
             collation: None,
+            hidden: false,
         })
         .collect();
     let tid = TableId(tx.allocate_table()?);

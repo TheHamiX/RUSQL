@@ -556,6 +556,36 @@ impl Parser {
             }
         }
         self.expect_symbol(Sym::RParen)?;
+        if !self.sqlite_schema {
+            let mut without_rowid = false;
+            let mut strict = false;
+            loop {
+                if !without_rowid && self.match_word("without") {
+                    self.expect_word("rowid")?;
+                    without_rowid = true;
+                } else if !strict && self.match_word("strict") {
+                    strict = true;
+                } else {
+                    break;
+                }
+                if !self.match_symbol(Sym::Comma) {
+                    break;
+                }
+            }
+            if without_rowid {
+                let has_pk = columns.iter().any(|column| column.primary_key)
+                    || constraints.iter().any(has_primary_key);
+                if !has_pk {
+                    return Err(Error::new("WITHOUT ROWID requires a PRIMARY KEY"));
+                }
+                if columns.iter().any(|column| column.autoincrement) {
+                    return Err(Error::new(
+                        "AUTOINCREMENT is not allowed on WITHOUT ROWID tables",
+                    ));
+                }
+            }
+            let _ = strict;
+        }
         if constraints.is_empty() {
             Ok(Statement::CreateTable {
                 name,
@@ -574,7 +604,15 @@ impl Parser {
         }
     }
 
-    fn parse_if_not_exists(&mut self) -> Result<bool> {
+    fn has_primary_key(constraint: &TableConstraint) -> bool {
+    match constraint {
+        TableConstraint::PrimaryKey { .. } => true,
+        TableConstraint::Named { constraint, .. } => has_primary_key(constraint),
+        _ => false,
+    }
+}
+
+fn parse_if_not_exists(&mut self) -> Result<bool> {
         if self.match_word("if") {
             self.expect_word("not")?;
             self.expect_word("exists")?;
@@ -706,6 +744,7 @@ impl Parser {
             default: None,
             autoincrement: false,
             collation: None,
+            hidden: false,
         };
         let mut constraints = Vec::new();
         loop {

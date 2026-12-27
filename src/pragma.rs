@@ -370,6 +370,7 @@ pub(crate) fn rows(
                 Some(table) => table
                     .columns
                     .iter()
+                    .filter(|column| !column.hidden)
                     .enumerate()
                     .map(|(index, column)| {
                         vec![
@@ -400,7 +401,7 @@ pub(crate) fn rows(
                             Value::Integer(i64::from(column.not_null)),
                             column.default.as_ref().map_or(Value::Null, default_text),
                             Value::Integer(i64::from(column.primary_key)),
-                            Value::Integer(0),
+                            Value::Integer(i64::from(column.hidden)),
                         ]
                     })
                     .collect(),
