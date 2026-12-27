@@ -26,11 +26,12 @@ fn query_analysis_reports_plan_counters_costs_and_index_advice() {
         assert!(analyzed.counters.work_steps > 0);
         assert!(!analyzed.plan.is_empty());
         assert!(analyzed.plan[0].estimated_rows.is_some());
-        assert!(analyzed
-            .plan
-            .iter()
-            .any(|step| step.cost.is_some()));
-        assert!(analyzed.suggestions.is_empty(), "{:?}", analyzed.suggestions);
+        assert!(analyzed.plan.iter().any(|step| step.cost.is_some()));
+        assert!(
+            analyzed.suggestions.is_empty(),
+            "{:?}",
+            analyzed.suggestions
+        );
         let json = analyzed.to_json_string();
         for key in ["plan", "counters", "suggestions", "commit_seq"] {
             assert!(json.contains(&format!("\"{key}\"")), "{json}");
@@ -52,9 +53,8 @@ fn query_analysis_reports_plan_counters_costs_and_index_advice() {
             .is_err());
     }
     let mut session = Session::open(&path, Policy::default()).unwrap();
-    let reply = session.handle(
-        r#"{"op":"analyze","sql":"SELECT score FROM items WHERE score = ?","params":[2]}"#,
-    );
+    let reply = session
+        .handle(r#"{"op":"analyze","sql":"SELECT score FROM items WHERE score = ?","params":[2]}"#);
     assert!(reply.contains(r#""ok":true"#), "{reply}");
     assert!(reply.contains(r#""plan""#), "{reply}");
     assert!(reply.contains(r#""suggestions""#), "{reply}");

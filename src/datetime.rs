@@ -1044,11 +1044,7 @@ fn skip_tz_name(bytes: &[u8], at: &mut usize) -> std::result::Result<(), ()> {
     Ok(())
 }
 
-fn parse_digits(
-    bytes: &[u8],
-    at: &mut usize,
-    max_digits: usize,
-) -> std::result::Result<i64, ()> {
+fn parse_digits(bytes: &[u8], at: &mut usize, max_digits: usize) -> std::result::Result<i64, ()> {
     let start = *at;
     let mut value = 0i64;
     while *at < bytes.len() && bytes[*at].is_ascii_digit() && *at - start < max_digits {

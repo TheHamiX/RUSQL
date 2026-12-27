@@ -520,9 +520,7 @@ impl Session {
             Parameters::Positional(v) => {
                 crate::params::Bindings::positional(&prepared.inner.parameters, v)?
             }
-            Parameters::Named(v) => {
-                crate::params::Bindings::named(&prepared.inner.parameters, v)?
-            }
+            Parameters::Named(v) => crate::params::Bindings::named(&prepared.inner.parameters, v)?,
         };
         let analysis =
             crate::analysis::analyze_bound(snapshot, &prepared.inner.statement, &bindings)?;
