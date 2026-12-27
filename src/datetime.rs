@@ -1341,7 +1341,8 @@ mod timezone_tests {
         bytes.extend_from_slice(b"\nUTC0\n");
         let zone = parse_tzif(&bytes).unwrap();
         assert_eq!(zone.offset_seconds_at(0), 1800);
-        assert_eq!(zone.offset_seconds_at(2000), 3600);
+        assert_eq!(zone.offset_seconds_at(1000), 3600);
+        assert_eq!(zone.offset_seconds_at(2000), 0);
     }
 
     #[test]
