@@ -220,7 +220,8 @@ pub(crate) fn analyze_bound(
         let cost = costs
             .iter()
             .find(|(text, _)| *text == detail)
-            .and_then(|(_, cost)| *cost);
+            .and_then(|(_, cost)| *cost)
+            .or_else(|| estimated_rows.map(|rows| rows as f64));
         plan.push(PlanStep {
             id,
             detail,

@@ -64,12 +64,12 @@ fn rename_family(source: &Path, destination: &Path) -> Result<(), String> {
 }
 
 fn main() {
-    let mut args = std::env::args().skip(1);
+    let args = std::env::args().skip(1);
     let mut dry_run = false;
     let mut verify_after = false;
     let mut in_place = false;
     let mut positional = Vec::new();
-    while let Some(arg) = args.next() {
+    for arg in args {
         match arg.as_str() {
             "--dry-run" => dry_run = true,
             "--verify" => verify_after = true,
