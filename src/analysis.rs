@@ -5,10 +5,10 @@ use crate::catalog::{Catalog, Table};
 use crate::error::{Error, Result};
 use crate::json::{render_compact, Json};
 use crate::params::Bindings;
-use crate::v2::disk::Snapshot;
-use crate::v2::disk_query::DiskRead;
 use crate::storage::io::io_counters;
 use crate::storage::pager::cache_counters;
+use crate::v2::disk::Snapshot;
+use crate::v2::disk_query::DiskRead;
 use crate::{QueryResult, Value};
 use std::collections::BTreeMap;
 
@@ -161,7 +161,9 @@ pub(crate) fn analyze_bound(
         return Err(Error::new("analyze expects a query, not EXPLAIN"));
     }
     if !crate::query::is_read(statement) {
-        return Err(Error::new("expected one SELECT, WITH query or VALUES statement"));
+        return Err(Error::new(
+            "expected one SELECT, WITH query or VALUES statement",
+        ));
     }
     let (hits_before, misses_before) = cache_counters();
     let io_before = io_counters();
@@ -191,8 +193,8 @@ pub(crate) fn analyze_bound(
     let QueryResult::Select { rows, .. } = explain_result else {
         return Err(Error::new("EXPLAIN did not return plan rows"));
     };
-    let costs = crate::explain::step_costs(snapshot.catalog(), statement, bindings)
-        .unwrap_or_default();
+    let costs =
+        crate::explain::step_costs(snapshot.catalog(), statement, bindings).unwrap_or_default();
     let mut plan = Vec::with_capacity(rows.len());
     for row in rows {
         if row.len() < 4 {
@@ -443,12 +445,8 @@ fn collect_predicate_expr(
         }
         Expr::Binary { left, op, right } => {
             let (column, equality) = match (is_column(left), is_column(right)) {
-                (Some(column), None) if is_constant(right) => {
-                    (column, matches!(op, BinaryOp::Eq))
-                }
-                (None, Some(column)) if is_constant(left) => {
-                    (column, matches!(op, BinaryOp::Eq))
-                }
+                (Some(column), None) if is_constant(right) => (column, matches!(op, BinaryOp::Eq)),
+                (None, Some(column)) if is_constant(left) => (column, matches!(op, BinaryOp::Eq)),
                 _ => return,
             };
             let range = matches!(
@@ -568,9 +566,11 @@ fn resolve_column<'a>(
 }
 
 fn leading_indexed(table: &Table, column: &str) -> bool {
-    if table.columns.iter().any(|candidate| {
-        candidate.primary_key && candidate.name.eq_ignore_ascii_case(column)
-    }) {
+    if table
+        .columns
+        .iter()
+        .any(|candidate| candidate.primary_key && candidate.name.eq_ignore_ascii_case(column))
+    {
         return true;
     }
     if table.indexes.values().any(|index| {
