@@ -23,7 +23,9 @@ fn branch_stages_diff_approves_and_commits_atomically() {
     assert_eq!(branch.base_seq(), base);
     assert_eq!(branch.name(), "feature");
     branch
-        .execute_sql("UPDATE items SET name = 'ONE' WHERE id = 1; INSERT INTO items VALUES(3, 'three')")
+        .execute_sql(
+            "UPDATE items SET name = 'ONE' WHERE id = 1; INSERT INTO items VALUES(3, 'three')",
+        )
         .unwrap();
     assert_eq!(
         branch
@@ -80,14 +82,24 @@ fn branch_conflicts_and_discards_leave_the_main_line_unchanged() {
     assert_eq!(error.kind, ErrorKind::RetryConflict);
 
     let mut discarded = main.branch("scratch").unwrap();
-    assert!(discarded.audit_log().iter().any(|entry| entry.action == "branch"));
+    assert!(discarded
+        .audit_log()
+        .iter()
+        .any(|entry| entry.action == "branch"));
     discarded
         .execute_sql("INSERT INTO items VALUES(9, 'gone')")
         .unwrap();
     let audit = discarded.discard();
     assert!(audit.iter().any(|entry| entry.action == "discard"));
     assert!(audit.iter().any(|entry| entry.action == "statement"));
-    assert_eq!(main.query("SELECT COUNT(*) FROM items").unwrap().next().unwrap().unwrap(), vec![Value::Integer(3)]);
+    assert_eq!(
+        main.query("SELECT COUNT(*) FROM items")
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap(),
+        vec![Value::Integer(3)]
+    );
     std::fs::remove_dir_all(&directory).unwrap();
 }
 

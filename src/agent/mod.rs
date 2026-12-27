@@ -420,10 +420,9 @@ impl Session {
                 "session wall-clock deadline reached",
             ));
         }
-        let deadline = session_deadline.map_or(
-            Instant::now() + self.policy.timeout,
-            |session| (Instant::now() + self.policy.timeout).min(session),
-        );
+        let deadline = session_deadline.map_or(Instant::now() + self.policy.timeout, |session| {
+            (Instant::now() + self.policy.timeout).min(session)
+        });
         let mut snapshot = match &mut self.source {
             Source::Reader(s) => {
                 if get(args, "preview_id").is_some() {

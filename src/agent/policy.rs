@@ -29,9 +29,13 @@ impl Compiled {
             if table.is_empty() || predicate.is_empty() {
                 return Err(invalid("row filter requires a table and predicate"));
             }
-            let sql = format!("SELECT * FROM \"{}\" WHERE {predicate}", table.replace('"', "\"\""));
-            let parsed = crate::parser::parse_statements(&sql)
-                .map_err(|error| Failure::new("sql_error", format!("invalid row filter: {error}")))?;
+            let sql = format!(
+                "SELECT * FROM \"{}\" WHERE {predicate}",
+                table.replace('"', "\"\"")
+            );
+            let parsed = crate::parser::parse_statements(&sql).map_err(|error| {
+                Failure::new("sql_error", format!("invalid row filter: {error}"))
+            })?;
             let where_clause = match parsed.as_slice() {
                 [Statement::Select(select)] => select.where_clause.clone(),
                 _ => return Err(invalid("row filter must be one boolean predicate")),
@@ -183,12 +187,8 @@ impl Compiled {
 
     pub(super) fn check_write(&self, statement: &Statement) -> Reply<()> {
         match statement {
-            Statement::Insert {
-                table, columns, ..
-            }
-            | Statement::InsertSelect {
-                table, columns, ..
-            } => {
+            Statement::Insert { table, columns, .. }
+            | Statement::InsertSelect { table, columns, .. } => {
                 let hidden = self.hidden_for(table);
                 if hidden.is_empty() {
                     return Ok(());
@@ -198,11 +198,10 @@ impl Compiled {
                         "INSERT must name only visible columns when columns are hidden",
                     ));
                 }
-                if columns.iter().any(|column| {
-                    hidden
-                        .iter()
-                        .any(|name| name.eq_ignore_ascii_case(column))
-                }) {
+                if columns
+                    .iter()
+                    .any(|column| hidden.iter().any(|name| name.eq_ignore_ascii_case(column)))
+                {
                     return Err(denied("column is hidden by policy"));
                 }
                 Ok(())
@@ -385,7 +384,10 @@ fn qualify_expr(expr: &mut Expr, label: &str) {
                 qualify_expr(else_expr, label);
             }
         }
-        Expr::ScalarSubquery(_) | Expr::Exists(_) | Expr::Parameter(_) | Expr::Literal(_)
+        Expr::ScalarSubquery(_)
+        | Expr::Exists(_)
+        | Expr::Parameter(_)
+        | Expr::Literal(_)
         | Expr::Star => {}
     }
 }

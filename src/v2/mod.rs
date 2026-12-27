@@ -1,9 +1,9 @@
 //! Disk-backed SQL with stable identities, atomic durable commits and immutable
 //! snapshots. `Database` and `Snapshot` use authoritative disk roots. The explicit
 //! `MemoryDatabase` and `MemorySnapshot` reference adapter uses resident catalogs.
+pub mod branch;
 mod codec;
 pub mod disk;
-pub mod branch;
 mod disk_delta;
 pub use disk::{Database, Snapshot};
 pub mod disk_query;

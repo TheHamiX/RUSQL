@@ -60,9 +60,8 @@ impl Writer {
             Database::open_existing_with_options(path, options)?
         };
         db.snapshot()?.restrict_tables(&policy.tables)?;
-        let compiled = super::policy::Compiled::new(policy).map_err(|error| {
-            DatabaseError::new(crate::v2::ErrorKind::Sql, error.message)
-        })?;
+        let compiled = super::policy::Compiled::new(policy)
+            .map_err(|error| DatabaseError::new(crate::v2::ErrorKind::Sql, error.message))?;
         Ok(Self {
             reader: db.connect()?,
             db,
@@ -137,10 +136,7 @@ impl Writer {
             self.commit_times
                 .retain(|time| time.elapsed() < Duration::from_secs(60));
             if self.commit_times.len() >= limit {
-                return Err(Failure::new(
-                    "rate_limited",
-                    "commit rate limit exceeded",
-                ));
+                return Err(Failure::new("rate_limited", "commit rate limit exceeded"));
             }
         }
         // Consume the review handle once, even if storage reports an unknown

@@ -79,7 +79,8 @@ impl Branch {
                 .map(|time| time.as_nanos())
                 .unwrap_or(0)
         ));
-        std::fs::create_dir_all(&directory).map_err(|error| Error::new(ErrorKind::Sql, error.to_string()))?;
+        std::fs::create_dir_all(&directory)
+            .map_err(|error| Error::new(ErrorKind::Sql, error.to_string()))?;
         let source = directory.join("base.snapshot");
         let destination = directory.join("branch.db");
         let result = (|| -> Result<Database> {
@@ -260,7 +261,10 @@ impl Branch {
             }
         }
         let receipt = main.commit()?;
-        self.record("commit", format!("published commit_seq {}", receipt.commit_seq));
+        self.record(
+            "commit",
+            format!("published commit_seq {}", receipt.commit_seq),
+        );
         Ok(receipt)
     }
     /// Discard the branch and return its complete audit trail.
@@ -371,7 +375,11 @@ fn diff_table(
                 main.insert(canonical(&[value.clone()]), row);
             }
         }
-        let mut keys = branch.keys().chain(main.keys()).cloned().collect::<Vec<_>>();
+        let mut keys = branch
+            .keys()
+            .chain(main.keys())
+            .cloned()
+            .collect::<Vec<_>>();
         keys.sort();
         keys.dedup();
         for key in keys {
@@ -407,7 +415,11 @@ fn diff_table(
         .into_iter()
         .map(|row| (canonical(&row), row))
         .collect::<BTreeMap<_, _>>();
-    let mut keys = branch.keys().chain(main.keys()).cloned().collect::<Vec<_>>();
+    let mut keys = branch
+        .keys()
+        .chain(main.keys())
+        .cloned()
+        .collect::<Vec<_>>();
     keys.sort();
     keys.dedup();
     for key in keys {

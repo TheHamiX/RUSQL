@@ -52,16 +52,18 @@ fn row_filters_column_masking_hiding_and_audit_are_enforced_on_reads() {
     let mut session = Session::open(&path, policy).unwrap();
     let reply = session.handle(r#"{"op":"query","sql":"SELECT * FROM items ORDER BY id"}"#);
     assert!(reply.contains(r#""ok":true"#), "{reply}");
-    assert!(reply.contains(r#""columns":["id","owner","score"]"#), "{reply}");
+    assert!(
+        reply.contains(r#""columns":["id","owner","score"]"#),
+        "{reply}"
+    );
     assert!(reply.contains(r#""rows":[[1,"alice",0]]"#), "{reply}");
     let count = session.handle(r#"{"op":"query","sql":"SELECT COUNT(*) FROM items"}"#);
     assert!(count.contains(r#""rows":[[1]]"#), "{count}");
     let schema = session.handle(r#"{"op":"schema"}"#);
     assert!(!schema.contains("\"secret\""), "{schema}");
     assert!(schema.contains("\"score\""), "{schema}");
-    let filtered = session.handle(
-        r#"{"op":"query","sql":"SELECT id FROM items WHERE owner = 'bob'"}"#,
-    );
+    let filtered =
+        session.handle(r#"{"op":"query","sql":"SELECT id FROM items WHERE owner = 'bob'"}"#);
     assert!(filtered.contains(r#""rows":[]"#), "{filtered}");
     assert_eq!(session.audit_log().len(), 4);
     assert!(session.audit_log().iter().all(|entry| entry.ok));
