@@ -17,6 +17,10 @@ directory per database and never edit live sidecars by hand.
   crash consistency is guaranteed.
 - `PRAGMA journal_mode` reports `wal`; `PRAGMA wal_checkpoint` forces a
   checkpoint on an otherwise idle connection.
+- Connections sharing one `Database` can call `Database::commit_group(&mut
+  [&mut first, &mut second])` to publish independent transactions with one WAL
+  sync; each connection's transaction still commits atomically and receipts
+  return only after the shared sync.
 - `rusql DB --verify-storage` and `--recovery-report` are read-only diagnostics
   that never take owner locks.
 

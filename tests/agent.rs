@@ -293,6 +293,15 @@ fn mcp_commit_obeys_the_same_host_approval_and_discard_does_not_prompt() {
         .contains(r#""rows":[[2]]"#));
 }
 
+fn mcp_exchange(input: &mut impl Write, output: &mut impl BufRead, line: &str) -> String {
+    writeln!(input, "{line}").unwrap();
+    input.flush().unwrap();
+    let mut response = String::new();
+    output.read_line(&mut response).unwrap();
+    assert!(!response.is_empty(), "MCP server closed the transport");
+    response
+}
+
 #[test]
 fn mcp_client_elicitation_approves_or_declines_commits() {
     let db = TestDb::new("mcp-elicit");
@@ -307,15 +316,9 @@ fn mcp_client_elicitation_approves_or_declines_commits() {
         .unwrap();
     let mut input = std::io::BufWriter::new(child.stdin.take().unwrap());
     let mut output = std::io::BufReader::new(child.stdout.take().unwrap());
-    let mut exchange = |line: &str| -> String {
-        writeln!(input, "{line}").unwrap();
-        input.flush().unwrap();
-        let mut response = String::new();
-        output.read_line(&mut response).unwrap();
-        assert!(!response.is_empty(), "MCP server closed the transport");
-        response
-    };
-    let init = exchange(
+    let init = mcp_exchange(
+        &mut input,
+        &mut output,
         r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":{"name":"test","version":"1"},"capabilities":{"elicitation":{}}}}"#,
     );
     assert!(
@@ -329,7 +332,9 @@ fn mcp_client_elicitation_approves_or_declines_commits() {
     .unwrap();
     input.flush().unwrap();
 
-    let preview = exchange(
+    let preview = mcp_exchange(
+        &mut input,
+        &mut output,
         r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"rusql_preview","arguments":{"statements":[{"sql":"DELETE FROM items WHERE id=2","expect_rows":1}]}}}"#,
     );
     let preview_id = preview
@@ -359,14 +364,20 @@ fn mcp_client_elicitation_approves_or_declines_commits() {
         .next()
         .unwrap()
         .to_string();
-    let accepted = exchange(&format!(
-        r#"{{"jsonrpc":"2.0","id":"{server_id}","result":{{"action":"accept","content":{{"approve":true}}}}}}"#
-    ));
+    let accepted = mcp_exchange(
+        &mut input,
+        &mut output,
+        &format!(
+            r#"{{"jsonrpc":"2.0","id":"{server_id}","result":{{"action":"accept","content":{{"approve":true}}}}}}"#
+        ),
+    );
     assert!(accepted.contains("\"id\":3"), "{accepted}");
     assert!(!accepted.contains("\"isError\":true"), "{accepted}");
     assert!(accepted.contains("\"commit_seq\""), "{accepted}");
 
-    let preview = exchange(
+    let preview = mcp_exchange(
+        &mut input,
+        &mut output,
         r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"rusql_preview","arguments":{"statements":[{"sql":"DELETE FROM items WHERE id=1","expect_rows":1}]}}}"#,
     );
     let preview_id = preview
@@ -392,9 +403,13 @@ fn mcp_client_elicitation_approves_or_declines_commits() {
         .next()
         .unwrap()
         .to_string();
-    let declined = exchange(&format!(
-        r#"{{"jsonrpc":"2.0","id":"{server_id}","result":{{"action":"decline"}}}}"#
-    ));
+    let declined = mcp_exchange(
+        &mut input,
+        &mut output,
+        &format!(
+            r#"{{"jsonrpc":"2.0","id":"{server_id}","result":{{"action":"decline"}}}}"#
+        ),
+    );
     assert!(declined.contains("\"id\":5"), "{declined}");
     assert!(declined.contains("\"isError\":true"), "{declined}");
     assert!(declined.contains("approval_denied"), "{declined}");

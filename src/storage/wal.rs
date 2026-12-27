@@ -589,9 +589,6 @@ impl DurableLog {
     pub(crate) fn set_sync_commits(&mut self, sync: bool) {
         self.sync_commits = sync;
     }
-    pub(crate) fn sync_commits(&self) -> bool {
-        self.sync_commits
-    }
     /// LSN known durable after the last explicit journal sync or recovery.
     pub(crate) fn synced_lsn(&self) -> u64 {
         self.synced_lsn

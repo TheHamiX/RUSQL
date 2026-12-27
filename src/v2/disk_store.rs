@@ -726,9 +726,6 @@ impl DiskStore {
     pub(crate) fn synced_wal_lsn(&self) -> u64 {
         self.log.synced_lsn()
     }
-    pub(crate) fn wal_lsn(&self) -> u64 {
-        self.log.durable_lsn()
-    }
     /// Sync the WAL once for every frame appended up to `lsn`.
     pub(crate) fn sync_wal_to(&mut self, lsn: u64) -> StorageResult<()> {
         self.log.sync_to(lsn)

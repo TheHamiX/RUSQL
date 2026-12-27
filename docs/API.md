@@ -11,7 +11,7 @@ The supported Rust surface is:
   `recovery_report`, `recovery_report_file`, `oldest_pinned_commit_seq`,
   `active_writers`, `snapshot_metrics`, `resource_stats`, `dump_sql`,
   `restore_sql`, `schema_sql`, `analyze_query`, `analyze_query_named`, `branch`,
-  `branch_at`; `Snapshot::analyze_query`, `Snapshot::branch`.
+  `branch_at`, `commit_group`; `Snapshot::analyze_query`, `Snapshot::branch`.
 - `rusql::analysis` (`QueryAnalysis`, `PlanStep`, `QueryCounters`,
   `IndexSuggestion`), `rusql::v2::branch` (`Branch`, `BranchDiff`, `RowChange`,
   `AuditEntry`) and `rusql::sdk` (`ConnectOptions`, `Migration`, query helpers).

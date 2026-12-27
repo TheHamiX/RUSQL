@@ -2508,13 +2508,13 @@ impl Database {
             .iter()
             .map(|database| database.pragmas.synchronous)
             .collect::<Vec<_>>();
-        for index in 0..connections.len() {
-            connections[index].pragmas.synchronous = SyncMode::Normal;
+        for database in connections.iter_mut() {
+            database.pragmas.synchronous = SyncMode::Normal;
         }
         let mut receipts = Vec::with_capacity(connections.len());
         let mut first_error = None;
-        for index in 0..connections.len() {
-            match connections[index].commit() {
+        for database in connections.iter_mut() {
+            match database.commit() {
                 Ok(receipt) => receipts.push(receipt),
                 Err(error) => {
                     first_error = Some(error);
@@ -2522,8 +2522,8 @@ impl Database {
                 }
             }
         }
-        for (index, mode) in modes.into_iter().enumerate() {
-            connections[index].pragmas.synchronous = mode;
+        for (database, mode) in connections.iter_mut().zip(modes) {
+            database.pragmas.synchronous = mode;
         }
         let sync_result = if let Some(target) = receipts.iter().map(|receipt| receipt.durable_lsn).max()
         {
