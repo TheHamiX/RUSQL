@@ -32,16 +32,30 @@ dropped/reordered fsyncs, recovery-boundary crashes compared with a clean run),
 plus `concurrent_writers_stress_target` in `tests/fuzz_stress.rs` and updated
 `tests/wal_recovery.rs`, `tests/storage_contract.rs` and `tests/fuzz_storage.rs`.
 
-Uncommitted follow-up improvements on top of that verified tree: a rebased
-multi-writer commit now returns replaced pages to the free list when its
-connection is the only active writer, transaction views cache and restore the
-index-layout and MVC1 markers across statement/savepoint rollback, committed
-generations seed those marker cells for the next snapshot, internal
-transaction reads and commit-delta snapshots skip per-call presence locks, and
-the read-only coexistence lock retry distinguishes contention from other lock
-errors. A lone-rebase page-reclaim test was added to `tests/disk_writers.rs`;
-the marker-hint and transient-snapshot paths are exercised by the existing
-storage suites. These changes await the next CI run.
+Follow-up improvements committed on `storage-wave` (through commit `01cdd06`)
+build on that verified tree: a rebased multi-writer commit returns replaced
+pages to the free list when its connection is the only active writer,
+transaction views cache and restore the index-layout and MVC1 markers across
+statement/savepoint rollback, committed generations seed those marker cells for
+the next snapshot, internal transaction reads and commit-delta snapshots skip
+per-call presence locks, and the read-only coexistence lock retry distinguishes
+contention from other lock errors. A lone-rebase page-reclaim test was added to
+`tests/disk_writers.rs`; the marker-hint and transient-snapshot paths are
+exercised by the existing storage suites.
+
+Feature follow-up on the same branch added timezone-aware `localtime`/`utc`,
+hidden JSON table-function columns, `WITHOUT ROWID`/`STRICT` creation using the
+documented native layout, `PRAGMA synchronous`/`wal_checkpoint`/`format_version`,
+structured query analysis with index advice (`tests/query_analysis.rs`),
+agent row/column policies, quotas, rate limits, deadlines and audit
+(`tests/agent_policies.rs`), snapshot branches with diff/approval/audit
+(`tests/branching.rs`), and MCP resources/prompts/progress plus HTTP transport.
+The temporary `wave-check` workflow verified commit `01cdd06`: formatting,
+denied-warning Clippy, 72 library tests, the agent, policy, branching, date/time,
+JSON table, pragma, query-analysis, schema parser and access-cost suites,
+19 agent protocol tests, the reviewed-agent host driver, the interactive shell
+and the Python SDK smoke test all passed. The full Linux/macOS/Windows matrix
+for the final branch tree is started on this commit.
 
 ## Merged main history
 
