@@ -723,6 +723,16 @@ impl DiskStore {
         self.log.set_sync_commits(sync_wal);
         self.sync_pages = sync_pages;
     }
+    pub(crate) fn synced_wal_lsn(&self) -> u64 {
+        self.log.synced_lsn()
+    }
+    pub(crate) fn wal_lsn(&self) -> u64 {
+        self.log.durable_lsn()
+    }
+    /// Sync the WAL once for every frame appended up to `lsn`.
+    pub(crate) fn sync_wal_to(&mut self, lsn: u64) -> StorageResult<()> {
+        self.log.sync_to(lsn)
+    }
 }
 impl DiskSnapshot {
     /// Reject exports into this live database's journal or recovery files,

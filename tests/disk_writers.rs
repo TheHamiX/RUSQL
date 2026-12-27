@@ -357,6 +357,47 @@ fn lone_rebased_commit_reclaims_its_replaced_pages() {
 }
 
 #[test]
+fn group_commit_coalesces_wal_syncs_across_connections() {
+    use rusql::storage::wal::WalBarrier;
+    use std::sync::{atomic::AtomicUsize, Arc};
+    let temp = Temp::new();
+    let path = temp.db();
+    let mut db = setup(&path);
+    let mut first = db.connect().unwrap();
+    let mut second = db.connect().unwrap();
+    first.begin().unwrap();
+    second.begin().unwrap();
+    first
+        .execute_sql("UPDATE a SET v = 'g1' WHERE id = 1")
+        .unwrap();
+    second
+        .execute_sql("UPDATE b SET v = 'g2' WHERE id = 1")
+        .unwrap();
+    let syncs = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&syncs);
+    db.set_storage_observer(Some(Arc::new(move |barrier| {
+        if barrier == WalBarrier::AfterSync {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(())
+    })))
+    .unwrap();
+    let receipts = Database::commit_group(&mut [&mut first, &mut second]).unwrap();
+    assert_eq!(receipts.len(), 2);
+    assert_eq!(syncs.load(Ordering::SeqCst), 1, "one group WAL sync");
+    drop((first, second));
+    let mut reader = db.connect().unwrap();
+    assert_eq!(
+        rows(&mut reader, "SELECT v FROM a WHERE id = 1"),
+        vec![vec![Value::Text("g1".into())]]
+    );
+    assert_eq!(
+        rows(&mut reader, "SELECT v FROM b WHERE id = 1"),
+        vec![vec![Value::Text("g2".into())]]
+    );
+}
+
+#[test]
 fn active_writers_pragma_is_read_only_and_available_in_other_engines() {
     let temp = Temp::new();
     let path = temp.db();

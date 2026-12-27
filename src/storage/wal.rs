@@ -251,6 +251,7 @@ pub struct DurableLog {
     database_id: [u8; 16],
     seq: u64,
     durable_lsn: u64,
+    synced_lsn: u64,
     recovery_bytes: usize,
     max_payload: usize,
     poisoned: bool,
@@ -549,6 +550,7 @@ impl DurableLog {
                         database_id,
                         seq,
                         durable_lsn,
+                        synced_lsn: durable_lsn,
                         recovery_bytes,
                         max_payload: max_payload_bytes,
                         poisoned: false,
@@ -586,6 +588,38 @@ impl DurableLog {
     /// Whether `append` syncs the journal before acknowledging a commit.
     pub(crate) fn set_sync_commits(&mut self, sync: bool) {
         self.sync_commits = sync;
+    }
+    pub(crate) fn sync_commits(&self) -> bool {
+        self.sync_commits
+    }
+    /// LSN known durable after the last explicit journal sync or recovery.
+    pub(crate) fn synced_lsn(&self) -> u64 {
+        self.synced_lsn
+    }
+    /// Coalesced group sync: sync the journal once for every frame already
+    /// written up to this point. Callers must serialize appends with this call.
+    pub(crate) fn sync_to(&mut self, lsn: u64) -> StorageResult<()> {
+        if self.synced_lsn >= lsn {
+            return Ok(());
+        }
+        if self.poisoned {
+            return Err(StorageError::new(
+                StorageErrorKind::OutcomeUnknown,
+                "connection requires recovery",
+            ));
+        }
+        self.observe(WalBarrier::BeforeSync)
+            .map_err(|e| StorageError::new(StorageErrorKind::OutcomeUnknown, e.to_string()))?;
+        self.poisoned = true;
+        let result = (|| -> io::Result<()> {
+            self.backend.sync_all()?;
+            self.observe(WalBarrier::AfterSync)?;
+            Ok(())
+        })();
+        result.map_err(|e| StorageError::new(StorageErrorKind::OutcomeUnknown, e.to_string()))?;
+        self.synced_lsn = self.durable_lsn.max(lsn);
+        self.poisoned = false;
+        Ok(())
     }
     pub fn last_commit_seq(&self) -> u64 {
         self.seq
@@ -682,6 +716,9 @@ impl DurableLog {
         result.map_err(|e| StorageError::new(StorageErrorKind::OutcomeUnknown, e.to_string()))?;
         self.seq = seq;
         self.durable_lsn = next_lsn;
+        if self.sync_commits {
+            self.synced_lsn = next_lsn;
+        }
         self.recovery_bytes += FRAME + TRAILER + payload.len();
         self.poisoned = false;
         Ok(CommitReceipt {
@@ -795,6 +832,9 @@ impl DurableLog {
         result.map_err(|e| StorageError::new(StorageErrorKind::OutcomeUnknown, e.to_string()))?;
         self.seq = seq;
         self.durable_lsn = lsn;
+        if self.sync_commits {
+            self.synced_lsn = lsn;
+        }
         self.recovery_bytes = recovery_bytes;
         self.poisoned = false;
         Ok(receipts)
@@ -852,6 +892,7 @@ impl DurableLog {
         })();
         result.map_err(|e| StorageError::new(StorageErrorKind::OutcomeUnknown, e.to_string()))?;
         self.recovery_bytes = 0;
+        self.synced_lsn = self.durable_lsn;
         self.poisoned = false;
         Ok(())
     }

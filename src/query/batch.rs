@@ -122,22 +122,22 @@ impl Batch {
         let count = rows.len();
         let mut columns = Vec::with_capacity(width);
         for index in 0..width {
-            let mut column_kind = 0;
-            for row in &rows {
-                let k = kind(&row[index]);
-                if k != 0 {
-                    if column_kind == 0 {
-                        column_kind = k;
-                    } else if column_kind != k {
-                        column_kind = 6;
-                        break;
-                    }
-                }
-            }
-            let mut nulls = vec![0; count.div_ceil(64)];
+            let mut column_kind = 0u8;
+            let mut nulls = vec![0u64; count.div_ceil(64)];
             for (i, row) in rows.iter().enumerate() {
-                if row[index].is_null() {
+                let value = &row[index];
+                if value.is_null() {
                     nulls[i / 64] |= 1 << (i % 64);
+                    continue;
+                }
+                if column_kind == 6 {
+                    continue;
+                }
+                let k = kind(value);
+                if column_kind == 0 {
+                    column_kind = k;
+                } else if column_kind != k {
+                    column_kind = 6;
                 }
             }
             let data = match column_kind {
@@ -170,15 +170,7 @@ impl Batch {
                         .collect(),
                 ),
                 4 | 5 => {
-                    let total = rows
-                        .iter()
-                        .map(|r| match &r[index] {
-                            Value::Text(s) => s.len(),
-                            Value::Blob(b) => b.len(),
-                            _ => 0,
-                        })
-                        .sum();
-                    let mut bytes = Vec::with_capacity(total);
+                    let mut bytes = Vec::new();
                     let mut offsets = Vec::with_capacity(count + 1);
                     offsets.push(0);
                     for row in &rows {

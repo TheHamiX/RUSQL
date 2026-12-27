@@ -366,7 +366,7 @@ fn elicit_commit<W: Write>(
     };
     writeln!(output, "{}", render_compact(&request_json))?;
     output.flush()?;
-    let response = match early {
+    let reply = match early {
         Some(response) => response,
         None => match receiver.recv_timeout(std::time::Duration::from_secs(60)) {
             Ok(response) => response,
@@ -380,13 +380,13 @@ fn elicit_commit<W: Write>(
             }
         },
     };
-    if elicitation_approved(&response) {
+    if elicitation_approved(&reply) {
         return Ok(None);
     }
     let _ = session.handle(&format!(
         "{{\"op\":\"discard\",\"preview_id\":\"{preview_id}\"}}"
     ));
-    let reason = if response == Json::Null {
+    let reason = if reply == Json::Null {
         "client did not approve the commit"
     } else {
         "client declined the commit"

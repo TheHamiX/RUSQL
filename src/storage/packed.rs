@@ -90,8 +90,16 @@ impl<'a> Reader<'a> {
             .ok_or_else(|| corrupt("invalid packed length"))
     }
     pub(crate) fn values(&mut self) -> StorageResult<Vec<Value>> {
+        let mut values = Vec::new();
+        self.values_into(&mut values)?;
+        Ok(values)
+    }
+    /// Decode values into an existing row buffer so repeated row decoding can
+    /// reuse its allocation instead of allocating a new vector per row.
+    pub(crate) fn values_into(&mut self, values: &mut Vec<Value>) -> StorageResult<()> {
+        values.clear();
         let count = self.count()?;
-        let mut values = Vec::with_capacity(count.min(256));
+        values.reserve(count.min(256));
         for _ in 0..count {
             values.push(match self.take(1)?[0] {
                 0 => Value::Null,
@@ -116,7 +124,7 @@ impl<'a> Reader<'a> {
                 _ => return Err(corrupt("unknown packed value tag")),
             });
         }
-        Ok(values)
+        Ok(())
     }
 }
 
@@ -140,5 +148,26 @@ mod tests {
         for bytes in [&[1, 255][..], &[1, 3, 1, 255], &[1, 4, 128], &[2, 0]] {
             assert!(Reader(bytes).values().is_err());
         }
+    }
+
+    #[test]
+    fn values_into_reuses_the_row_buffer_capacity() {
+        let row = vec![
+            Value::Integer(1),
+            Value::Text("abc".into()),
+            Value::Null,
+            Value::Blob(vec![1, 2, 3]),
+            Value::Real(1.5),
+            Value::Boolean(true),
+        ];
+        let mut bytes = Vec::new();
+        values(&mut bytes, &row, 1024).unwrap();
+        let mut buffer = Vec::new();
+        Reader(&bytes).values_into(&mut buffer).unwrap();
+        assert_eq!(buffer, row);
+        let capacity = buffer.capacity();
+        Reader(&bytes).values_into(&mut buffer).unwrap();
+        assert_eq!(buffer, row);
+        assert_eq!(buffer.capacity(), capacity);
     }
 }

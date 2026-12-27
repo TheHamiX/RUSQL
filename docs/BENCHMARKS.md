@@ -28,6 +28,21 @@ Run Python regression tests with `python3 -B -m unittest discover -s benchmarks`
 To exercise a physical filesystem, point `TMPDIR` and `RUSQL_TEMP_DIR` at the same
 existing directory on that filesystem. Temporary directories on Linux may be on tmpfs.
 
+## Hot-path decode checks
+
+Packed rows now decode through `Reader::values_into` with a reusable row buffer
+(used by ANALYZE scans and repeated decodes), and `Batch::from_rows` builds typed
+columns in a single classification pass without separate null or text-size
+passes. Both paths preserve the existing batch-equivalence and disk-query
+tests. To measure the `read_seq`, `read_random` and `index_scan` workloads on a
+given host, run the standard suite and compare the dated report:
+
+```sh
+cargo run --release --example bench_suite -- \
+    --profile local --seed 20261222 \
+    --report docs/benchmarks/$(date +%F)-bench-suite-local.md
+```
+
 ## Profiles
 
 | Profile | Rows per table | Warmup | Samples | Batch | Use |

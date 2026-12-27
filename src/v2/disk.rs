@@ -115,20 +115,29 @@ fn encode_row(row: &Row, max: usize) -> crate::Result<Vec<u8>> {
     Ok(bytes)
 }
 fn decode_row(b: &[u8]) -> crate::Result<Row> {
+    let mut row = Vec::new();
+    decode_row_into(b, &mut row)?;
+    Ok(row)
+}
+/// Decode into a reusable row buffer. Existing capacity is retained across
+/// repeated scans (ANALYZE, verification and cursors that decode in place).
+fn decode_row_into(b: &[u8], row: &mut Row) -> crate::Result<()> {
+    row.clear();
     if let Some(payload) = b.strip_prefix(b"R2R1") {
         let mut reader = crate::storage::packed::Reader(payload);
-        let values = reader.values().map_err(sql_error)?;
+        reader.values_into(row).map_err(sql_error)?;
         if !reader.0.is_empty() {
             return Err(sql_error("trailing disk row bytes"));
         }
-        return Ok(values);
+        return Ok(());
     }
     // Old disk rows were encoded as one-entry logical redo batches.
     let mut x = codec::decode(b).map_err(sql_error)?;
     if x.puts.len() != 1 {
         return Err(sql_error("invalid disk row"));
     }
-    Ok(x.puts.remove(0).2)
+    *row = x.puts.remove(0).2;
+    Ok(())
 }
 /// SQLite-style rowid of the row just inserted. Tables with a single INTEGER
 /// primary key expose that key; other tables fall back to the internal row
@@ -2478,6 +2487,63 @@ impl Database {
             }
         }
     }
+    /// Commit transactions from several connections of this database with one
+    /// group WAL sync. Each connection commits its own transaction atomically;
+    /// the group becomes durable together before receipts are returned.
+    pub fn commit_group(connections: &mut [&mut Database]) -> Result<Vec<CommitReceipt>> {
+        if connections.is_empty() {
+            return Ok(Vec::new());
+        }
+        let shared = connections[0].shared.clone();
+        if connections
+            .iter()
+            .any(|database| !Arc::ptr_eq(&database.shared, &shared))
+        {
+            return Err(Error::new(
+                ErrorKind::Sql,
+                "group commit requires connections of one database",
+            ));
+        }
+        let modes = connections
+            .iter()
+            .map(|database| database.pragmas.synchronous)
+            .collect::<Vec<_>>();
+        for index in 0..connections.len() {
+            connections[index].pragmas.synchronous = SyncMode::Normal;
+        }
+        let mut receipts = Vec::with_capacity(connections.len());
+        let mut first_error = None;
+        for index in 0..connections.len() {
+            match connections[index].commit() {
+                Ok(receipt) => receipts.push(receipt),
+                Err(error) => {
+                    first_error = Some(error);
+                    break;
+                }
+            }
+        }
+        for (index, mode) in modes.into_iter().enumerate() {
+            connections[index].pragmas.synchronous = mode;
+        }
+        let sync_result = if let Some(target) = receipts.iter().map(|receipt| receipt.durable_lsn).max()
+        {
+            let mut g = shared
+                .lock()
+                .map_err(|_| Error::new(ErrorKind::Sql, "coordinator poisoned"))?;
+            if g.store.synced_wal_lsn() < target {
+                g.store.sync_wal_to(target).map_err(Error::from)
+            } else {
+                Ok(())
+            }
+        } else {
+            Ok(())
+        };
+        if let Some(error) = first_error {
+            return Err(error);
+        }
+        sync_result?;
+        Ok(receipts)
+    }
     pub fn commit(&mut self) -> Result<CommitReceipt> {
         let _resources = resources::enter(&self.resources);
         let view = self.snapshot()?;
@@ -4593,6 +4659,7 @@ fn analyze_disk(
             .collect();
         let (lo, hi) = row_bounds(tid);
         let mut rows = 0u64;
+        let mut scratch = Row::new();
         for item in tx.rows.scan_transient(Some(lo), Some(hi)) {
             b.step(1)?;
             let (_, value) = item.map_err(sql_error)?;
@@ -4608,9 +4675,9 @@ fn analyze_disk(
                 .checked_add(1)
                 .ok_or_else(|| sql_error("table row count overflow"))?;
             if !specs.is_empty() {
-                let row = decode_row(payload).map_err(sql_error)?;
+                decode_row_into(payload, &mut scratch).map_err(sql_error)?;
                 for (name, position, collation) in &specs {
-                    if let Some(value) = row.get(*position).filter(|value| !value.is_null()) {
+                    if let Some(value) = scratch.get(*position).filter(|value| !value.is_null()) {
                         sketches
                             .get_mut(name.as_str())
                             .expect("column sketch initialized")
