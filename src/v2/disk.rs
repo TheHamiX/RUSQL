@@ -2525,19 +2525,19 @@ impl Database {
         for (index, mode) in modes.into_iter().enumerate() {
             connections[index].pragmas.synchronous = mode;
         }
-        let sync_result = if let Some(target) = receipts.iter().map(|receipt| receipt.durable_lsn).max()
-        {
-            let mut g = shared
-                .lock()
-                .map_err(|_| Error::new(ErrorKind::Sql, "coordinator poisoned"))?;
-            if g.store.synced_wal_lsn() < target {
-                g.store.sync_wal_to(target).map_err(Error::from)
+        let sync_result =
+            if let Some(target) = receipts.iter().map(|receipt| receipt.durable_lsn).max() {
+                let mut g = shared
+                    .lock()
+                    .map_err(|_| Error::new(ErrorKind::Sql, "coordinator poisoned"))?;
+                if g.store.synced_wal_lsn() < target {
+                    g.store.sync_wal_to(target).map_err(Error::from)
+                } else {
+                    Ok(())
+                }
             } else {
                 Ok(())
-            }
-        } else {
-            Ok(())
-        };
+            };
         if let Some(error) = first_error {
             return Err(error);
         }
