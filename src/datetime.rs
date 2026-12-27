@@ -1047,10 +1047,7 @@ fn skip_tz_name(bytes: &[u8], at: &mut usize) -> Result<(), ()> {
 fn parse_digits(bytes: &[u8], at: &mut usize, max_digits: usize) -> Result<i64, ()> {
     let start = *at;
     let mut value = 0i64;
-    while *at < bytes.len()
-        && bytes[*at].is_ascii_digit()
-        && *at - start < max_digits
-    {
+    while *at < bytes.len() && bytes[*at].is_ascii_digit() && *at - start < max_digits {
         value = value * 10 + i64::from(bytes[*at] - b'0');
         *at += 1;
     }
@@ -1134,10 +1131,7 @@ fn parse_posix_rule(bytes: &[u8], at: &mut usize) -> Result<PosixRule, ()> {
         }
         *at += 1;
         let weekday = parse_digits(bytes, at, 1)?;
-        if !(1..=12).contains(&month)
-            || !(1..=5).contains(&week)
-            || !(0..=6).contains(&weekday)
-        {
+        if !(1..=12).contains(&month) || !(1..=5).contains(&week) || !(0..=6).contains(&weekday) {
             return Err(());
         }
         PosixRuleKind::MonthWeekDay {
@@ -1259,7 +1253,10 @@ fn parse_tzif_block(
         types.push((i64::from(offset), daylight));
         at += 6;
     }
-    if indices.iter().any(|index| usize::from(*index) >= type_count) {
+    if indices
+        .iter()
+        .any(|index| usize::from(*index) >= type_count)
+    {
         return None;
     }
     let initial_east = types

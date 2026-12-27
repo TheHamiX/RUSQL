@@ -190,8 +190,7 @@ fn suite<E: std::fmt::Debug>(mut query: impl FnMut(&str) -> Result<Vec<QueryResu
     let source =
         "WITH nested AS (SELECT value FROM json_each('[1,2,3]')) SELECT sum(value) FROM nested";
     assert_eq!(rows(query(source).unwrap()), vec![vec![i(6)]]);
-    let hidden =
-        "SELECT j.json, j.root, j.key, j.value FROM json_each('[7]') j";
+    let hidden = "SELECT j.json, j.root, j.key, j.value FROM json_each('[7]') j";
     assert_eq!(
         rows(query(hidden).unwrap()),
         vec![vec![s("[7]"), s("$"), i(0), i(7)]]

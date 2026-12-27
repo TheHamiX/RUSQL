@@ -605,14 +605,14 @@ impl Parser {
     }
 
     fn has_primary_key(constraint: &TableConstraint) -> bool {
-    match constraint {
-        TableConstraint::PrimaryKey { .. } => true,
-        TableConstraint::Named { constraint, .. } => has_primary_key(constraint),
-        _ => false,
+        match constraint {
+            TableConstraint::PrimaryKey { .. } => true,
+            TableConstraint::Named { constraint, .. } => has_primary_key(constraint),
+            _ => false,
+        }
     }
-}
 
-fn parse_if_not_exists(&mut self) -> Result<bool> {
+    fn parse_if_not_exists(&mut self) -> Result<bool> {
         if self.match_word("if") {
             self.expect_word("not")?;
             self.expect_word("exists")?;

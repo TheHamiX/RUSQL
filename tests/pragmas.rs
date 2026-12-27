@@ -605,8 +605,7 @@ fn synchronous_wal_checkpoint_and_format_version_follow_connection_policy() {
     {
         let mut db = DiskDatabase::open(&path).unwrap();
         let select = |db: &mut DiskDatabase, sql: &str| -> Vec<Vec<Value>> {
-            let QueryResult::Select { rows, .. } =
-                db.execute_sql(sql).unwrap().pop().unwrap()
+            let QueryResult::Select { rows, .. } = db.execute_sql(sql).unwrap().pop().unwrap()
             else {
                 panic!("expected rows for {sql}");
             };

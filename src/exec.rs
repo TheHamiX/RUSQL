@@ -2951,11 +2951,7 @@ fn hidden_source_columns(
     };
     collect(&from.name, from.arguments.as_deref(), &from.alias)?;
     for join in &from.joins {
-        collect(
-            &join.table,
-            join.arguments.as_deref(),
-            &join.alias,
-        )?;
+        collect(&join.table, join.arguments.as_deref(), &join.alias)?;
     }
     Ok(hidden)
 }
