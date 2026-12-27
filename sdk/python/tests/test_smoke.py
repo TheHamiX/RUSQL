@@ -14,7 +14,7 @@ from rusql import connect
 def main():
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory) / "sdk.db"
-        with connect(path, read_only=False, allow_schema=True) as db:
+        with connect(path, read_only=False, allow_schema=True, create=True) as db:
             result = db.preview(
                 "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT); "
                 "INSERT INTO t VALUES(1, 'ada')"

@@ -71,6 +71,7 @@ class Connection:
         read_only: bool = True,
         rusql_bin: str | None = None,
         allow_schema: bool = False,
+        create: bool = False,
     ):
         self.path = str(Path(path))
         binary = rusql_bin or os.environ.get("RUSQL_BIN", "rusql")
@@ -79,6 +80,8 @@ class Connection:
             args.append("--allow-write")
             if allow_schema:
                 args.append("--allow-schema")
+            if create:
+                args.append("--create")
         self._proc = subprocess.Popen(
             args,
             stdin=subprocess.PIPE,

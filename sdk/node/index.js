@@ -16,6 +16,7 @@ class Connection {
     if (!options.readOnly) {
       args.push('--allow-write');
       if (options.allowSchema) args.push('--allow-schema');
+      if (options.create) args.push('--create');
     }
     this.child = spawn(binary, args, { stdio: ['pipe', 'pipe', 'pipe'] });
     this.lines = readline.createInterface({ input: this.child.stdout });
