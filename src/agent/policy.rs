@@ -52,16 +52,16 @@ impl Compiled {
             if table.is_empty() || name.is_empty() {
                 return Err(invalid("column policy requires a table and column"));
             }
-            compiled
-                .hidden_by_table
-                .entry(table)
-                .or_default()
-                .push(name.clone());
             match &column.mask {
                 Some(value) => {
                     compiled.masks.insert(name, json_value(value)?);
                 }
                 None => {
+                    compiled
+                        .hidden_by_table
+                        .entry(table)
+                        .or_default()
+                        .push(name.clone());
                     compiled.hidden_names.insert(name);
                 }
             }
