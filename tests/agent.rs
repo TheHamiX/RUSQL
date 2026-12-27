@@ -406,9 +406,7 @@ fn mcp_client_elicitation_approves_or_declines_commits() {
     let declined = mcp_exchange(
         &mut input,
         &mut output,
-        &format!(
-            r#"{{"jsonrpc":"2.0","id":"{server_id}","result":{{"action":"decline"}}}}"#
-        ),
+        &format!(r#"{{"jsonrpc":"2.0","id":"{server_id}","result":{{"action":"decline"}}}}"#),
     );
     assert!(declined.contains("\"id\":5"), "{declined}");
     assert!(declined.contains("\"isError\":true"), "{declined}");
