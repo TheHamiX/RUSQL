@@ -574,7 +574,7 @@ impl Parser {
             }
             if without_rowid {
                 let has_pk = columns.iter().any(|column| column.primary_key)
-                    || constraints.iter().any(has_primary_key);
+                    || constraints.iter().any(Self::has_primary_key);
                 if !has_pk {
                     return Err(Error::new("WITHOUT ROWID requires a PRIMARY KEY"));
                 }
@@ -607,7 +607,7 @@ impl Parser {
     fn has_primary_key(constraint: &TableConstraint) -> bool {
         match constraint {
             TableConstraint::PrimaryKey { .. } => true,
-            TableConstraint::Named { constraint, .. } => has_primary_key(constraint),
+            TableConstraint::Named { constraint, .. } => Self::has_primary_key(constraint),
             _ => false,
         }
     }

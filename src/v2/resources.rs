@@ -167,6 +167,7 @@ struct Counters {
     sort_peak_bytes: usize,
     spill_bytes: usize,
     spill_peak_bytes: usize,
+    spill_total_bytes: u64,
     temp_bytes: usize,
     temp_peak_bytes: usize,
 }
@@ -321,6 +322,9 @@ impl ConnectionResources {
         }
         counters.spill_bytes = spill;
         counters.spill_peak_bytes = counters.spill_peak_bytes.max(spill);
+        counters.spill_total_bytes = counters
+            .spill_total_bytes
+            .saturating_add(u64::try_from(bytes).unwrap_or(u64::MAX));
         counters.temp_bytes = temp;
         counters.temp_peak_bytes = counters.temp_peak_bytes.max(temp);
         Ok(())
@@ -333,6 +337,11 @@ impl ConnectionResources {
         let mut counters = self.counters();
         counters.spill_bytes = counters.spill_bytes.saturating_sub(bytes);
         counters.temp_bytes = counters.temp_bytes.saturating_sub(bytes);
+    }
+
+    /// Cumulative spill bytes reserved by this connection.
+    pub(crate) fn spill_total_bytes(&self) -> u64 {
+        self.counters().spill_total_bytes
     }
 
     pub(crate) fn stats_with_pager(&self, pager: PagerStats) -> ResourceStats {

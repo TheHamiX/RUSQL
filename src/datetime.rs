@@ -977,7 +977,7 @@ fn load_tzif(path: &str) -> Option<TimeZone> {
     parse_tzif(&data)
 }
 
-fn parse_posix(input: &str) -> Result<PosixZone, ()> {
+fn parse_posix(input: &str) -> std::result::Result<PosixZone, ()> {
     let bytes = input.as_bytes();
     let mut at = 0usize;
     skip_tz_name(bytes, &mut at)?;
@@ -1019,7 +1019,7 @@ fn parse_posix(input: &str) -> Result<PosixZone, ()> {
     })
 }
 
-fn skip_tz_name(bytes: &[u8], at: &mut usize) -> Result<(), ()> {
+fn skip_tz_name(bytes: &[u8], at: &mut usize) -> std::result::Result<(), ()> {
     if bytes.get(*at) == Some(&b'<') {
         *at += 1;
         while *at < bytes.len() && bytes[*at] != b'>' {
@@ -1044,7 +1044,11 @@ fn skip_tz_name(bytes: &[u8], at: &mut usize) -> Result<(), ()> {
     Ok(())
 }
 
-fn parse_digits(bytes: &[u8], at: &mut usize, max_digits: usize) -> Result<i64, ()> {
+fn parse_digits(
+    bytes: &[u8],
+    at: &mut usize,
+    max_digits: usize,
+) -> std::result::Result<i64, ()> {
     let start = *at;
     let mut value = 0i64;
     while *at < bytes.len() && bytes[*at].is_ascii_digit() && *at - start < max_digits {
@@ -1059,7 +1063,7 @@ fn parse_digits(bytes: &[u8], at: &mut usize, max_digits: usize) -> Result<i64, 
 
 /// POSIX offset: optional sign (leading `-` is east of UTC) and `hh[:mm[:ss]]`.
 /// Returns seconds west of UTC, matching POSIX text.
-fn parse_posix_offset(bytes: &[u8], at: &mut usize) -> Result<i64, ()> {
+fn parse_posix_offset(bytes: &[u8], at: &mut usize) -> std::result::Result<i64, ()> {
     let mut sign = 1i64;
     if let Some(&byte @ (b'+' | b'-')) = bytes.get(*at) {
         if byte == b'-' {
@@ -1088,7 +1092,7 @@ fn parse_posix_offset(bytes: &[u8], at: &mut usize) -> Result<i64, ()> {
     Ok(sign * seconds)
 }
 
-fn parse_clock(bytes: &[u8], at: &mut usize) -> Result<i64, ()> {
+fn parse_clock(bytes: &[u8], at: &mut usize) -> std::result::Result<i64, ()> {
     let mut sign = 1i64;
     if let Some(&byte @ (b'+' | b'-')) = bytes.get(*at) {
         if byte == b'-' {
@@ -1117,7 +1121,7 @@ fn parse_clock(bytes: &[u8], at: &mut usize) -> Result<i64, ()> {
     Ok(sign * seconds)
 }
 
-fn parse_posix_rule(bytes: &[u8], at: &mut usize) -> Result<PosixRule, ()> {
+fn parse_posix_rule(bytes: &[u8], at: &mut usize) -> std::result::Result<PosixRule, ()> {
     let kind = if bytes.get(*at) == Some(&b'M') {
         *at += 1;
         let month = parse_digits(bytes, at, 2)?;
@@ -1178,7 +1182,7 @@ fn tzif_counts(data: &[u8], at: usize) -> Option<[usize; 6]> {
 
 fn tzif_block_len(counts: &[usize; 6], time_size: usize) -> Option<usize> {
     let [gmt, std, leap, time, types, chars] = *counts;
-    let mut len = time
+    let len = time
         .checked_mul(time_size)?
         .checked_add(time)?
         .checked_add(types.checked_mul(6)?)?
@@ -1285,7 +1289,7 @@ mod timezone_tests {
         assert_eq!(fixed.offset_seconds_at(0), 3 * 3_600 + 1_800);
         let utc = parse_posix("UTC0").unwrap();
         assert_eq!(utc.offset_seconds_at(0), 0);
-        assert_eq!(local_offset_ms_for(&utc, 1_000), Some(0));
+        assert_eq!(local_offset_ms_for(&TimeZone::Posix(utc), 1_000), Some(0));
         // US Eastern: standard -5h, daylight -4h, second Sunday of March to
         // first Sunday of November.
         let eastern = parse_posix("EST5EDT,M3.2.0,M11.1.0").unwrap();

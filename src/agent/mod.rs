@@ -381,6 +381,7 @@ impl Session {
                 ])
             }
             "query" | "explain" => self.read(&snapshot, op, args)?,
+            "analyze" => self.analyze(&snapshot, args)?,
             _ => return Err(denied("operation is unavailable for this session")),
         };
         if let (Some(id), Json::Object(fields)) = (get(args, "preview_id"), &mut result) {
@@ -401,6 +402,31 @@ impl Session {
         let p = snapshot.prepare(sql)?;
         self.cache.insert(p.clone());
         Ok(p)
+    }
+    fn analyze(&mut self, snapshot: &Snapshot, args: Fields<'_>) -> Reply<Json> {
+        only(
+            args,
+            &["sql", "params", "max_rows", "preview_id", "commit_seq"],
+        )?;
+        let sql = text(args, "sql")?;
+        let prepared = self.prepare(snapshot, sql)?;
+        if !allows_read(&prepared.inner.statement) {
+            return Err(denied(
+                "expected one SELECT, WITH query or VALUES statement",
+            ));
+        }
+        let params = Parameters::parse(args)?;
+        let bindings = match &params {
+            Parameters::Positional(v) => {
+                crate::params::Bindings::positional(&prepared.inner.parameters, v)?
+            }
+            Parameters::Named(v) => {
+                crate::params::Bindings::named(&prepared.inner.parameters, v)?
+            }
+        };
+        let analysis =
+            crate::analysis::analyze_bound(snapshot, &prepared.inner.statement, &bindings)?;
+        Ok(analysis.json())
     }
     fn read(&mut self, snapshot: &Snapshot, op: &str, args: Fields<'_>) -> Reply<Json> {
         only(

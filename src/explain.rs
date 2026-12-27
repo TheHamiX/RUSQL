@@ -20,6 +20,7 @@ struct Detail {
     table: String,
     text: String,
     estimated_rows: Option<f64>,
+    cost: Option<f64>,
 }
 
 /// Actual row counts collected while executing a read-only statement for
@@ -67,6 +68,7 @@ fn scan_detail(label: &str) -> Detail {
         table: label.to_string(),
         text: format!("SCAN {label}"),
         estimated_rows: None,
+        cost: None,
     }
 }
 
@@ -76,6 +78,7 @@ fn constant_detail() -> Detail {
         table: String::new(),
         text: "SCAN CONSTANT ROW".to_string(),
         estimated_rows: None,
+        cost: None,
     }
 }
 
@@ -116,6 +119,7 @@ fn command_detail(statement: &Statement) -> Detail {
         table: String::new(),
         text,
         estimated_rows: None,
+        cost: None,
     }
 }
 
@@ -190,12 +194,14 @@ fn search_detail(label: &str, choice: &AccessChoice, covering: bool) -> Detail {
             table: label.to_string(),
             text,
             estimated_rows: Some(choice.estimated_rows),
+            cost: Some(choice.cost),
         },
         None => Detail {
             opcode: "Rewind",
             table: label.to_string(),
             text: format!("SCAN {label}"),
             estimated_rows: Some(choice.estimated_rows),
+            cost: Some(choice.cost),
         },
     }
 }
@@ -276,6 +282,7 @@ fn covering_detail(label: &str, choice: &plan::CoveringChoice) -> Detail {
                 table: label.to_string(),
                 text,
                 estimated_rows: Some(choice.estimated_rows),
+                cost: None,
             }
         }
     }
@@ -313,6 +320,7 @@ fn join_detail(
                 table: right_label.to_string(),
                 text: format!("SEARCH {right_label} USING INDEX ({terms})"),
                 estimated_rows: None,
+                cost: None,
             }
         }
         None => scan_detail(right_label),
@@ -395,6 +403,7 @@ fn describe_planned_join(
                         table: label.clone(),
                         text: format!("SEARCH {label} USING INDEX ({terms})"),
                         estimated_rows: Some(step.estimated_rows),
+                        cost: None,
                     }
                 }
                 None => Detail {
@@ -402,6 +411,7 @@ fn describe_planned_join(
                     table: label.clone(),
                     text: format!("SCAN {label}"),
                     estimated_rows: Some(step.estimated_rows),
+                    cost: None,
                 },
             };
             details.push(detail);
@@ -692,6 +702,7 @@ pub(crate) fn explain(
                     text: format!("{access} {label} USING {kind} {} ({order})", page.index),
                     table: label,
                     estimated_rows,
+                    cost: None,
                 });
             }
         }
@@ -762,4 +773,19 @@ pub(crate) fn explain(
         rows
     };
     Ok(QueryResult::Select { columns, rows })
+}
+
+/// Access-path description and planner cost for each step, used by structured
+/// query analysis without changing the SQL EXPLAIN output.
+pub(crate) fn step_costs(
+    catalog: &Catalog,
+    statement: &Statement,
+    bindings: &Bindings<'_>,
+) -> Result<Vec<(String, Option<f64>)>> {
+    let mut details = Vec::new();
+    describe_statement(catalog, statement, bindings, false, &mut details)?;
+    Ok(details
+        .into_iter()
+        .map(|detail| (detail.text, detail.cost))
+        .collect())
 }

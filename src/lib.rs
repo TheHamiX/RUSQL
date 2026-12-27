@@ -27,6 +27,7 @@
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 pub mod agent;
+pub mod analysis;
 pub mod ast;
 pub mod catalog;
 mod collation;

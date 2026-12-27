@@ -396,6 +396,68 @@ impl Snapshot {
         let bindings = Bindings::named(&prepared.inner.parameters, values)?;
         self.execute_bound(&prepared.inner.statement, &bindings)
     }
+    /// Analyze one read query: structured plan with estimates, actual rows and
+    /// planner costs, per-statement counters and index suggestions.
+    pub fn analyze_query(
+        &self,
+        sql: &str,
+        params: &[Value],
+    ) -> Result<crate::analysis::QueryAnalysis> {
+        let prepared = self.prepare(sql)?;
+        self.analyze_prepared(&prepared, params)
+    }
+    /// Analyze one read query with named parameters.
+    pub fn analyze_query_named(
+        &self,
+        sql: &str,
+        params: &[(&str, Value)],
+    ) -> Result<crate::analysis::QueryAnalysis> {
+        let prepared = self.prepare(sql)?;
+        let bindings = Bindings::named(&prepared.inner.parameters, params)?;
+        crate::analysis::analyze_bound(self, &prepared.inner.statement, &bindings)
+    }
+    /// Analyze a previously prepared read statement with positional values.
+    pub fn analyze_prepared(
+        &self,
+        prepared: &crate::PreparedStatement,
+        values: &[Value],
+    ) -> Result<crate::analysis::QueryAnalysis> {
+        super::check_sql(&prepared.inner.sql, &self.options)?;
+        let bindings = Bindings::positional(&prepared.inner.parameters, values)?;
+        crate::analysis::analyze_bound(self, &prepared.inner.statement, &bindings)
+    }
+    pub(crate) fn execute_counted(
+        &self,
+        statement: &Statement,
+        values: &Bindings<'_>,
+    ) -> Result<(QueryResult, u64)> {
+        let _resources = resources::enter(&self.resources);
+        if !crate::query::is_read(statement) {
+            return Err(Error::new(ErrorKind::Sql, "snapshot accepts only reads"));
+        }
+        let control = ExecutionControl::new(
+            self.options.execution_limits,
+            self.options.cancellation.clone(),
+        );
+        control.set_pragmas(self.pragmas);
+        control.step(0)?;
+        let bindings = Bindings::Controlled {
+            bindings: values,
+            control: &control,
+        };
+        crate::params::preflight(statement, &bindings)?;
+        let result = disk_query::execute(
+            self,
+            statement,
+            &bindings,
+            self.options.query_limits,
+            self.spill,
+        )?;
+        Ok((result, control.used_steps()))
+    }
+    pub(crate) fn spill_total_bytes(&self) -> u64 {
+        self.resources.spill_total_bytes()
+    }
     fn execute_bound(&self, statement: &Statement, values: &Bindings<'_>) -> Result<QueryResult> {
         let _resources = resources::enter(&self.resources);
         if !crate::query::is_read(statement) {
@@ -1648,6 +1710,22 @@ impl Database {
     }
     pub fn export(&self, destination: impl AsRef<Path>) -> Result<()> {
         migration::export(&self.snapshot()?, destination)
+    }
+    /// Analyze one read query on this connection's current snapshot.
+    pub fn analyze_query(
+        &self,
+        sql: &str,
+        params: &[Value],
+    ) -> Result<crate::analysis::QueryAnalysis> {
+        self.snapshot()?.analyze_query(sql, params)
+    }
+    /// Analyze one read query with named parameters.
+    pub fn analyze_query_named(
+        &self,
+        sql: &str,
+        params: &[(&str, Value)],
+    ) -> Result<crate::analysis::QueryAnalysis> {
+        self.snapshot()?.analyze_query_named(sql, params)
     }
     /// Copy a consistent exact snapshot while writers continue. The returned
     /// value is the commit sequence pinned by the backup.

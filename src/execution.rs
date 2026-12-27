@@ -147,6 +147,12 @@ impl ExecutionControl {
         self.remaining.set(next);
         Ok(())
     }
+    /// Work units consumed by this control since it was created.
+    pub(crate) fn used_steps(&self) -> u64 {
+        self.limits
+            .max_work_steps
+            .saturating_sub(self.remaining.get())
+    }
 }
 
 impl ExecutionLimits {
