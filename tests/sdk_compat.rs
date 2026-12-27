@@ -36,7 +36,7 @@ fn sdk_helpers_cover_typed_rows_transactions_and_migrations() {
     );
     assert!(with_transaction(&mut db, |db| {
         db.execute_sql("INSERT INTO items VALUES(2, 'two')")?;
-        Err(rusql::DatabaseError::new(
+        Err::<(), _>(rusql::DatabaseError::new(
             rusql::v2::ErrorKind::Sql,
             "abort",
         ))
