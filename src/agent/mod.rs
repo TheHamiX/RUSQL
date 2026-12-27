@@ -325,6 +325,12 @@ impl Session {
     pub fn audit_log(&self) -> &[SessionAudit] {
         &self.audit
     }
+    pub(crate) fn pending_preview_summary(&self) -> Option<(String, usize)> {
+        match &self.source {
+            Source::Writer(writer) => writer.pending_summary(),
+            Source::Reader(_) => None,
+        }
+    }
     /// Open a write session with a mandatory trusted host decision on each commit.
     /// The same check applies to `handle`, JSON lines and MCP. A denied decision
     /// consumes the preview and rolls it back. The callback runs synchronously

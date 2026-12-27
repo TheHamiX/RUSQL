@@ -3,7 +3,14 @@
 use super::*;
 use crate::CancellationToken;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Mutex};
+
+#[derive(Default)]
+struct ElicitResponses {
+    waiting: HashMap<String, mpsc::Sender<Json>>,
+    early: HashMap<String, Json>,
+}
 
 #[derive(Default)]
 struct InFlight {
@@ -54,6 +61,7 @@ impl Session {
     ) -> io::Result<()> {
         let token = self.interrupt.clone();
         let state = Mutex::new(InFlight::default());
+        let responses = Mutex::new(ElicitResponses::default());
         let result = std::thread::scope(|scope| {
             let (tx, rx) = mpsc::sync_channel::<Job>(8);
             let worker = std::thread::Builder::new()
@@ -68,7 +76,17 @@ impl Session {
                         }
                         let started_with_preview =
                             matches!(&self.source, Source::Writer(w) if w.has_preview());
-                        let response = protocol.handle(self, job.message);
+                        let response = if let Some(response) = elicit_commit(
+                            self,
+                            &protocol,
+                            &job.message,
+                            &responses,
+                            &mut output,
+                        )? {
+                            Some(response)
+                        } else {
+                            protocol.handle(self, job.message)
+                        };
                         if !state.lock().expect("request state").finish(&job.key) {
                             // Cancelled previews have no delivered handle. Never
                             // abandon a transaction created by an earlier request.
@@ -87,6 +105,25 @@ impl Session {
             let mut buf = Vec::new();
             while let Some(mut message) = read_message(&mut input, &mut buf)? {
                 let mut key = None;
+                if let Ok(Json::Object(ref response)) = message {
+                    if get(response, "method").is_none()
+                        && get(response, "id").is_some_and(valid_id)
+                        && (get(response, "result").is_some() || get(response, "error").is_some())
+                    {
+                        let key = render_compact(get(response, "id").expect("checked id"));
+                        let value = match &message {
+                            Ok(value) => value.clone(),
+                            Err(_) => unreachable!("matched Ok above"),
+                        };
+                        let mut pending = responses.lock().expect("elicitation state");
+                        if let Some(tx) = pending.waiting.remove(&key) {
+                            let _ = tx.send(value);
+                        } else if pending.early.len() < 32 {
+                            pending.early.insert(key, value);
+                        }
+                        continue;
+                    }
+                }
                 if let Ok(Json::Object(ref mut request)) = message {
                     if get(request, "id").is_none()
                         && matches!(get(request,"jsonrpc"),Some(Json::String(v)) if v=="2.0")
@@ -225,4 +262,167 @@ fn write_http(stream: &mut std::net::TcpStream, status: &str, body: &str) -> io:
     );
     stream.write_all(response.as_bytes())?;
     stream.flush()
+}
+
+fn elicitation_approved(response: &Json) -> bool {
+    let Json::Object(fields) = response else {
+        return false;
+    };
+    let Some(Json::Object(result)) = get(fields, "result") else {
+        return false;
+    };
+    if !matches!(get(result, "action"), Some(Json::String(action)) if action == "accept") {
+        return false;
+    }
+    match get(result, "content") {
+        Some(Json::Object(content)) => match get(content, "approve") {
+            Some(Json::Bool(value)) => *value,
+            _ => true,
+        },
+        _ => true,
+    }
+}
+
+/// Before handling a commit over stdio, ask an elicitation-capable client to
+/// approve the pending preview. Returns Ok(Some(response)) when the client
+/// declined and the worker should answer directly; Ok(None) lets the normal
+/// protocol path proceed.
+fn elicit_commit<W: Write>(
+    session: &mut Session,
+    protocol: &Protocol,
+    message: &Reply<Json>,
+    responses: &Mutex<ElicitResponses>,
+    output: &mut W,
+) -> io::Result<Option<String>> {
+    let Ok(Json::Object(request)) = message else {
+        return Ok(None);
+    };
+    if text(request, "method").ok() != Some("tools/call") || !protocol.client_elicit() {
+        return Ok(None);
+    }
+    let Some(Json::Object(params)) = get(request, "params") else {
+        return Ok(None);
+    };
+    if text(params, "name").ok() != Some("rusql_commit") {
+        return Ok(None);
+    }
+    let Some(Json::Object(arguments)) = get(params, "arguments") else {
+        return Ok(None);
+    };
+    let Some(Json::String(preview_id)) = get(arguments, "preview_id") else {
+        return Ok(None);
+    };
+    let Some((pending_id, affected)) = session.pending_preview_summary() else {
+        return Ok(None);
+    };
+    if &pending_id != preview_id {
+        return Ok(None);
+    }
+    static NEXT_ELICIT: AtomicU64 = AtomicU64::new(1);
+    let server_id = format!(
+        "rusql-elicit-{}",
+        NEXT_ELICIT.fetch_add(1, Ordering::Relaxed)
+    );
+    let prompt = format!(
+        "Approve committing {affected} staged row(s) from preview {preview_id}?"
+    );
+    let request_json = object([
+        ("jsonrpc", string("2.0")),
+        ("id", Json::String(server_id.clone())),
+        ("method", string("elicitation/create")),
+        (
+            "params",
+            object([
+                ("message", string(prompt)),
+                (
+                    "requestedSchema",
+                    object([
+                        ("type", string("object")),
+                        (
+                            "properties",
+                            object([(
+                                "approve",
+                                object([
+                                    ("type", string("boolean")),
+                                    ("title", string("Approve commit")),
+                                ]),
+                            )]),
+                        ),
+                        ("required", Json::Array(vec![string("approve")])),
+                    ]),
+                ),
+            ]),
+        ),
+    ]);
+    let (sender, receiver) = mpsc::channel();
+    let early = {
+        let mut state = responses.lock().expect("elicitation state");
+        if let Some(response) = state.early.remove(&server_id) {
+            Some(response)
+        } else {
+            state.waiting.insert(server_id.clone(), sender);
+            None
+        }
+    };
+    writeln!(output, "{}", render_compact(&request_json))?;
+    output.flush()?;
+    let response = match early {
+        Some(response) => response,
+        None => match receiver.recv_timeout(std::time::Duration::from_secs(60)) {
+            Ok(response) => response,
+            Err(_) => {
+                responses
+                    .lock()
+                    .expect("elicitation state")
+                    .waiting
+                    .remove(&server_id);
+                Json::Null
+            }
+        },
+    };
+    if elicitation_approved(&response) {
+        return Ok(None);
+    }
+    let _ = session.handle(&format!(
+        "{{\"op\":\"discard\",\"preview_id\":\"{preview_id}\"}}"
+    ));
+    let reason = if response == Json::Null {
+        "client did not approve the commit"
+    } else {
+        "client declined the commit"
+    };
+    let modern = get(params, "_meta")
+        .and_then(|meta| fields(meta).ok())
+        .is_some_and(|meta| get(meta, super::VERSION).is_some());
+    let mut result = vec![
+        ("isError".into(), Json::Bool(true)),
+        (
+            "content".into(),
+            Json::Array(vec![object([
+                ("type", string("text")),
+                ("text", string(reason)),
+            ])]),
+        ),
+        (
+            "structuredContent".into(),
+            object([(
+                "error",
+                object([
+                    ("code", string("approval_denied")),
+                    ("message", string(reason)),
+                ]),
+            )]),
+        ),
+    ];
+    if modern {
+        result.push(("resultType".into(), string("complete")));
+        result.push((
+            "_meta".into(),
+            object([("io.modelcontextprotocol/serverInfo", info())]),
+        ));
+    }
+    Ok(Some(response(
+        get(request, "id").cloned(),
+        Ok(Json::Object(result)),
+    )))
 }

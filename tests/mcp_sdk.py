@@ -51,6 +51,14 @@ async def main():
                     len(tools)
                     == {"--preview-only": 5, "--allow-write": 6, "read": 3}[flag]
                 )
+                if hasattr(s, "list_resources"):
+                    resources = (await s.list_resources()).resources
+                    assert any(str(getattr(r, "uri", "")) == "rusql://schema" for r in resources)
+                    content = await s.read_resource("rusql://schema")
+                    assert content.contents
+                if hasattr(s, "list_prompts"):
+                    prompts = (await s.list_prompts()).prompts
+                    assert any(p.name == "review_changes" for p in prompts)
 
                 async def call(op, **params):
                     result = await s.call_tool("rusql_" + op, params)

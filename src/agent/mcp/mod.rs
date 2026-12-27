@@ -57,8 +57,12 @@ fn response(id: Option<Json>, value: RpcResult) -> String {
 struct Protocol {
     legacy: Option<&'static str>,
     initialized: bool,
+    elicit: bool,
 }
 impl Protocol {
+    pub(super) fn client_elicit(&self) -> bool {
+        self.elicit
+    }
     fn handle(&mut self, session: &mut Session, message: Reply<Json>) -> Option<String> {
         let request = match message {
             Ok(value) => value,
@@ -134,6 +138,9 @@ impl Protocol {
             {
                 return Err(bad_params());
             }
+            self.elicit = get(params, "capabilities")
+                .and_then(|capabilities| fields(capabilities).ok())
+                .is_some_and(|capabilities| get(capabilities, "elicitation").is_some());
             let version = LEGACY
                 .iter()
                 .copied()
@@ -155,6 +162,9 @@ impl Protocol {
             Some(Json::String(version)) if version == MODERN => {
                 if !matches!(get(meta, CAPABILITIES), Some(Json::Object(_))) {
                     return Err(bad_params());
+                }
+                if let Some(Json::Object(capabilities)) = get(meta, CAPABILITIES) {
+                    self.elicit = capabilities.iter().any(|(key, _)| key == "elicitation");
                 }
                 true
             }

@@ -1,7 +1,7 @@
 use rusql::agent::{Policy, Session};
 use rusql::Database;
 use std::fs;
-use std::io::BufReader;
+use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 
 struct TestDb(PathBuf);
@@ -291,4 +291,114 @@ fn mcp_commit_obeys_the_same_host_approval_and_discard_does_not_prompt() {
     assert!(s
         .handle(r#"{"op":"query","sql":"SELECT count(*) FROM items"}"#)
         .contains(r#""rows":[[2]]"#));
+}
+
+#[test]
+fn mcp_client_elicitation_approves_or_declines_commits() {
+    let db = TestDb::new("mcp-elicit");
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_rusql"))
+        .arg("--mcp")
+        .arg(db.path())
+        .arg("--allow-write")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = std::io::BufWriter::new(child.stdin.take().unwrap());
+    let mut output = std::io::BufReader::new(child.stdout.take().unwrap());
+    let mut exchange = |line: &str| -> String {
+        writeln!(input, "{line}").unwrap();
+        input.flush().unwrap();
+        let mut response = String::new();
+        output.read_line(&mut response).unwrap();
+        assert!(!response.is_empty(), "MCP server closed the transport");
+        response
+    };
+    let init = exchange(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":{"name":"test","version":"1"},"capabilities":{"elicitation":{}}}}"#);
+    assert!(init.contains("\"protocolVersion\":\"2025-06-18\""), "{init}");
+    writeln!(
+        input,
+        r#"{{"jsonrpc":"2.0","method":"notifications/initialized"}}"#
+    )
+    .unwrap();
+    input.flush().unwrap();
+
+    let preview = exchange(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"rusql_preview","arguments":{"statements":[{"sql":"DELETE FROM items WHERE id=2","expect_rows":1}]}}}"#);
+    let preview_id = preview
+        .split("\"preview_id\":\"")
+        .nth(1)
+        .unwrap_or_else(|| panic!("{preview}"))
+        .split('"')
+        .next()
+        .unwrap()
+        .to_string();
+    let commit = format!(
+        r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"rusql_commit","arguments":{{"preview_id":"{preview_id}"}}}}}}"#
+    );
+    writeln!(input, "{commit}").unwrap();
+    input.flush().unwrap();
+    let mut elicit = String::new();
+    output.read_line(&mut elicit).unwrap();
+    assert!(
+        elicit.contains("\"method\":\"elicitation/create\"") && elicit.contains("\"approve\""),
+        "{elicit}"
+    );
+    let server_id = elicit
+        .split("\"id\":\"")
+        .nth(1)
+        .unwrap_or_else(|| panic!("{elicit}"))
+        .split('"')
+        .next()
+        .unwrap()
+        .to_string();
+    let accepted = exchange(&format!(
+        r#"{{"jsonrpc":"2.0","id":"{server_id}","result":{{"action":"accept","content":{{"approve":true}}}}}}"#
+    ));
+    assert!(accepted.contains("\"id\":3"), "{accepted}");
+    assert!(!accepted.contains("\"isError\":true"), "{accepted}");
+    assert!(accepted.contains("\"commit_seq\""), "{accepted}");
+
+    let preview = exchange(r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"rusql_preview","arguments":{"statements":[{"sql":"DELETE FROM items WHERE id=1","expect_rows":1}]}}}"#);
+    let preview_id = preview
+        .split("\"preview_id\":\"")
+        .nth(1)
+        .unwrap_or_else(|| panic!("{preview}"))
+        .split('"')
+        .next()
+        .unwrap()
+        .to_string();
+    let commit = format!(
+        r#"{{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{{"name":"rusql_commit","arguments":{{"preview_id":"{preview_id}"}}}}}}"#
+    );
+    writeln!(input, "{commit}").unwrap();
+    input.flush().unwrap();
+    let mut elicit = String::new();
+    output.read_line(&mut elicit).unwrap();
+    let server_id = elicit
+        .split("\"id\":\"")
+        .nth(1)
+        .unwrap_or_else(|| panic!("{elicit}"))
+        .split('"')
+        .next()
+        .unwrap()
+        .to_string();
+    let declined = exchange(&format!(
+        r#"{{"jsonrpc":"2.0","id":"{server_id}","result":{{"action":"decline"}}}}"#
+    ));
+    assert!(declined.contains("\"id\":5"), "{declined}");
+    assert!(declined.contains("\"isError\":true"), "{declined}");
+    assert!(declined.contains("approval_denied"), "{declined}");
+    drop(input);
+    let status = child.wait().unwrap();
+    assert!(status.success(), "MCP server exited unsuccessfully: {status}");
+    let snapshot = Database::open_read_only(db.path()).unwrap();
+    assert_eq!(
+        snapshot
+            .query("SELECT id FROM items ORDER BY id")
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap(),
+        vec![vec![rusql::Value::Integer(1)]]
+    );
 }

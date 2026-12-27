@@ -1,0 +1,45 @@
+name: Wave check
+
+on:
+  push:
+    branches: [storage-wave]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  quick:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Format
+        run: |
+          cargo fmt --all
+          if ! git diff --quiet; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git commit -am "style: cargo fmt"
+            git push
+          fi
+      - name: Check
+        run: cargo check --all-targets --message-format=short
+      - name: Clippy
+        run: cargo clippy --all-targets --message-format=short -- -D warnings
+      - name: Tests
+        run: >
+          cargo test --lib --test agent --test agent_policies --test branching
+          --test json_tables --test pragmas --test query_analysis
+          --test disk_access_cost --test date_time_json --test schema_parser
+          --test disk_store --test wal_recovery --test wal_crash --test torn_recovery
+          --test v2_durability --test disk_writers --test storage_contract
+      - name: Examples
+        run: |
+          cargo build --bin rusql --bin rusql-memory --bin rusql-migrate --bin rusql-server --example reviewed_agent
+          python3 -B tests/agent_protocol.py
+          python3 -B tests/agent_review.py
+          python3 -B tests/interactive_shell.py
+          python3 -B sdk/python/tests/test_smoke.py

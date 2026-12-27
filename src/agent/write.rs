@@ -85,6 +85,11 @@ impl Writer {
     pub(in crate::agent) fn has_preview(&self) -> bool {
         self.pending.is_some()
     }
+    pub(super) fn pending_summary(&self) -> Option<(String, usize)> {
+        self.pending
+            .as_ref()
+            .map(|pending| (pending.id.clone(), pending.affected))
+    }
     pub(super) fn expire(&mut self) -> Reply<()> {
         if self
             .pending
