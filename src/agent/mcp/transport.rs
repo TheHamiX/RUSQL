@@ -157,7 +157,11 @@ fn serve_http_request(
             break position;
         }
         if buffer.len() > 64 * 1024 {
-            return write_http(stream, "431 Request Header Fields Too Large", "headers too large");
+            return write_http(
+                stream,
+                "431 Request Header Fields Too Large",
+                "headers too large",
+            );
         }
     };
     let head = String::from_utf8_lossy(&buffer[..header_end]).into_owned();
@@ -214,11 +218,7 @@ fn serve_http_request(
     }
 }
 
-fn write_http(
-    stream: &mut std::net::TcpStream,
-    status: &str,
-    body: &str,
-) -> io::Result<()> {
+fn write_http(stream: &mut std::net::TcpStream, status: &str, body: &str) -> io::Result<()> {
     let response = format!(
         "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
