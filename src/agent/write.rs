@@ -44,6 +44,9 @@ pub(super) struct Writer {
     reader: Database,
     pending: Option<Pending>,
     pub(super) approve: Option<Approver>,
+    compiled: super::policy::Compiled,
+    committed_rows: usize,
+    commit_times: Vec<Instant>,
 }
 impl Writer {
     pub(super) fn open(
@@ -57,11 +60,17 @@ impl Writer {
             Database::open_existing_with_options(path, options)?
         };
         db.snapshot()?.restrict_tables(&policy.tables)?;
+        let compiled = super::policy::Compiled::new(policy).map_err(|error| {
+            DatabaseError::new(crate::v2::ErrorKind::Sql, error.message)
+        })?;
         Ok(Self {
             reader: db.connect()?,
             db,
             pending: None,
             approve: None,
+            compiled,
+            committed_rows: 0,
+            commit_times: Vec::new(),
         })
     }
     pub(super) fn snapshot(&self, args: Fields<'_>, policy: &Policy) -> Reply<Snapshot> {
@@ -124,6 +133,16 @@ impl Writer {
             self.discard()?;
             return Ok(object([("discarded", Json::Bool(true))]));
         }
+        if let Some(limit) = policy.max_commits_per_minute {
+            self.commit_times
+                .retain(|time| time.elapsed() < Duration::from_secs(60));
+            if self.commit_times.len() >= limit {
+                return Err(Failure::new(
+                    "rate_limited",
+                    "commit rate limit exceeded",
+                ));
+            }
+        }
         // Consume the review handle once, even if storage reports an unknown
         // outcome. Never retry an ambiguous durable commit automatically.
         let pending = self.pending.take().expect("checked preview");
@@ -138,6 +157,8 @@ impl Writer {
                 return Err(e.into());
             }
         };
+        self.committed_rows = self.committed_rows.saturating_add(pending.affected);
+        self.commit_times.push(Instant::now());
         // This fixed receipt fits within the smallest permitted byte budget.
         Ok(object([
             ("commit_seq", string(receipt.commit_seq.to_string())),
@@ -207,6 +228,8 @@ impl Writer {
         let base = self.reader.snapshot()?.commit_seq();
         check_sequence(args, base)?;
         self.db.begin()?;
+        let violations_before = self.filter_violations()?;
+        let committed = self.committed_rows;
         let result = (|| {
             let mut total = 0usize;
             let mut changes = Vec::with_capacity(statements.len());
@@ -222,6 +245,21 @@ impl Writer {
             }
             // Flush pending insert batches before any preview is reported.
             self.db.snapshot()?;
+            let violations_after = self.filter_violations()?;
+            for (table, count) in violations_after {
+                let before = violations_before.get(&table).copied().unwrap_or(0);
+                if count > before {
+                    return Err(Failure::new(
+                        "policy_violation",
+                        format!("row in {table} does not satisfy the row policy"),
+                    ));
+                }
+            }
+            if let Some(limit) = policy.max_write_rows {
+                if committed.saturating_add(total) > limit {
+                    return Err(limit("write quota exceeded"));
+                }
+            }
             let id = next_id();
             let result = object([
                 ("preview_id", string(&id)),
@@ -255,9 +293,43 @@ impl Writer {
         }
         result
     }
+    fn filter_violations(&self) -> Reply<std::collections::BTreeMap<String, u64>> {
+        let mut counts = std::collections::BTreeMap::new();
+        for table in self.compiled.filter_tables() {
+            let Some(condition) = self.compiled.filter_negation(&table) else {
+                continue;
+            };
+            let sql = format!(
+                "SELECT COUNT(*) FROM \"{}\" WHERE {condition}",
+                table.replace('"', "\"\"")
+            );
+            let cursor = self.db.query(&sql).map_err(Failure::from)?;
+            let row = cursor.next().transpose().map_err(Failure::from)?;
+            let count = row
+                .and_then(|row| row.into_iter().next())
+                .map(|value| match value {
+                    Value::Integer(n) => n.max(0) as u64,
+                    _ => 0,
+                })
+                .unwrap_or(0);
+            counts.insert(table, count);
+        }
+        Ok(counts)
+    }
     fn stage(&mut self, args: Fields<'_>, policy: &Policy, remaining: usize) -> Reply<Change> {
         only(args, &["sql", "params", "many", "expect_rows"])?;
-        let p = self.db.prepare_cached(text(args, "sql")?)?;
+        let original = self.db.prepare_cached(text(args, "sql")?)?;
+        let p = match self.compiled.rewrite(&original.inner.statement) {
+            Some(statement) => crate::PreparedStatement {
+                inner: std::sync::Arc::new(crate::statement::PreparedInner {
+                    sql: original.inner.sql.clone(),
+                    parameters: original.inner.parameters.clone(),
+                    statement,
+                }),
+            },
+            None => original,
+        };
+        self.compiled.check_write(&p.inner.statement)?;
         let mut change = authorize(&p.inner.statement, policy, self.db.snapshot()?.catalog())?;
         let expected = match get(args, "expect_rows") {
             Some(Json::Int(n)) if *n >= 0 && (*n as u64) <= remaining as u64 => Some(*n as usize),

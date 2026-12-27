@@ -3,6 +3,7 @@
 //! `MemoryDatabase` and `MemorySnapshot` reference adapter uses resident catalogs.
 mod codec;
 pub mod disk;
+pub mod branch;
 mod disk_delta;
 pub use disk::{Database, Snapshot};
 pub mod disk_query;

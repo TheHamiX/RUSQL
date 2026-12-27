@@ -1,11 +1,37 @@
 //! Local, bounded SQL tools for agents. One session owns one host-selected
 //! database. Requests carry values and SQL, never a file path or permissions.
 mod mcp;
+mod policy;
 mod schema;
 mod wire;
 mod write;
 
 pub use write::{Change, Review};
+
+/// Declarative row filter for one table. The predicate is a SQL boolean
+/// expression over that table's columns, applied to reads and checked on writes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RowFilter {
+    pub table: String,
+    pub predicate: String,
+}
+
+/// Column visibility policy. `mask = None` hides the column from results and
+/// `SELECT *`; `Some(value)` replaces its returned value.
+#[derive(Clone, Debug)]
+pub struct ColumnPolicy {
+    pub table: String,
+    pub column: String,
+    pub mask: Option<Value>,
+}
+
+/// One session audit record for a processed operation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionAudit {
+    pub operation: String,
+    pub ok: bool,
+    pub detail: String,
+}
 
 /// Version of the newline-delimited JSON wire protocol and MCP tool schema.
 pub const API_VERSION: &str = "1";
@@ -69,6 +95,16 @@ pub struct Policy {
     pub max_steps: u64,
     /// Cooperative deadline checked during SQL work, excluding blocked I/O.
     pub timeout: Duration,
+    /// Declarative row filters applied to reads and verified on writes.
+    pub row_filters: Vec<RowFilter>,
+    /// Hidden or masked columns.
+    pub column_policies: Vec<ColumnPolicy>,
+    /// Maximum total rows changed by committed previews in this session.
+    pub max_write_rows: Option<usize>,
+    /// Maximum commits per rolling minute in this session.
+    pub max_commits_per_minute: Option<usize>,
+    /// Wall-clock deadline measured from session open.
+    pub session_timeout: Option<Duration>,
 }
 impl Default for Policy {
     fn default() -> Self {
@@ -84,6 +120,11 @@ impl Default for Policy {
             max_result_bytes: 256 * 1024,
             max_steps: 1_000_000,
             timeout: Duration::from_secs(5),
+            row_filters: Vec::new(),
+            column_policies: Vec::new(),
+            max_write_rows: None,
+            max_commits_per_minute: None,
+            session_timeout: None,
         }
     }
 }
@@ -119,6 +160,17 @@ impl Policy {
             return Err(DatabaseError::new(
                 ErrorKind::Sql,
                 "--allow-schema requires preview or write access without table or insert restrictions",
+            ));
+        }
+        if self.max_write_rows == Some(0)
+            || self.max_commits_per_minute == Some(0)
+            || self.session_timeout.is_some_and(|timeout| {
+                timeout < Duration::from_millis(1) || timeout > Duration::from_secs(86_400)
+            })
+        {
+            return Err(DatabaseError::new(
+                ErrorKind::ResourceLimit,
+                "agent quotas require positive row/commit limits and a 1..86400000ms session timeout",
             ));
         }
         if !(1..=10000).contains(&self.max_changes) {
@@ -231,6 +283,9 @@ pub struct Session {
     source: Source,
     cache: StatementCache,
     interrupt: crate::CancellationToken,
+    compiled: policy::Compiled,
+    opened: Instant,
+    audit: Vec<SessionAudit>,
 }
 enum Source {
     Reader(Box<Snapshot>),
@@ -239,6 +294,8 @@ enum Source {
 impl Session {
     pub fn open(path: impl AsRef<Path>, mut policy: Policy) -> DatabaseResult<Self> {
         let options = policy.options()?;
+        let compiled = policy::Compiled::new(&policy)
+            .map_err(|error| DatabaseError::new(ErrorKind::Sql, error.message))?;
         // A write grant includes read access to that target. Apply the same
         // union to discovery, ordinary queries and uncommitted previews.
         policy.tables.extend_from_slice(&policy.write_tables);
@@ -259,7 +316,14 @@ impl Session {
             source,
             cache: StatementCache::default(),
             interrupt,
+            compiled,
+            opened: Instant::now(),
+            audit: Vec::new(),
         })
+    }
+    /// Audit log of operations processed by this session.
+    pub fn audit_log(&self) -> &[SessionAudit] {
+        &self.audit
     }
     /// Open a write session with a mandatory trusted host decision on each commit.
     /// The same check applies to `handle`, JSON lines and MCP. A denied decision
@@ -333,7 +397,33 @@ impl Session {
         Ok(())
     }
     fn dispatch(&mut self, op: &str, args: Fields<'_>) -> Reply<Json> {
-        let deadline = Instant::now() + self.policy.timeout;
+        let result = self.dispatch_inner(op, args);
+        let detail = match &result {
+            Ok(_) => String::new(),
+            Err(error) => error.code.to_string(),
+        };
+        self.audit.push(SessionAudit {
+            operation: op.to_string(),
+            ok: result.is_ok(),
+            detail,
+        });
+        result
+    }
+    fn dispatch_inner(&mut self, op: &str, args: Fields<'_>) -> Reply<Json> {
+        let session_deadline = self
+            .policy
+            .session_timeout
+            .map(|timeout| self.opened + timeout);
+        if session_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Err(Failure::new(
+                "deadline_exceeded",
+                "session wall-clock deadline reached",
+            ));
+        }
+        let deadline = session_deadline.map_or(
+            Instant::now() + self.policy.timeout,
+            |session| (Instant::now() + self.policy.timeout).min(session),
+        );
         let mut snapshot = match &mut self.source {
             Source::Reader(s) => {
                 if get(args, "preview_id").is_some() {
@@ -384,6 +474,7 @@ impl Session {
             "analyze" => self.analyze(&snapshot, args)?,
             _ => return Err(denied("operation is unavailable for this session")),
         };
+        self.compiled.apply_result(&mut result);
         if let (Some(id), Json::Object(fields)) = (get(args, "preview_id"), &mut result) {
             fields.push(("preview_id".into(), id.clone()));
             fields.push(("committed".into(), Json::Bool(false)));
@@ -409,7 +500,16 @@ impl Session {
             &["sql", "params", "max_rows", "preview_id", "commit_seq"],
         )?;
         let sql = text(args, "sql")?;
-        let prepared = self.prepare(snapshot, sql)?;
+        let mut prepared = self.prepare(snapshot, sql)?;
+        if let Some(statement) = self.compiled.rewrite(&prepared.inner.statement) {
+            prepared = PreparedStatement {
+                inner: std::sync::Arc::new(crate::statement::PreparedInner {
+                    sql: prepared.inner.sql.clone(),
+                    parameters: prepared.inner.parameters.clone(),
+                    statement,
+                }),
+            };
+        }
         if !allows_read(&prepared.inner.statement) {
             return Err(denied(
                 "expected one SELECT, WITH query or VALUES statement",
@@ -436,6 +536,15 @@ impl Session {
         let cap = positive(args, "max_rows", self.policy.max_rows)?;
         let sql = text(args, "sql")?;
         let mut p = self.prepare(snapshot, sql)?;
+        if let Some(statement) = self.compiled.rewrite(&p.inner.statement) {
+            p = PreparedStatement {
+                inner: std::sync::Arc::new(crate::statement::PreparedInner {
+                    sql: p.inner.sql.clone(),
+                    parameters: p.inner.parameters.clone(),
+                    statement,
+                }),
+            };
+        }
         if !allows_read(&p.inner.statement) {
             return Err(denied(
                 "expected one SELECT, WITH query or VALUES statement",

@@ -26,7 +26,7 @@ jobs:
             git push
           fi
       - name: Check
-        run: cargo check --all-targets
+        run: cargo check --all-targets --message-format=short
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
       - name: Tests

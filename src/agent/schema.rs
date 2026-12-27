@@ -21,7 +21,7 @@ impl Session {
             let value = if names_only {
                 string(&table.name)
             } else {
-                describe(catalog, table)?
+                describe(catalog, table, self.compiled.hidden_for(&table.name))?
             };
             used = used.saturating_add(render_compact(&value).len());
             if used > self.policy.max_result_bytes {
@@ -146,10 +146,15 @@ impl Session {
 fn sql_json_value(value: Value) -> Reply<Json> {
     json_value(&value)
 }
-fn describe(catalog: &Catalog, table: &Table) -> Reply<Json> {
+fn describe(catalog: &Catalog, table: &Table, hidden: &[String]) -> Reply<Json> {
     let columns = table
         .columns
         .iter()
+        .filter(|column| {
+            !hidden
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(&column.name))
+        })
         .map(|c| {
             let mut fields = vec![
                 ("name".into(), string(&c.name)),
