@@ -255,8 +255,8 @@ impl Writer {
                     ));
                 }
             }
-            if let Some(limit) = policy.max_write_rows {
-                if committed.saturating_add(total) > limit {
+            if let Some(quota) = policy.max_write_rows {
+                if committed.saturating_add(total) > quota {
                     return Err(limit("write quota exceeded"));
                 }
             }
@@ -303,7 +303,7 @@ impl Writer {
                 "SELECT COUNT(*) FROM \"{}\" WHERE {condition}",
                 table.replace('"', "\"\"")
             );
-            let cursor = self.db.query(&sql).map_err(Failure::from)?;
+            let mut cursor = self.db.query(&sql).map_err(Failure::from)?;
             let row = cursor.next().transpose().map_err(Failure::from)?;
             let count = row
                 .and_then(|row| row.into_iter().next())

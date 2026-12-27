@@ -949,7 +949,7 @@ fn resolve_system_timezone() -> Option<TimeZone> {
             return Some(TimeZone::Posix(zone));
         }
         if let Some(zone) = load_tzif(spec) {
-            return Some(TimeZone::Tzif(zone));
+            return Some(zone);
         }
         for root in [
             "/usr/share/zoneinfo",
@@ -957,14 +957,14 @@ fn resolve_system_timezone() -> Option<TimeZone> {
             "/var/db/timezone/zoneinfo",
         ] {
             if let Some(zone) = load_tzif(&format!("{root}/{spec}")) {
-                return Some(TimeZone::Tzif(zone));
+                return Some(zone);
             }
         }
         return None;
     }
     #[cfg(unix)]
     if let Some(zone) = load_tzif("/etc/localtime") {
-        return Some(TimeZone::Tzif(zone));
+        return Some(zone);
     }
     None
 }

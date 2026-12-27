@@ -168,7 +168,9 @@ pub(crate) fn analyze_bound(
     let (hits_before, misses_before) = cache_counters();
     let io_before = io_counters();
     let spill_before = snapshot.spill_total_bytes();
-    let (result, work_steps) = snapshot.execute_counted(statement, bindings)?;
+    let (result, work_steps) = snapshot
+        .execute_counted(statement, bindings)
+        .map_err(|error| Error::new(error.message))?;
     let (hits_after, misses_after) = cache_counters();
     let io_after = io_counters();
     let spill_after = snapshot.spill_total_bytes();
@@ -189,7 +191,9 @@ pub(crate) fn analyze_bound(
         query_plan: true,
         statement: Box::new(statement.clone()),
     };
-    let (explain_result, _) = snapshot.execute_counted(&explain, bindings)?;
+    let (explain_result, _) = snapshot
+        .execute_counted(&explain, bindings)
+        .map_err(|error| Error::new(error.message))?;
     let QueryResult::Select { rows, .. } = explain_result else {
         return Err(Error::new("EXPLAIN did not return plan rows"));
     };

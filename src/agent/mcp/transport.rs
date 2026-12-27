@@ -124,4 +124,105 @@ impl Session {
         self.disconnect()?;
         result
     }
+
+    /// Serve MCP JSON-RPC over HTTP POST `/mcp` on a local listener. Each
+    /// request returns one JSON-RPC response (or 202 for notifications).
+    pub fn serve_mcp_http(&mut self, listener: std::net::TcpListener) -> io::Result<()> {
+        let mut protocol = Protocol::default();
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            if let Err(error) = serve_http_request(&mut stream, self, &mut protocol) {
+                let _ = write_http(&mut stream, "400 Bad Request", &error.to_string());
+            }
+        }
+        Ok(())
+    }
+}
+
+fn serve_http_request(
+    stream: &mut std::net::TcpStream,
+    session: &mut Session,
+    protocol: &mut Protocol,
+) -> io::Result<()> {
+    use std::io::Read;
+    let mut buffer = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let header_end = loop {
+        let read = stream.read(&mut chunk)?;
+        if read == 0 {
+            return Ok(());
+        }
+        buffer.extend_from_slice(&chunk[..read]);
+        if let Some(position) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+            break position;
+        }
+        if buffer.len() > 64 * 1024 {
+            return write_http(stream, "431 Request Header Fields Too Large", "headers too large");
+        }
+    };
+    let head = String::from_utf8_lossy(&buffer[..header_end]).into_owned();
+    let mut request_line = head.lines().next().unwrap_or("").split_whitespace();
+    let method = request_line.next().unwrap_or("").to_string();
+    let path = request_line.next().unwrap_or("/").to_string();
+    if method == "OPTIONS" {
+        return write_http(stream, "204 No Content", "");
+    }
+    if method == "GET" && (path == "/" || path == "/mcp") {
+        return write_http(
+            stream,
+            "200 OK",
+            "{\"name\":\"rusql\",\"transport\":\"mcp-http\"}",
+        );
+    }
+    if method != "POST" || (path != "/mcp" && path != "/") {
+        return write_http(stream, "404 Not Found", "not found");
+    }
+    let mut content_length = 0usize;
+    for line in head.lines().skip(1) {
+        if let Some((name, value)) = line.split_once(':') {
+            if name.eq_ignore_ascii_case("content-length") {
+                content_length = value.trim().parse().unwrap_or(0);
+            }
+        }
+    }
+    if content_length > 1024 * 1024 {
+        return write_http(stream, "413 Payload Too Large", "request too large");
+    }
+    let mut body = buffer[header_end + 4..].to_vec();
+    while body.len() < content_length {
+        let read = stream.read(&mut chunk)?;
+        if read == 0 {
+            break;
+        }
+        body.extend_from_slice(&chunk[..read]);
+    }
+    body.truncate(content_length);
+    let mut bytes = body.as_slice();
+    let mut line_buffer = Vec::new();
+    let message = match read_message(&mut bytes, &mut line_buffer) {
+        Ok(Some(message)) => message,
+        Ok(None) => return write_http(stream, "400 Bad Request", "empty body"),
+        Err(error) => return write_http(stream, "400 Bad Request", &error.to_string()),
+    };
+    let response = protocol.handle(session, message);
+    match response {
+        Some(response) => {
+            let response = response.lines().last().unwrap_or("");
+            write_http(stream, "200 OK", response)
+        }
+        None => write_http(stream, "202 Accepted", ""),
+    }
+}
+
+fn write_http(
+    stream: &mut std::net::TcpStream,
+    status: &str,
+    body: &str,
+) -> io::Result<()> {
+    let response = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(response.as_bytes())?;
+    stream.flush()
 }

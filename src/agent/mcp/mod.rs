@@ -18,7 +18,11 @@ fn info() -> Json {
     ])
 }
 fn capabilities() -> Json {
-    object([("tools", object([]))])
+    object([
+        ("tools", object([])),
+        ("resources", object([])),
+        ("prompts", object([])),
+    ])
 }
 fn supported() -> Json {
     Json::Array(
@@ -95,7 +99,29 @@ impl Protocol {
             None => self.execute(session, method, &[]),
             _ => Err(bad_params()),
         };
-        Some(response(Some(id.clone()), result))
+        let response = response(Some(id.clone()), result);
+        let progress = get(request, "params")
+            .and_then(|params| fields(params).ok())
+            .and_then(|params| get(params, "_meta"))
+            .and_then(|meta| fields(meta).ok())
+            .and_then(|meta| get(meta, "progressToken"))
+            .cloned();
+        if method != "tools/call" || progress.is_none() {
+            return Some(response);
+        }
+        let notification = render_compact(&object([
+            ("jsonrpc", string("2.0")),
+            ("method", string("notifications/progress")),
+            (
+                "params",
+                object([
+                    ("progressToken", progress.expect("checked token")),
+                    ("progress", number(1)),
+                    ("total", number(1)),
+                ]),
+            ),
+        ]));
+        Some(format!("{notification}\n{response}"))
     }
     fn execute(&mut self, session: &mut Session, method: &str, params: Fields<'_>) -> RpcResult {
         if method == "initialize" {
@@ -164,6 +190,54 @@ impl Protocol {
                 params,
                 modern || matches!(self.legacy, Some("2025-11-25" | "2025-06-18")),
             )?,
+            "resources/list" => object([(
+                "resources",
+                Json::Array(vec![object([
+                    ("uri", string("rusql://schema")),
+                    ("name", string("schema")),
+                    ("description", string("Current database schema and grants")),
+                    ("mimeType", string("application/json")),
+                ])]),
+            )]),
+            "resources/templates/list" => object([(
+                "resourceTemplates",
+                Json::Array(vec![object([
+                    ("uriTemplate", string("rusql://tables/{table}")),
+                    ("name", string("table schema")),
+                    ("description", string("Schema of one visible table")),
+                    ("mimeType", string("application/json")),
+                ])]),
+            )]),
+            "resources/read" => resource_read(session, params)?,
+            "prompts/list" => object([(
+                "prompts",
+                Json::Array(vec![
+                    object([
+                        ("name", string("inspect_table")),
+                        (
+                            "description",
+                            string("Ask the agent to inspect one table within policy limits"),
+                        ),
+                        (
+                            "arguments",
+                            Json::Array(vec![object([
+                                ("name", string("table")),
+                                ("description", string("Table name")),
+                                ("required", Json::Bool(true)),
+                            ])]),
+                        ),
+                    ]),
+                    object([
+                        ("name", string("review_changes")),
+                        (
+                            "description",
+                            string("Ask the agent to preview and review a change set"),
+                        ),
+                        ("arguments", Json::Array(vec![])),
+                    ]),
+                ]),
+            )]),
+            "prompts/get" => prompt_get(params)?,
             _ => return Err(rpc_error(-32601, "Method not found")),
         };
         if !modern {
@@ -183,4 +257,62 @@ impl Protocol {
         }
         Ok(Json::Object(result))
     }
+}
+
+fn resource_read(session: &mut Session, params: Fields<'_>) -> RpcResult {
+    let uri = text(params, "uri").map_err(|_| bad_params())?;
+    let value = if uri == "rusql://schema" {
+        session
+            .dispatch("schema", &[])
+            .map_err(|error| rpc_error(-32603, &error.message))?
+    } else if let Some(table) = uri.strip_prefix("rusql://tables/") {
+        let args = [("table".to_string(), string(table))];
+        session
+            .dispatch("schema", &args)
+            .map_err(|error| rpc_error(-32603, &error.message))?
+    } else {
+        return Err(rpc_error(-32602, "Unknown resource"));
+    };
+    Ok(object([(
+        "contents",
+        Json::Array(vec![object([
+            ("uri", string(uri)),
+            ("mimeType", string("application/json")),
+            ("text", string(render_compact(&value))),
+        ])]),
+    )]))
+}
+
+fn prompt_get(params: Fields<'_>) -> RpcResult {
+    let name = text(params, "name").map_err(|_| bad_params())?;
+    let arguments = match get(params, "arguments") {
+        Some(value) => fields(value).map_err(|_| bad_params())?,
+        None => &[],
+    };
+    let text_value = match name {
+        "inspect_table" => {
+            let table = get(arguments, "table")
+                .and_then(|value| match value {
+                    Json::String(name) => Some(name.as_str()),
+                    _ => None,
+                })
+                .ok_or_else(bad_params)?;
+            format!("Inspect the schema and bounded sample rows of table '{table}' using rusql_schema and rusql_query, and summarize indexes, constraints and data quality.")
+        }
+        "review_changes" => "Stage the requested changes with rusql_preview, inspect the returned changes against rusql_schema, check commit_seq, and only then request approval and rusql_commit.".to_string(),
+        _ => return Err(rpc_error(-32602, "Unknown prompt")),
+    };
+    Ok(object([
+        ("description", string(name)),
+        (
+            "messages",
+            Json::Array(vec![object([
+                ("role", string("user")),
+                (
+                    "content",
+                    object([("type", string("text")), ("text", string(text_value))]),
+                ),
+            ])]),
+        ),
+    ]))
 }
