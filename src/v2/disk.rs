@@ -404,7 +404,7 @@ impl Snapshot {
         params: &[Value],
     ) -> Result<crate::analysis::QueryAnalysis> {
         let prepared = self.prepare(sql)?;
-        Ok(self.analyze_prepared(&prepared, params)?)
+        self.analyze_prepared(&prepared, params)
     }
     /// Analyze one read query with named parameters.
     pub fn analyze_query_named(
@@ -414,11 +414,8 @@ impl Snapshot {
     ) -> Result<crate::analysis::QueryAnalysis> {
         let prepared = self.prepare(sql)?;
         let bindings = Bindings::named(&prepared.inner.parameters, params)?;
-        Ok(crate::analysis::analyze_bound(
-            self,
-            &prepared.inner.statement,
-            &bindings,
-        )?)
+        crate::analysis::analyze_bound(self, &prepared.inner.statement, &bindings)
+            .map_err(Error::from)
     }
     /// Analyze a previously prepared read statement with positional values.
     pub fn analyze_prepared(
@@ -428,11 +425,8 @@ impl Snapshot {
     ) -> Result<crate::analysis::QueryAnalysis> {
         super::check_sql(&prepared.inner.sql, &self.options)?;
         let bindings = Bindings::positional(&prepared.inner.parameters, values)?;
-        Ok(crate::analysis::analyze_bound(
-            self,
-            &prepared.inner.statement,
-            &bindings,
-        )?)
+        crate::analysis::analyze_bound(self, &prepared.inner.statement, &bindings)
+            .map_err(Error::from)
     }
     pub(crate) fn execute_counted(
         &self,
@@ -1725,7 +1719,7 @@ impl Database {
         sql: &str,
         params: &[Value],
     ) -> Result<crate::analysis::QueryAnalysis> {
-        Ok(self.snapshot()?.analyze_query(sql, params)?)
+        self.snapshot()?.analyze_query(sql, params)
     }
     /// Analyze one read query with named parameters.
     pub fn analyze_query_named(
@@ -1733,7 +1727,7 @@ impl Database {
         sql: &str,
         params: &[(&str, Value)],
     ) -> Result<crate::analysis::QueryAnalysis> {
-        Ok(self.snapshot()?.analyze_query_named(sql, params)?)
+        self.snapshot()?.analyze_query_named(sql, params)
     }
     /// Copy a consistent exact snapshot while writers continue. The returned
     /// value is the commit sequence pinned by the backup.

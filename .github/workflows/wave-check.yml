@@ -28,7 +28,7 @@ jobs:
       - name: Check
         run: cargo check --all-targets --message-format=short
       - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --all-targets --message-format=short -- -D warnings
       - name: Tests
         run: cargo test --lib --tests
       - name: Examples

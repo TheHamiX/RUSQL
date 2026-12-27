@@ -1275,6 +1275,11 @@ fn parse_tzif_block(
     }))
 }
 
+fn local_offset_ms_for(zone: &TimeZone, utc_millis: i64) -> Option<i64> {
+    zone.offset_seconds_at(utc_millis.div_euclid(MS_SECOND))
+        .checked_mul(MS_SECOND)
+}
+
 #[cfg(test)]
 mod timezone_tests {
     use super::*;
@@ -1346,9 +1351,4 @@ mod timezone_tests {
         let back = apply_modifier("utc", false, local, &mut false).unwrap();
         assert_eq!(back, parsed);
     }
-}
-
-fn local_offset_ms_for(zone: &TimeZone, utc_millis: i64) -> Option<i64> {
-    zone.offset_seconds_at(utc_millis.div_euclid(MS_SECOND))
-        .checked_mul(MS_SECOND)
 }
