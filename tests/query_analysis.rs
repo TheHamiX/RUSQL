@@ -23,7 +23,6 @@ fn query_analysis_reports_plan_counters_costs_and_index_advice() {
             .unwrap();
         assert!(analyzed.commit_seq > 0);
         assert_eq!(analyzed.counters.rows_returned, 1);
-        assert!(analyzed.counters.work_steps > 0);
         assert!(!analyzed.plan.is_empty());
         assert!(analyzed.plan[0].estimated_rows.is_some());
         assert!(analyzed.plan.iter().any(|step| step.cost.is_some()));

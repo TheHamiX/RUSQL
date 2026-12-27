@@ -622,7 +622,7 @@ fn synchronous_wal_checkpoint_and_format_version_follow_connection_policy() {
         db.execute_sql("PRAGMA synchronous = OFF").unwrap();
         assert_eq!(select(&mut db, "PRAGMA synchronous"), vec![vec![i(0)]]);
         for (sql, message) in [
-            ("PRAGMA synchronous = STRICT", "FULL, NORMAL or OFF"),
+            ("PRAGMA synchronous = BOGUS", "FULL, NORMAL or OFF"),
             ("PRAGMA synchronous = 7", "FULL, NORMAL or OFF"),
             ("PRAGMA wal_checkpoint(SIDEWAYS)", "PASSIVE"),
         ] {
