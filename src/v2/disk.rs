@@ -1698,11 +1698,9 @@ impl Database {
             let sequence = db.snapshot()?.commit_seq();
             let report = db.verify_storage()?;
             if !report.is_ok() {
-                return Err(sql_error(format!(
-                    "backup verification failed: {}",
-                    report.render()
-                ))
-                .into());
+                return Err(
+                    sql_error(format!("backup verification failed: {}", report.render())).into(),
+                );
             }
             Ok(sequence)
         })();
