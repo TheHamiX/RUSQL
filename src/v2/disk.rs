@@ -1670,7 +1670,8 @@ impl Database {
         if base_sequence > since_sequence {
             return Err(sql_error(
                 "incremental backup base is newer than the requested commit sequence",
-            ));
+            )
+            .into());
         }
         self.backup(destination)
     }
@@ -1700,7 +1701,8 @@ impl Database {
                 return Err(sql_error(format!(
                     "backup verification failed: {}",
                     report.render()
-                )));
+                ))
+                .into());
             }
             Ok(sequence)
         })();
