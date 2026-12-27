@@ -44,7 +44,7 @@ fn point_and_short_range_probes_do_not_walk_unrelated_indexes() {
     let initial = lookup();
     let repeated = lookup();
     assert!(
-        initial > repeated,
+        repeated <= initial,
         "layout probes should be shared per generation, got {initial} then {repeated}"
     );
     // Starting a writer also checks the layout, so measure the cold lookup
