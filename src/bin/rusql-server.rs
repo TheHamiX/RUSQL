@@ -30,7 +30,9 @@ fn parse_args() -> Result<Config, String> {
         listen: "127.0.0.1:7878".into(),
         http: false,
         access: Access::ReadOnly,
-        token: std::env::var("RUSQL_SERVER_TOKEN").ok().filter(|v| !v.is_empty()),
+        token: std::env::var("RUSQL_SERVER_TOKEN")
+            .ok()
+            .filter(|v| !v.is_empty()),
         tables: Vec::new(),
     };
     while let Some(arg) = args.next() {
@@ -41,7 +43,9 @@ fn parse_args() -> Result<Config, String> {
             "--preview-only" => config.access = Access::PreviewOnly,
             "--allow-write" => config.access = Access::Write,
             "--token" => config.token = args.next(),
-            "--table" => config.tables.push(args.next().ok_or("--table requires NAME")?),
+            "--table" => config
+                .tables
+                .push(args.next().ok_or("--table requires NAME")?),
             "-h" | "--help" => {
                 println!("rusql-server DATABASE [--listen ADDR] [--http] [--read-only|--preview-only|--allow-write] [--token TOKEN] [--table NAME]");
                 std::process::exit(0);
@@ -68,13 +72,18 @@ fn authorized(config: &Config, provided: Option<&str>) -> bool {
 
 fn handle_tcp(config: Arc<Config>, stream: TcpStream) {
     let _ = stream.set_nodelay(true);
-    let Ok(reader_stream) = stream.try_clone() else { return };
+    let Ok(reader_stream) = stream.try_clone() else {
+        return;
+    };
     let mut reader = BufReader::new(reader_stream);
     let mut writer = stream;
     let mut session = match session_for(&config) {
         Ok(session) => session,
         Err(error) => {
-            let _ = writeln!(writer, "{{\"ok\":false,\"error\":{{\"code\":\"open_failed\",\"message\":\"{error}\"}}}}");
+            let _ = writeln!(
+                writer,
+                "{{\"ok\":false,\"error\":{{\"code\":\"open_failed\",\"message\":\"{error}\"}}}}"
+            );
             return;
         }
     };
@@ -94,7 +103,10 @@ fn handle_tcp(config: Arc<Config>, stream: TcpStream) {
             let provided = trimmed.strip_prefix("AUTH ").map(str::trim);
             if authorized(&config, provided) {
                 authenticated = true;
-                let _ = writeln!(writer, "{{\"ok\":true,\"result\":{{\"authenticated\":true}}}}");
+                let _ = writeln!(
+                    writer,
+                    "{{\"ok\":true,\"result\":{{\"authenticated\":true}}}}"
+                );
                 let _ = writer.flush();
             } else {
                 let _ = writeln!(writer, "{{\"ok\":false,\"error\":{{\"code\":\"not_allowed\",\"message\":\"authentication required\"}}}}");
@@ -110,7 +122,9 @@ fn handle_tcp(config: Arc<Config>, stream: TcpStream) {
     }
 }
 
-fn read_http_request(stream: &mut TcpStream) -> Result<(String, String, Vec<String>, Vec<u8>), String> {
+fn read_http_request(
+    stream: &mut TcpStream,
+) -> Result<(String, String, Vec<String>, Vec<u8>), String> {
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 4096];
     let header_end = loop {

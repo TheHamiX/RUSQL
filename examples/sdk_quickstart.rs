@@ -6,7 +6,14 @@ fn main() -> rusql::DatabaseResult<()> {
     let path = std::env::var("RUSQL_SDK_DB").unwrap_or_else(|_| ":memory-sdk.db".into());
     if path == ":memory-sdk.db" {
         let _ = std::fs::remove_file(&path);
-        for suffix in [".lock", ".checkpoint", ".pages", ".pages.root", ".pages.lock", ".gate.lock"] {
+        for suffix in [
+            ".lock",
+            ".checkpoint",
+            ".pages",
+            ".pages.root",
+            ".pages.lock",
+            ".gate.lock",
+        ] {
             let _ = std::fs::remove_file(format!("{path}{suffix}"));
         }
     }
@@ -27,7 +34,15 @@ fn main() -> rusql::DatabaseResult<()> {
     println!("{} rows", rows.len());
     if path == ":memory-sdk.db" {
         drop(db);
-        for suffix in ["", ".lock", ".checkpoint", ".pages", ".pages.root", ".pages.lock", ".gate.lock"] {
+        for suffix in [
+            "",
+            ".lock",
+            ".checkpoint",
+            ".pages",
+            ".pages.root",
+            ".pages.lock",
+            ".gate.lock",
+        ] {
             let _ = std::fs::remove_file(format!("{path}{suffix}"));
         }
     }

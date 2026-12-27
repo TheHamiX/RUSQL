@@ -40,7 +40,11 @@ fn mixed_workload_soak_reports_growth_and_errors() {
     for id in 1..=100i64 {
         db.execute_params(
             "INSERT INTO s VALUES(?, ?, ?)",
-            &[Value::Integer(id), Value::Integer(0), Value::Text("seed".into())],
+            &[
+                Value::Integer(id),
+                Value::Integer(0),
+                Value::Text("seed".into()),
+            ],
         )
         .unwrap();
     }
@@ -74,7 +78,10 @@ fn mixed_workload_soak_reports_growth_and_errors() {
         if iterations % 50 == 0 {
             peer.execute_params(
                 "UPDATE s SET v = ? WHERE id = ?",
-                &[Value::Integer(value), Value::Integer((iterations % 100) as i64 + 1)],
+                &[
+                    Value::Integer(value),
+                    Value::Integer((iterations % 100) as i64 + 1),
+                ],
             )
             .unwrap();
         }

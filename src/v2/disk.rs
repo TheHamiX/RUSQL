@@ -32,14 +32,14 @@ use std::{
 #[path = "disk_insert.rs"]
 mod insert;
 use insert::{insert_positions, insert_values};
+#[path = "disk_dump_import.rs"]
+pub mod dump_import;
 #[path = "disk_integrity.rs"]
 mod integrity;
 #[path = "disk_interchange.rs"]
 pub mod interchange;
 #[path = "disk_migration.rs"]
 pub mod migration;
-#[path = "disk_dump_import.rs"]
-pub mod dump_import;
 #[path = "disk_point.rs"]
 mod point;
 #[path = "disk_sqlite.rs"]
@@ -1719,10 +1719,7 @@ impl Database {
         result
     }
     /// Restore a verified backup to a fresh database path.
-    pub fn restore_backup(
-        source: impl AsRef<Path>,
-        destination: impl AsRef<Path>,
-    ) -> Result<Self> {
+    pub fn restore_backup(source: impl AsRef<Path>, destination: impl AsRef<Path>) -> Result<Self> {
         Self::import(source, destination)
     }
     /// Write a compacted copy of all live rows, schema and metadata to a fresh
@@ -2522,8 +2519,7 @@ impl Database {
                     g.checked_references_at = checked_after_rebase.then_some(receipt.commit_seq);
                     g.layout_hint =
                         rebase_layout.map(|layout| (receipt.commit_seq, layout_cell(layout)));
-                    g.versioned_hint =
-                        Some((receipt.commit_seq, versioned_cell(rebase_versioned)));
+                    g.versioned_hint = Some((receipt.commit_seq, versioned_cell(rebase_versioned)));
                     drop(g);
                     drop(taken);
                     self.temp = temp;

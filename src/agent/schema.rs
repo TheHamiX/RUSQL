@@ -81,10 +81,7 @@ impl Session {
     /// Compact schema context for prompt construction: DDL, per-table row
     /// counts, bounded samples and index summaries within the result budget.
     pub(super) fn schema_context(&self, snapshot: &Snapshot, args: Fields<'_>) -> Reply<Json> {
-        only(
-            args,
-            &["table", "max_rows", "commit_seq", "preview_id"],
-        )?;
+        only(args, &["table", "max_rows", "commit_seq", "preview_id"])?;
         let name = get(args, "table")
             .map(|_| text(args, "table"))
             .transpose()?;
@@ -93,9 +90,7 @@ impl Session {
         let include = |key: &str| name.is_none_or(|n| n.eq_ignore_ascii_case(key));
         let budget = self.policy.max_result_bytes;
         let mut ddl = Vec::new();
-        snapshot
-            .schema_sql(&mut ddl)
-            .map_err(Failure::from)?;
+        snapshot.schema_sql(&mut ddl).map_err(Failure::from)?;
         let ddl_text = String::from_utf8_lossy(&ddl).into_owned();
         let ddl: String = ddl_text.chars().take(budget / 4).collect();
         let mut tables = Vec::new();

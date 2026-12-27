@@ -692,10 +692,7 @@ impl DurableLog {
     }
     /// Append several transaction payloads in order and issue at most one
     /// journal sync, letting concurrent writers share a commit durability point.
-    pub fn append_group(
-        &mut self,
-        records: &[(u64, &[u8])],
-    ) -> StorageResult<Vec<CommitReceipt>> {
+    pub fn append_group(&mut self, records: &[(u64, &[u8])]) -> StorageResult<Vec<CommitReceipt>> {
         if self.poisoned {
             return Err(StorageError::new(
                 StorageErrorKind::OutcomeUnknown,

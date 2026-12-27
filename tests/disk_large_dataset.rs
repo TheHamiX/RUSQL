@@ -90,7 +90,10 @@ fn multi_hundred_gigabyte_dataset_under_rss_ceiling() {
     assert!(reopened.resource_stats().cache_limit_bytes > 0);
     let report = Database::recovery_report_file(&compact).unwrap();
     assert!(report.is_ok(), "{}", report.render());
-    eprintln!("big dataset rows={rows} row_bytes={row_bytes} elapsed={:?}", started.elapsed());
+    eprintln!(
+        "big dataset rows={rows} row_bytes={row_bytes} elapsed={:?}",
+        started.elapsed()
+    );
     drop(reopened);
     let _ = std::fs::remove_dir_all(&directory);
 }

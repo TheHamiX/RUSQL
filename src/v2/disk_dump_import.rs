@@ -116,7 +116,9 @@ fn normalize_statement(statement: &str, dialect: DumpDialect) -> Option<String> 
     ];
     if skip.iter().any(|prefix| upper.starts_with(prefix)) {
         // Keep ALTER TABLE only when adding a supported constraint.
-        if upper.starts_with("ALTER TABLE") && (upper.contains("ADD CONSTRAINT") || upper.contains("PRIMARY KEY")) {
+        if upper.starts_with("ALTER TABLE")
+            && (upper.contains("ADD CONSTRAINT") || upper.contains("PRIMARY KEY"))
+        {
             // Fall through to normalisation.
         } else {
             return None;
@@ -171,8 +173,14 @@ fn normalize_statement(statement: &str, dialect: DumpDialect) -> Option<String> 
         loop {
             let lower = rest.to_ascii_lowercase();
             if let Some(position) = lower.find(from) {
-                let before = rest[..position].chars().next_back().map_or(false, |c| c.is_alphanumeric() || c == '_');
-                let after = rest[position + from.len()..].chars().next().map_or(false, |c| c.is_alphanumeric() || c == '_');
+                let before = rest[..position]
+                    .chars()
+                    .next_back()
+                    .map_or(false, |c| c.is_alphanumeric() || c == '_');
+                let after = rest[position + from.len()..]
+                    .chars()
+                    .next()
+                    .map_or(false, |c| c.is_alphanumeric() || c == '_');
                 if before || after {
                     result.push_str(&rest[..position + from.len()]);
                     rest = &rest[position + from.len()..];

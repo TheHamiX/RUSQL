@@ -13,7 +13,8 @@ fn golden_generation(text: &str) -> u32 {
 #[test]
 fn golden_format_generations_match_current_version() {
     let mut generations = Vec::new();
-    for entry in std::fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden")).unwrap()
+    for entry in
+        std::fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden")).unwrap()
     {
         let path = entry.unwrap().path();
         let text = std::fs::read_to_string(&path).unwrap();
@@ -35,7 +36,10 @@ fn golden_format_generations_match_current_version() {
         QueryResult::Select { rows, .. } => rows,
         other => panic!("expected rows, got {other:?}"),
     };
-    assert_eq!(rows, vec![vec![Value::Integer(i64::from(rusql::FORMAT_VERSION))]]);
+    assert_eq!(
+        rows,
+        vec![vec![Value::Integer(i64::from(rusql::FORMAT_VERSION))]]
+    );
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }

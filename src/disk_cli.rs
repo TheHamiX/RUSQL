@@ -194,7 +194,9 @@ pub fn run() -> Result<(), String> {
                 println!("rusql {}", env!("CARGO_PKG_VERSION"));
                 return Ok(());
             }
-            "--import" | "--export" | "--vacuum" | "--backup" | "--restore-backup" if !positional => {
+            "--import" | "--export" | "--vacuum" | "--backup" | "--restore-backup"
+                if !positional =>
+            {
                 let value = words
                     .next()
                     .ok_or_else(|| format!("{word} requires a path"))?;

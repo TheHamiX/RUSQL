@@ -40,11 +40,7 @@ pub fn query_rows(db: &Database, sql: &str, params: &[Value]) -> DatabaseResult<
 }
 
 /// Run a read query and return its first row, if any.
-pub fn query_one(
-    db: &Database,
-    sql: &str,
-    params: &[Value],
-) -> DatabaseResult<Option<Row>> {
+pub fn query_one(db: &Database, sql: &str, params: &[Value]) -> DatabaseResult<Option<Row>> {
     Ok(query_rows(db, sql, params)?.into_iter().next())
 }
 

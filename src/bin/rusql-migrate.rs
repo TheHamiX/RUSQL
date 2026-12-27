@@ -137,7 +137,10 @@ fn run(args: Vec<String>, dry_run: bool, verify_after: bool, in_place: bool) -> 
             let _ = rename_family(&rollback, &source);
             return Err(error);
         }
-        println!("in-place upgrade complete; rollback copy: {}", rollback.display());
+        println!(
+            "in-place upgrade complete; rollback copy: {}",
+            rollback.display()
+        );
     } else if verify_after {
         println!("migration complete and verified");
     } else {
